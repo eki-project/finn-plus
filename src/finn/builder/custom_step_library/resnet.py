@@ -92,12 +92,15 @@ from finn.transformation.streamline.remove import RemoveIdentityReshape, RemoveI
 # just for not linear
 # just for not linear
 from finn.transformation.streamline.reorder import (
+    MakeMaxPoolNHWC,
     MoveAddPastConv,
+    MoveAddPastMaxPool,
     MoveAddPastMul,
     MoveLinearPastEltwiseAdd,
     MoveLinearPastFork,
     MoveMaxPoolPastMultiThreshold,
     MoveMulPastAdd,
+    MoveMulPastMaxPool,
     MoveScalarAddPastMatMul,
     MoveScalarLinearPastInvariants,
     MoveScalarMulPastConv,
@@ -153,6 +156,32 @@ def step_resnet_streamline(model: ModelWrapper, _cfg: DataflowBuildConfig) -> Mo
         [LowerConvsToMatMul(), AbsorbAddIntoMultiThreshold(), AbsorbTransposeIntoMultiThreshold()]
     )
     model = model.transform(transform2)
+    model = model.transform(Streamline())
+
+    # --- push per-channel scale/bias past the max pools -----------------------------
+    # A trained network leaves a genuinely per-channel Mul and Add in front of each max
+    # pool (with an untrained export the quantiser scales are effectively per-tensor, the
+    # Mul is scalar, and Streamline() already absorbs them - which is why this only shows
+    # up once the model has real weights). Those float ops keep the pool input FLOAT32,
+    # and InferPool skips any pool whose input is not integer, so the pools survive to
+    # step_create_dataflow_partition and the build dies with
+    #     "Unsupported/unmapped layer(s) ... MaxPool_0 ... MaxPool_4".
+    #
+    # MakeMaxPoolNHWC rewrites Transpose(NHWC->NCHW)+MaxPool into MaxPoolNHWC+Transpose,
+    # which puts the pool in the same layout as the Mul/Add parameters and makes them
+    # adjacent.
+    #
+    # ORDER MATTERS: the chain is Mul -> Add -> pool, so only the Add touches the pool.
+    # Both movers match on find_consumer(<node>) being the pool, so MoveMulPastMaxPool
+    # finds nothing until the Add has moved out of the way - called before it, it returns
+    # graph_modified=False and does nothing at all. Add first, then Mul.
+    #
+    # The final Streamline() lets the following MultiThreshold absorb both scale and bias
+    # into its thresholds - leaving an integer pool input, exactly the form the untrained
+    # model already had.
+    model = model.transform(MakeMaxPoolNHWC())
+    model = model.transform(MoveAddPastMaxPool())
+    model = model.transform(MoveMulPastMaxPool())
     model = model.transform(Streamline())
     # model = model.transform(InsertTopK())
     # model = model.transform(AbsorbScalarMulAddIntoTopK())
