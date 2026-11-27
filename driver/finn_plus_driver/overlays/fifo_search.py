@@ -66,6 +66,9 @@ class EvalResult:
     wall-clock time of the observation; all three are optional bookkeeping of the oracle.
     ``undecided`` marks an observation that ended by its time cap before any rule could decide
     it; such a configuration is never feasible (conservative), whatever its measured values.
+    ``configured`` are the register values the oracle really applied for ``depths`` (the
+    capacities ``fifo.sv`` builds for them, see ``Oracle.configured_depths``); ``None`` when
+    they are the depths themselves.
     """
 
     depths: Tuple[int, ...]
@@ -76,6 +79,7 @@ class EvalResult:
     producer_blocked: Optional[Tuple[bool, ...]] = None
     stall_flags: Optional[Tuple[int, ...]] = None
     peak: Optional[Tuple[int, ...]] = None
+    configured: Optional[Tuple[int, ...]] = None
     decided_by: Optional[str] = None
     frames: Optional[int] = None
     eval_time_s: Optional[float] = None
@@ -83,7 +87,12 @@ class EvalResult:
 
 
 class Oracle(Protocol):
-    """Measurement backend: evaluates a depth configuration and reports the outcome."""
+    """Measurement backend: evaluates a depth configuration and reports the outcome.
+
+    An oracle that applies other register values than the depths it is given (the live driver
+    configures the virtual FIFOs with the capacities ``fifo.sv`` builds, so several depths map
+    onto one register value) may provide ``configured_depths``; see ``configured_depths``.
+    """
 
     num_fifos: int
 
@@ -92,6 +101,18 @@ class Oracle(Protocol):
     ) -> EvalResult:
         """Evaluate a configuration; ``need_flags``/``need_peaks`` request the optional data."""
         ...
+
+
+def configured_depths(oracle, depths: Sequence[int]) -> Tuple[int, ...]:
+    """Register values an oracle applies for ``depths``: its ``configured_depths`` or the depths.
+
+    Two configurations with the same configured registers are the same hardware configuration,
+    and a FIFO's peak occupancy is bounded by its configured register plus one.
+    """
+    mapper = getattr(oracle, "configured_depths", None)
+    if mapper is None:
+        return tuple(int(d) for d in depths)
+    return tuple(int(d) for d in mapper(depths))
 
 
 class FeasibilityCheck:
@@ -1180,12 +1201,39 @@ def _branch_fifo(ctx: SearchContext, lo: Tuple[int, ...], hi: Tuple[int, ...]) -
     return best
 
 
+def _replayable(hi: Sequence[int], run: Sequence[int], peaks: Sequence[int], configured) -> bool:
+    """Whether a run measured at ``run`` with ``peaks`` is, event for event, the run at ``hi``.
+
+    Compared in configured register units: for every FIFO either both configurations apply the
+    same register (same hardware), or the FIFO's peak fill stayed strictly below both registers,
+    so it never blocked its producer in the measured run and cannot block in the run at ``hi``;
+    every other FIFO is unchanged, hence no event differs. A gauge with register ``c`` blocks
+    only at a fill of ``c + 1``, so ``peak < register`` is conservative by one. Configured
+    registers are never smaller than the requested ones, so the test in requested units would be
+    sound as well, only blind to the depths that build the same FIFO.
+    """
+    hi_c = configured(hi)
+    run_c = configured(run)
+    return all(h == r or p < min(h, r) for h, r, p in zip(hi_c, run_c, peaks))
+
+
+def _add_minimal(points: List[Tuple[int, ...]], f: Tuple[int, ...]) -> None:
+    """Add ``f`` to a set of component-wise minimal points (drop points it is below)."""
+    if any(all(g_e <= f_e for g_e, f_e in zip(g, f)) for g in points):
+        return
+    points[:] = [g for g in points if not all(f_e <= g_e for f_e, g_e in zip(f, g))]
+    points.append(f)
+
+
 def search_top_down_bnb(
     ctx: SearchContext,
     upper_bound_factor: Optional[float] = None,
     seed_strategy: Optional[str] = "binary_largest_first",
     node_order: str = "dfs",
     lower_bounds: Optional[Sequence[int]] = None,
+    infer_feasible: bool = True,
+    feasible_floor: str = "peaks",
+    verify_inferred: bool = False,
     **_ignored,
 ) -> SearchResult:
     """Branch-and-bound over boxes ``[lo, hi]`` of depth vectors.
@@ -1207,7 +1255,23 @@ def search_top_down_bnb(
     completed search is exact overall; a numeric ``upper_bound_factor`` keeps the heuristic
     box ``factor * start``, exact only within it. On budget exhaustion the incumbent and the
     proven lower bound are reported.
+
+    With ``infer_feasible`` an upper corner whose outcome follows from earlier measurements is
+    not measured (the root corner always is): a corner is *replayed* from a measured feasible
+    run when every FIFO has the same configured register or stayed strictly below both
+    registers in that run (``_replayable``; verdict, interval, latency and peaks carry over),
+    or it is feasible by *monotonicity* when it is component-wise at least a known feasible
+    point (then without peaks). The known feasible points are the measured feasible
+    configurations and, with ``feasible_floor="peaks"``, the peak vectors of the measured
+    feasible runs (a register equal to the peak fill reproduces the run; ``"measured"`` leaves
+    them out). Neither rule closes or shrinks a box: an inferred corner is split like a
+    measured one and enters the incumbent as inferred, so the confirmation at the end covers
+    it; the inferred verdicts cannot produce a wrong proof. ``verify_inferred`` measures the
+    skipped corners anyway and counts verdict and peak mismatches (``extra``), for a check on
+    hardware; the measured result is then used.
     """
+    if feasible_floor not in ("measured", "peaks"):
+        raise ValueError(f"Unknown feasible_floor: {feasible_floor} (measured, peaks)")
     t0 = time.time()
     seed = _run_seed(ctx, seed_strategy)
     seed_num_evaluations = ctx.cache.num_evaluations
@@ -1270,6 +1334,41 @@ def search_top_down_bnb(
     budget_exhausted = False
     abort_reason = None
 
+    # Witnesses of the skip rules: measured feasible runs with peaks (replay) and the minimal
+    # known feasible points (monotonicity): the measured start configuration, the seed if it
+    # was measured, every measured feasible corner and, with feasible_floor "peaks", their peaks
+    feasible_runs: List[LogEntry] = []
+    known_feasible: List[Tuple[int, ...]] = []
+    skipped_corners: List[Dict] = []
+    num_skipped = {"replay": 0, "monotone": 0}
+    verify_mismatches = {"verdict": 0, "peak": 0}
+
+    def configured(depths):
+        """Register values the oracle applies for a configuration."""
+        return configured_depths(ctx.oracle, depths)
+
+    def witness(entry: LogEntry) -> None:
+        """Record a measured feasible evaluation for the skip rules."""
+        if entry.result.peak is not None:
+            feasible_runs.append(entry)
+            if feasible_floor == "peaks":
+                _add_minimal(known_feasible, tuple(int(p) for p in entry.result.peak))
+        _add_minimal(known_feasible, entry.depths)
+
+    for witness_depths in (ctx.start_depths, tuple(seed.depths)):
+        witness_entry = ctx.cache.get(witness_depths)
+        if witness_entry is not None and ctx.feasible(witness_entry):
+            witness(witness_entry)
+
+    def infer(lo, hi):
+        """Rule and witness for a corner whose outcome is known, or None."""
+        for k, run in enumerate(feasible_runs):
+            if _replayable(hi, run.depths, run.result.peak, configured):
+                return "replay", k
+        if any(all(h >= f_e for h, f_e in zip(hi, f)) for f in known_feasible):
+            return "monotone", None
+        return None
+
     def open_bound():
         """Smallest bound among the open nodes (None when there are none)."""
         if node_order == "dfs":
@@ -1285,25 +1384,69 @@ def search_top_down_bnb(
         if ctx.cost(lo) >= incumbent_cost:
             num_pruned_bound += 1
             continue
-        entry = ctx.cache.evaluate(hi, need_peaks=True, phase="bnb", node=num_nodes)
-        feasible = ctx.feasible(entry)
-        if not feasible and num_nodes == 1:
-            # The root corner dominates the feasible start configuration; a failure here is
-            # measurement noise. Re-measure once, then give up rather than "prove" anything.
-            entry = ctx.cache.evaluate(hi, reuse=False, need_peaks=True, phase="bnb", node=1)
-            entry.info["retry"] = True
+        inferred = None
+        if infer_feasible and num_nodes > 1 and ctx.cache.get(hi) is None:
+            inferred = infer(lo, hi)
+        if inferred is not None:
+            rule, k = inferred
+            replayed = feasible_runs[k].result if rule == "replay" else None
+            record = {
+                "node": num_nodes,
+                "depths": list(hi),
+                "box": [list(lo), list(hi)],
+                "rule": rule,
+                "witness": list(feasible_runs[k].depths) if k is not None else None,
+            }
+            if verify_inferred:
+                entry = ctx.cache.evaluate(hi, need_peaks=True, phase="bnb_verify", node=num_nodes)
+                measured_feasible = ctx.feasible(entry)
+                record["verified_feasible"] = measured_feasible
+                if not measured_feasible:
+                    verify_mismatches["verdict"] += 1
+                if replayed is not None and entry.result.peak != replayed.peak:
+                    verify_mismatches["peak"] += 1
+                    record["measured_peak"] = list(entry.result.peak or ())
+                    record["replayed_peak"] = list(replayed.peak)
+                skipped_corners.append(record)
+                if not measured_feasible:
+                    # the inference was wrong: treat the corner as measured infeasible
+                    entry.info["status"] = "FAIL"
+                    entry.info["box"] = [list(lo), list(hi)]
+                    num_pruned_infeasible += 1
+                    continue
+                entry.info["status"] = "PASS"
+                entry.info["box"] = [list(lo), list(hi)]
+                witness(entry)
+                improve(hi, entry.cost, entry.result, inferred=False)
+                peak = entry.result.peak
+            else:
+                skipped_corners.append(record)
+                num_skipped[rule] += 1
+                improve(hi, ctx.cost(hi), replayed, inferred=True)
+                peak = replayed.peak if replayed is not None else None
+        else:
+            entry = ctx.cache.evaluate(hi, need_peaks=True, phase="bnb", node=num_nodes)
             feasible = ctx.feasible(entry)
+            if not feasible and num_nodes == 1:
+                # The root corner dominates the feasible start configuration; a failure here is
+                # measurement noise. Re-measure once, then give up rather than "prove" anything.
+                entry = ctx.cache.evaluate(hi, reuse=False, need_peaks=True, phase="bnb", node=1)
+                entry.info["retry"] = True
+                feasible = ctx.feasible(entry)
+                if not feasible:
+                    abort_reason = (
+                        f"the upper corner {list(hi)} of the search box measured infeasible"
+                    )
+                    entry.info["status"] = "FAIL"
+                    break
+            entry.info["status"] = "PASS" if feasible else "FAIL"
+            entry.info["box"] = [list(lo), list(hi)]
             if not feasible:
-                abort_reason = f"the upper corner {list(hi)} of the search box measured infeasible"
-                entry.info["status"] = "FAIL"
-                break
-        entry.info["status"] = "PASS" if feasible else "FAIL"
-        entry.info["box"] = [list(lo), list(hi)]
-        if not feasible:
-            num_pruned_infeasible += 1
-            continue
-        improve(hi, entry.cost, entry.result, inferred=False)
-        peak = entry.result.peak
+                num_pruned_infeasible += 1
+                continue
+            witness(entry)
+            improve(hi, entry.cost, entry.result, inferred=False)
+            peak = entry.result.peak
         if peak is not None:
             # snapped up to the lattice candidates: same cost, more slack
             tight = lattice.clamp(
@@ -1315,7 +1458,7 @@ def search_top_down_bnb(
                     if ctx.feasible(cached):
                         improve(tight, cached.cost, cached.result, inferred=False)
                 else:
-                    improve(tight, ctx.cost(tight), entry.result, inferred=True)
+                    improve(tight, ctx.cost(tight), None, inferred=True)
         if lo == hi:
             continue
         e = _branch_fifo(ctx, lo, hi)
@@ -1387,6 +1530,13 @@ def search_top_down_bnb(
             "box_upper": list(ub),
             "box_capped": box_capped,
             "box_exact": box_exact,
+            "infer_feasible": infer_feasible,
+            "feasible_floor": feasible_floor,
+            "num_skipped_replay": num_skipped["replay"],
+            "num_skipped_monotone": num_skipped["monotone"],
+            "skipped_corners": skipped_corners,
+            "verify_inferred": verify_inferred,
+            "verify_mismatches": verify_mismatches if verify_inferred else None,
             "seed_num_evaluations": seed_num_evaluations,
             "incumbent_confirmed": confirmed,
             "num_cache_hits": ctx.cache.num_cache_hits,
@@ -1471,6 +1621,8 @@ def cache_to_iterations(cache: EvaluationCache) -> Dict[str, Dict]:
             record["stall_flags"] = list(r.stall_flags)
         if r.peak is not None:
             record["peak"] = list(r.peak)
+        if r.configured is not None:
+            record["configured"] = list(r.configured)
         if r.decided_by is not None:
             record["decided_by"] = r.decided_by
         if r.frames is not None:

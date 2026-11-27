@@ -415,6 +415,29 @@ def test_relaxation_sweep_only_for_binary(tmp_path):
         assert "relaxation_sweep" not in json.load(f)
 
 
+def test_bnb_skip_rules_through_the_experiment(tmp_path):
+    """The experiment passes the skip-rule kwargs on, logs configured registers and verifies."""
+    from finn_plus_driver.overlays.fifo_capacity import CapacityModel
+
+    overlay, mock = make_overlay()
+    overlay.capacity_model = CapacityModel([8, 64, 16, 32])  # 5-slot floor: registers 1..4 -> 4
+    overlay.experiment_fifosizing(
+        report_dir=str(tmp_path),
+        search_strategy="top_down_bnb",
+        seed_strategy=None,
+        verify_inferred=True,
+        feasible_floor="measured",
+    )
+    with open(tmp_path / "top_down_bnb" / "both" / "fifo_sizing_report.json") as f:
+        search = json.load(f)["search"]
+    assert search["verify_inferred"] and search["feasible_floor"] == "measured"
+    assert search["verify_mismatches"]["verdict"] == 0
+    for it in search["all_iterations"].values():
+        regs = it["fifo_depths"]
+        assert it["configured"] == [d if d >= UNBOUNDED_DEPTH else max(d, 4) for d in regs]
+    assert mock.feasible(search["fifo_depths"])
+
+
 def test_batched_capacity_writes(tmp_path):
     """The capacities of every evaluated configuration go out as one strided store.
 

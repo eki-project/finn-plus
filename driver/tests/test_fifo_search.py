@@ -20,6 +20,8 @@ from finn_plus_driver.overlays.fifo_search import (
     SearchBudget,
     SearchContext,
     TotalBitsCost,
+    _add_minimal,
+    _replayable,
     cache_to_iterations,
     compute_lower_bounds,
     cost_corner,
@@ -291,7 +293,13 @@ def test_binary_search_matches_reference(order):
 def test_exact_strategies_find_the_brute_force_optimum():
     """bottom_up_exact and top_down_bnb return the optimum on 200 random instances."""
     rng = random.Random(1234)
-    stats = {"bottom_up_exact": [], "top_down_bnb": [], "top_down_bnb_best_bound": [], "binary": []}
+    stats = {
+        "bottom_up_exact": [],
+        "top_down_bnb": [],
+        "top_down_bnb_no_infer": [],
+        "top_down_bnb_best_bound": [],
+        "binary": [],
+    }
     for _ in range(200):
         oracle, widths, max_depths = random_instance(rng)
         cost_model = TotalBitsCost(widths)
@@ -315,9 +323,16 @@ def test_exact_strategies_find_the_brute_force_optimum():
         assert res.lower_bounds == lb
         stats["bottom_up_exact"].append(res.num_evaluations)
 
-        for node_order in ("dfs", "best_bound"):
+        evaluations = {}
+        for node_order, infer in (("dfs", True), ("dfs", False), ("best_bound", True)):
             ctx = make_context(oracle, widths, tuple(max_depths))
-            res = run_search("top_down_bnb", ctx, upper_bound_factor=1.0, node_order=node_order)
+            res = run_search(
+                "top_down_bnb",
+                ctx,
+                upper_bound_factor=1.0,
+                node_order=node_order,
+                infer_feasible=infer,
+            )
             assert res.optimal_proven, res.abort_reason
             assert res.open_nodes == 0
             assert oracle.feasible(res.depths)
@@ -325,8 +340,14 @@ def test_exact_strategies_find_the_brute_force_optimum():
             assert res.lower_bound_cost == pytest.approx(optimum)
             assert res.seed_strategy == "binary_largest_first"
             assert res.cost <= res.seed_cost + 1e-12
-            key = "top_down_bnb" if node_order == "dfs" else "top_down_bnb_best_bound"
-            stats[key].append(res.num_evaluations)
+            evaluations[(node_order, infer)] = res.num_evaluations
+            if infer:
+                key = "top_down_bnb" if node_order == "dfs" else "top_down_bnb_best_bound"
+                stats[key].append(res.num_evaluations)
+            else:
+                stats["top_down_bnb_no_infer"].append(res.num_evaluations)
+        # the skip rules never add oracle calls
+        assert evaluations[("dfs", True)] <= evaluations[("dfs", False)]
 
         for order in BINARY_ORDERS:
             ctx = make_context(oracle, widths, tuple(max_depths))
@@ -444,6 +465,109 @@ def test_bottom_up_returns_an_optimal_seed_without_searching_above_it():
     ctx = make_context(oracle, widths, (6, 6, 6))
     res = run_search("bottom_up_exact", ctx)
     assert res.optimal_proven and res.depths == (4, 3, 2) and not res.extra["seed_optimal"]
+
+
+def test_replayable_rule():
+    """A run replays a corner iff every FIFO is unchanged or stayed strictly below both registers."""
+    ident = tuple
+    # run at (26, 8) with peaks (8, 8): FIFO 0 never filled, so (14, 8) is the same run ...
+    assert _replayable((14, 8), (26, 8), (8, 8), ident)
+    # ... but (8, 8) is not (FIFO 0 would be full at its peak), nor is a different FIFO 1
+    assert not _replayable((8, 8), (26, 8), (8, 8), ident)
+    assert not _replayable((14, 7), (26, 8), (8, 8), ident)
+    # the plan's negative case: run (14, 5) with peaks (5, 5) says nothing about (5, 8)
+    assert not _replayable((5, 8), (14, 5), (5, 5), ident)
+    # configured units: registers 1..4 build the same 5-slot FIFO, so (3, 8) replays (1, 8)
+    # although the peak 3 is not below the requested register 1
+
+    def floor(depths):
+        """Shift-register floor of fifo.sv in register units."""
+        return tuple(max(d, 4) for d in depths)
+
+    assert not _replayable((3, 8), (1, 8), (3, 2), ident)
+    assert _replayable((3, 8), (1, 8), (3, 2), floor)
+    assert not _replayable((5, 8), (1, 8), (4, 2), floor)  # peak 4 == register 4: full
+
+
+def test_add_minimal_keeps_the_minimal_points():
+    """The feasible-point set keeps only component-wise minimal elements."""
+    points = []
+    _add_minimal(points, (5, 5))
+    _add_minimal(points, (6, 6))  # above (5, 5): dropped
+    _add_minimal(points, (4, 7))  # incomparable: kept
+    _add_minimal(points, (4, 5))  # below (5, 5) and (4, 7): replaces both
+    assert points == [(4, 5)]
+
+
+@pytest.mark.parametrize("feasible_floor", ["measured", "peaks"])
+def test_skip_rules_save_oracle_calls_and_keep_the_optimum(feasible_floor):
+    """The toy instance of the plan: replays and monotone corners replace measurements."""
+    # feasible iff d0 + d1 >= 10 and both >= 2; the wide FIFO 1 should shrink
+    oracle = MockOracle(2, [({0, 1}, 10), ({0}, 2), ({1}, 2)])
+    widths = [8, 32]
+    results = {}
+    for infer in (False, True):
+        ctx = make_context(oracle, widths, (8, 8))
+        res = run_search(
+            "top_down_bnb",
+            ctx,
+            seed_strategy=None,
+            infer_feasible=infer,
+            feasible_floor=feasible_floor,
+        )
+        assert res.optimal_proven and oracle.feasible(res.depths)
+        results[infer] = res
+    on, off = results[True], results[False]
+    assert on.cost == pytest.approx(off.cost) and on.depths == off.depths
+    assert on.num_evaluations < off.num_evaluations
+    assert on.extra["num_skipped_replay"] + on.extra["num_skipped_monotone"] > 0
+    assert len(on.extra["skipped_corners"]) == (
+        on.extra["num_skipped_replay"] + on.extra["num_skipped_monotone"]
+    )
+    assert off.extra["num_skipped_replay"] == off.extra["num_skipped_monotone"] == 0
+    for record in on.extra["skipped_corners"]:
+        assert oracle.feasible(record["depths"])  # every inferred verdict was right
+        assert (record["witness"] is not None) == (record["rule"] == "replay")
+    # verification mode measures the skipped corners and finds no verdict mismatch
+    ctx = make_context(oracle, widths, (8, 8))
+    res = run_search(
+        "top_down_bnb",
+        ctx,
+        seed_strategy=None,
+        feasible_floor=feasible_floor,
+        verify_inferred=True,
+    )
+    assert res.optimal_proven and res.cost == pytest.approx(off.cost)
+    assert res.extra["verify_mismatches"]["verdict"] == 0
+    assert res.extra["num_skipped_replay"] == res.extra["num_skipped_monotone"] == 0
+    assert all("verified_feasible" in r for r in res.extra["skipped_corners"])
+    assert res.num_evaluations >= on.num_evaluations
+
+
+def test_skip_rules_on_random_instances_match_brute_force():
+    """Both floors give the brute-force optimum with the cost-derived box on random instances."""
+    rng = random.Random(77)
+    for _ in range(40):
+        n = rng.choice([2, 3])
+        max_depth = rng.randint(4, 7)
+        widths = [rng.choice([8, 16])] * n
+        constraints = [({e}, rng.randint(1, max_depth)) for e in range(n) if rng.random() < 0.8]
+        constraints.append((set(rng.sample(range(n), 2)), rng.randint(2, 2 * max_depth)))
+        oracle = MockOracle(n, constraints)
+        start = tuple([max_depth] * n)
+        reference = None
+        for infer, floor in ((False, "peaks"), (True, "measured"), (True, "peaks")):
+            ctx = make_context(oracle, widths, start)
+            res = run_search("top_down_bnb", ctx, infer_feasible=infer, feasible_floor=floor)
+            assert res.optimal_proven, (constraints, infer, floor, res.abort_reason)
+            if reference is None:
+                corner = res.extra["box_upper"]
+                reference = brute_force_optimum(
+                    oracle, TotalBitsCost(widths), [c + 2 for c in corner]
+                )
+                calls_off = res.num_evaluations
+            assert res.cost == pytest.approx(reference), (constraints, infer, floor)
+            assert res.num_evaluations <= calls_off
 
 
 def test_budget_exhaustion_returns_a_feasible_configuration():

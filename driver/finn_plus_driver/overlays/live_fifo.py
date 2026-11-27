@@ -49,6 +49,9 @@ STRATEGY_KWARGS = (
     "node_order",
     "pareto",
     "pareto_cost_limit",
+    "infer_feasible",
+    "feasible_floor",
+    "verify_inferred",
 )
 
 
@@ -142,6 +145,10 @@ class LiveFIFOOracle:
         self.feasibility = feasibility
         self.num_evaluations = 0
 
+    def configured_depths(self, depths):
+        """Register values applied for a configuration: the capacities ``fifo.sv`` builds."""
+        return tuple(self.overlay.capacity_registers(depths))
+
     def _observe_polling(self):
         """Poll the steady-state registers until a rule decides the evaluation."""
         ov = self.overlay
@@ -211,7 +218,8 @@ class LiveFIFOOracle:
         depths = [int(d) for d in depths]
         ov.reset_accelerator()
         # every virtual FIFO gets the capacity fifo.sv builds for the requested depth
-        ov.configure_fifos_bounded(ov.capacity_registers(depths))
+        configured = self.configured_depths(depths)
+        ov.configure_fifos_bounded(configured)
         t0 = time.monotonic()
         ov.start_accelerator(
             throttle_interval=self.throttle_interval, avg_window_size=self.window_frames
@@ -234,6 +242,7 @@ class LiveFIFOOracle:
             producer_blocked=producer_blocked,
             stall_flags=stall_flags,
             peak=peak,
+            configured=configured,
             eval_time_s=eval_time_s,
             **observed,
         )
@@ -596,8 +605,10 @@ class FINNLiveFIFOOverlay(FINNInstrumentationOverlay):
             would build for it (``capacity_registers``).
         strategy_kwargs :
             Passed on to the strategy (seed_strategy, upper_bound_factor, node_order, pareto,
-            pareto_cost_limit). The exact searches run on the cost-derived box of
-            ``fifo_search.cost_corner`` unless ``upper_bound_factor`` is set.
+            pareto_cost_limit, infer_feasible, feasible_floor, verify_inferred). The exact
+            searches run on the cost-derived box of ``fifo_search.cost_corner`` unless
+            ``upper_bound_factor`` is set; the branch-and-bound skips the measurement of
+            corners whose outcome follows from earlier runs unless ``infer_feasible`` is False.
 
         Returns a dict with the keys of the original binary search (duration, fifo_depths,
         log_total_fifo_size, log_interval, log_min_latency, log_latency, all_iterations) plus
@@ -829,7 +840,8 @@ class FINNLiveFIFOOverlay(FINNInstrumentationOverlay):
         sub-directory, default: the strategy name), ``max_evaluations``,
         ``max_runtime_s``, ``cost_model`` (``"bits"``, the default, or ``"primitives"``, see
         ``run_fifo_search``) and the strategy-specific ``seed_strategy``,
-        ``upper_bound_factor``, ``node_order``, ``pareto``, ``pareto_cost_limit``.
+        ``upper_bound_factor``, ``node_order``, ``pareto``, ``pareto_cost_limit``,
+        ``infer_feasible``, ``feasible_floor``, ``verify_inferred``.
 
         The exported ``fifo_config.json`` holds the realized depths (the tops of the capacity
         plateaus of ``fifo.sv`` for ``"bits"``, the depths attaining the cost of the found
