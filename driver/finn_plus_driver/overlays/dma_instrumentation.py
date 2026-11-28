@@ -82,21 +82,62 @@ def schedule_frame_stats(
     return counts, switches
 
 
+#: Keys of the real-time release settings, in kwargs and in schedule dicts.
+RELEASE_KEYS = ("release_period", "release_fps", "deadline", "deadline_ms")
+
+
+def release_settings(settings: dict, fclk_hz: float) -> tuple[int, int]:
+    """Convert release settings to cycles.
+
+    Args:
+        settings: May hold ``release_period`` (cycles) or ``release_fps`` (frames per
+            second), and ``deadline`` (cycles) or ``deadline_ms``.
+        fclk_hz: Clock frequency of the accelerator.
+
+    Returns:
+        Release period and deadline in cycles, 0 if not set.
+
+    Raises:
+        ValueError: If both forms of a setting are given or a value is not positive.
+    """
+
+    def cycles(raw_key: str, scaled_key: str, scale: Any) -> int:
+        """Cycles from the raw setting, or from the scaled one converted by ``scale``."""
+        raw, scaled = settings.get(raw_key), settings.get(scaled_key)
+        if raw is not None and scaled is not None:
+            raise ValueError(f"Give either {raw_key} or {scaled_key}, not both")
+        if raw is not None:
+            if int(raw) < 0:
+                raise ValueError(f"{raw_key} must not be negative, got {raw}")
+            return int(raw)
+        if scaled is None:
+            return 0
+        value = round(scale(float(scaled))) if float(scaled) > 0 else 0
+        if value < 1:
+            raise ValueError(f"{scaled_key}={scaled} is not a positive number of cycles")
+        return value
+
+    period = cycles("release_period", "release_fps", lambda fps: fclk_hz / fps)
+    deadline = cycles("deadline", "deadline_ms", lambda ms: ms * 1e-3 * fclk_hz)
+    return period, deadline
+
+
 def load_schedules(
     specs: Sequence[Any], search_dirs: Sequence[Path]
-) -> list[tuple[str, list[tuple[int, int]]]]:
+) -> list[tuple[str, list[tuple[int, int]], dict]]:
     """Resolve the schedules given to ``experiment_schedule``.
 
     Each item is an inline list ``[[variant, frames], ...]``, a JSON string of such a list, the
     path of a JSON file holding such a list (or a dict with a ``schedule`` and optional
-    ``name`` entry), or a dict ``{"name": ..., "schedule": <any of the above>}``.
+    ``name`` entry), or a dict ``{"name": ..., "schedule": <any of the above>}``. Dicts may
+    also hold release settings (``RELEASE_KEYS``) for their schedule.
 
     Args:
         specs: The schedule specifications.
         search_dirs: Directories that relative file paths are looked up in, in order.
 
     Returns:
-        Unique names and the validated schedules.
+        Unique names, the validated schedules and their release settings.
 
     Raises:
         FileNotFoundError: If a schedule file is not found in any of the search dirs.
@@ -106,8 +147,10 @@ def load_schedules(
     names: set[str] = set()
     for index, spec in enumerate(specs):
         name = None
+        options: dict = {}
         if isinstance(spec, dict):
             name = spec.get("name")
+            options = {k: spec[k] for k in RELEASE_KEYS if k in spec}
             spec = spec["schedule"]
         if isinstance(spec, str) and spec.lstrip().startswith(("[", "{")):
             spec = json.loads(spec)
@@ -125,6 +168,7 @@ def load_schedules(
         if isinstance(spec, dict):
             if name is None:
                 name = spec.get("name")
+            options = {**{k: spec[k] for k in RELEASE_KEYS if k in spec}, **options}
             spec = spec["schedule"]
         if name is None:
             name = f"schedule_{index}"
@@ -134,7 +178,7 @@ def load_schedules(
             unique = f"{name}_{suffix}"
             suffix += 1
         names.add(unique)
-        resolved.append((unique, normalize_schedule(spec)))
+        resolved.append((unique, normalize_schedule(spec), options))
     return resolved
 
 
@@ -509,6 +553,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         schedule: list[tuple[int, int]] | None = None,
         socket_names: list[str] | tuple = (),
         dfx: Any = None,
+        release_period: int = 0,
+        deadline: int = 0,
     ) -> dict:
         """Run the instrumentation with one tUSER schedule and summarize the readings.
 
@@ -524,6 +570,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             schedule: Schedule table ``[(variant, frames), ...]`` to replay instead.
             socket_names: PR sockets that have to be reset to RM 0 first.
             dfx: DFX Controller of the PR sockets.
+            release_period: Cycles between frame releases (0: free-running input).
+            deadline: Latency limit in cycles for the deadline misses (0: none).
 
         Returns:
             The report entry of the point.
@@ -538,7 +586,11 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         self.reset_accelerator()
         self.set_current_mode("instr")  # need to set FINN_switch mode again after reset
         self.start_accelerator(
-            avg_window_size=avg_window_size, mux_interval=mux_interval, schedule=schedule
+            avg_window_size=avg_window_size,
+            mux_interval=mux_interval,
+            schedule=schedule,
+            release_period=release_period,
+            deadline=deadline,
         )
         # wall-clock span of the run, to attribute the power samples of the experiment
         # manager to this point (see finn_plus_driver.power_windows)
@@ -584,6 +636,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                     run_frames,
                 )
             )
+        release = self.observe_release()
         self.stop_accelerator()
         time.sleep(1)  # ensure accelerator is flushed and DFX controller is idle before reset
         fclk = self.fclk_mhz_actual * 1e6
@@ -630,6 +683,32 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             else 0,
             # the experiment manager adds avg_power_w and energy_per_frame_j for this span
             "power_window": power_window(t_start, t_end, last_run_frames),
+            **self._release_fields(release, release_period, deadline, last_run_frames),
+        }
+
+    def _release_fields(
+        self, release: dict, release_period: int, deadline: int, run_frames: int
+    ) -> dict:
+        """Report fields of the release mode, empty for bitstreams without it."""
+        if not release:
+            return {}
+        fclk = self.fclk_mhz_actual * 1e6
+        return {
+            # the latencies count from the release of a frame in release mode
+            "latency_reference": "release" if release_period else "start",
+            "release_period_cycles": release_period,
+            "release_fps": round(fclk / release_period, 3) if release_period else None,
+            "deadline_cycles": deadline,
+            "deadline_ms": round(deadline / fclk * 1e3, 6) if deadline else None,
+            "max_latency_cycles": release["max_latency"],
+            "max_latency_ms": round(release["max_latency"] / fclk * 1e3, 6),
+            # released frames that had not started at the last read, and the maximum
+            "release_backlog_frames": release["backlog"],
+            "release_backlog_max_frames": release["backlog_max"],
+            "deadline_misses": release["misses"] if deadline else None,
+            "deadline_miss_rate": round(release["misses"] / run_frames, 6)
+            if deadline and run_frames
+            else None,
         }
 
     def _measure_idle(self, runtime: float) -> dict:
@@ -757,7 +836,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 for k, p in calibration.get("points", {}).items()
                 if p.get("throughput_run_fps")
             }
-            if all(v in fps for v in frames_per_variant):
+            # with released frames the pipeline also idles between frames
+            if all(v in fps for v in frames_per_variant) and not point.get("release_period_cycles"):
                 per_variant = {v: n / fps[v] for v, n in frames_per_variant.items()}
                 run_time_s = point["run_cycles"] / (self.fclk_mhz_actual * 1e6)
                 switching_s = run_time_s - sum(per_variant.values())
@@ -803,6 +883,12 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             num_variants: Number of variants, if the bitstream does not report it.
             idle_power_runtime: Seconds to hold the stopped accelerator before the sweep, for
                 a power baseline in the ``idle`` entry (default 0: none).
+            release_period, release_fps: Real-time release mode for every sweep point: frame
+                k is released k * release_period cycles (or at release_fps frames per
+                second) after the start, latencies count from the release, and the points
+                report the maximum latency and backlog (default: free-running input). The
+                checksum calibration always runs free.
+            deadline, deadline_ms: Latency limit for the deadline misses of every point.
             measure_reconfiguration_time: Also time full and partial reconfigurations.
             pr_bitstream_prefix: Name prefix of the PR sockets.
             report_dir: Directory of the report.
@@ -902,6 +988,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         report["checksum_calibration"] = calibration
         if kwargs.get("idle_power_runtime", 0) > 0:
             report["idle"] = self._measure_idle(kwargs["idle_power_runtime"])
+        release_period, deadline = release_settings(kwargs, self.fclk_mhz_actual * 1e6)
 
         # Sweep mux_interval: how many frames each tUSER value is held before the
         # instrumentation wrapper advances to the next one in round-robin order.
@@ -920,6 +1007,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 mux_interval=mux_interval,
                 socket_names=socket_names,
                 dfx=dfx,
+                release_period=release_period,
+                deadline=deadline,
             )
             run_avg_fps = self._run_avg_fps(point)
             point = {
@@ -1065,6 +1154,9 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 time its frames take at the throughput of their variant alone and the
                 switching time that remains.
             idle_power_runtime: Power baseline, see ``experiment_ma``.
+            release_period, release_fps, deadline, deadline_ms: Real-time release mode and
+                deadline, see ``experiment_ma``, for every schedule unless its dict sets
+                its own.
             pr_bitstream_prefix: Name prefix of the PR sockets.
             report_dir: Directory of the report.
 
@@ -1085,7 +1177,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             raise ValueError("experiment_schedule needs the 'schedules' or 'schedule' kwarg")
         schedules = load_schedules(specs, self._schedule_search_dirs(kwargs.get("schedule_dir")))
         num_variants = self._num_variants(kwargs, None)
-        for name, schedule in schedules:
+        for name, schedule, _ in schedules:
             unknown = sorted({v for v, _ in schedule if num_variants and v >= num_variants})
             if unknown:
                 raise ValueError(
@@ -1118,7 +1210,13 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
 
         fclk = self.fclk_mhz_actual * 1e6
         test_results = {}
-        for name, schedule in schedules:
+        for name, schedule, options in schedules:
+            # a schedule's own release period or deadline replaces the global one
+            settings = {}
+            for pair in (("release_period", "release_fps"), ("deadline", "deadline_ms")):
+                source = options if any(k in options for k in pair) else kwargs
+                settings.update({k: source[k] for k in pair if k in source})
+            release_period, deadline = release_settings(settings, fclk)
             point = self._measure_point(
                 f"schedule {name}",
                 instr_runtime=instr_runtime,
@@ -1127,6 +1225,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 schedule=schedule,
                 socket_names=socket_names,
                 dfx=dfx,
+                release_period=release_period,
+                deadline=deadline,
             )
             _, switches = schedule_frame_stats(schedule, point["run_frames"])
             switches_per_period = sum(

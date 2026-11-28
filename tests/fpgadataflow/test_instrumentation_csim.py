@@ -6,8 +6,9 @@
 
 custom_hls/instrumentation_csim_tb.cpp drives the instrumentation core cycle by cycle
 together with a model of the instrumented accelerator and checks the tUSER schedules (round
-robin and schedule table) and the per-variant frame checksums. Like the cppsim of the HLS
-layers, it is compiled with g++ against the Vitis HLS headers.
+robin and schedule table), the per-variant frame checksums and the real-time release mode
+(release-based latencies, backlog, deadline misses). Like the cppsim of the HLS layers, it is
+compiled with g++ against the Vitis HLS headers.
 """
 
 import pytest

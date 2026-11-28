@@ -40,6 +40,15 @@ BASE_REGISTERS = [
     "run_frames",
 ]
 SCHEDULE_REGISTERS = ["sched_len", "sched_waddr", "sched_wdata", "capabilities"]
+RELEASE_REGISTERS = [
+    "rt_period",
+    "rt_deadline",
+    "max_latency",
+    "rt_backlog",
+    "rt_backlog_max",
+    "rt_misses",
+]
+BASE_LATENCY = 5000
 
 
 def _stub_pynq() -> dict:
@@ -112,7 +121,7 @@ class FakeInstrumentation:
         self.clock = clock
         self.num_variants = num_variants
         self.sched_max = sched_max
-        self.names = BASE_REGISTERS + ([] if legacy else SCHEDULE_REGISTERS)
+        self.names = BASE_REGISTERS + ([] if legacy else SCHEDULE_REGISTERS + RELEASE_REGISTERS)
         self.offsets = {name: 0x10 + 8 * i for i, name in enumerate(self.names)}
         self.by_offset = {off: name for name, off in self.offsets.items()}
         self.regs = dict.fromkeys(self.names, 0)
@@ -154,6 +163,9 @@ class FakeInstrumentation:
             return 0
         frames, switches = self.period()
         fps = frames / (frames / self.fps + switches * self.switch_cost_s)
+        if self.regs.get("rt_period"):
+            # released frames: the offered rate, if the pipeline keeps up
+            fps = min(fps, FCLK_MHZ * 1e6 / self.regs["rt_period"])
         n = int(fps * (self.clock.t - self.t_start) + 1e-6)
         if self.stall_after_frames is not None:
             n = min(n, self.stall_after_frames)
@@ -194,9 +206,21 @@ class FakeInstrumentation:
         if name == "interval":
             return int(FCLK_MHZ * 1e6 / self.fps) if n else 0
         if name in ("latency", "min_latency"):
-            return 5000 if n else 0
+            return BASE_LATENCY if n else 0
+        # in release mode a switch delays the frames released meanwhile
+        _, switches = self.period()
+        stall_cycles = int(self.switch_cost_s * FCLK_MHZ * 1e6) if switches else 0
+        if name == "max_latency":
+            return BASE_LATENCY + stall_cycles if n else 0
+        if name in ("rt_backlog", "rt_backlog_max"):
+            period = self.regs["rt_period"]
+            return -(-stall_cycles // period) if period and name == "rt_backlog_max" else 0
+        if name == "rt_misses":
+            deadline = self.regs["rt_deadline"]
+            late = deadline and BASE_LATENCY + stall_cycles > deadline
+            return n * switches // self.period()[0] if late else 0
         if name == "capabilities":
-            return (1 << 24) | (self.sched_max << 8) | self.num_variants
+            return (3 << 24) | (self.sched_max << 8) | self.num_variants
         return self.regs[name]
 
     def write(self, offset, value):
@@ -318,13 +342,21 @@ def test_load_schedules_resolves_files_and_names(drv, tmp_path):
         "a.json",
         "b.json",
         [[0, 1]],
-        {"name": "dwell", "schedule": "[[1, 3]]"},
+        {"name": "dwell", "schedule": "[[1, 3]]", "release_fps": 1000, "comment": "x"},
         "[[0, 2], [1, 2]]",
     ]
     loaded = drv.load_schedules(specs, [tmp_path / "missing", tmp_path])
-    assert [name for name, _ in loaded] == ["a", "dwell", "schedule_2", "dwell_2", "schedule_4"]
+    assert [name for name, _, _ in loaded] == [
+        "a",
+        "dwell",
+        "schedule_2",
+        "dwell_2",
+        "schedule_4",
+    ]
     assert loaded[0][1] == [(0, 5), (1, 5)]
     assert loaded[3][1] == [(1, 3)]
+    assert loaded[3][2] == {"release_fps": 1000}
+    assert loaded[0][2] == {}
     with pytest.raises(FileNotFoundError):
         drv.load_schedules(["nope.json"], [tmp_path])
 
@@ -506,6 +538,78 @@ def test_schedule_variant_out_of_range(drv, clock, tmp_path):
         ov.experiment_schedule(report_dir=str(tmp_path / "report"), schedule=[[2, 1]])
 
 
+def test_release_settings(drv):
+    fclk = 200e6
+    assert drv.release_settings({}, fclk) == (0, 0)
+    assert drv.release_settings({"release_fps": 1000, "deadline_ms": 5}, fclk) == (200000, 10**6)
+    assert drv.release_settings({"release_period": 123, "deadline": 7}, fclk) == (123, 7)
+    for bad in (
+        {"release_fps": 1, "release_period": 2},
+        {"release_fps": 0},
+        {"release_fps": 1e9},
+        {"deadline": -1},
+    ):
+        with pytest.raises(ValueError):
+            drv.release_settings(bad, fclk)
+
+
+def test_sweep_with_released_frames(drv, clock, tmp_path):
+    hw = FakeInstrumentation(clock)
+    hw.switch_cost_s = 0.002
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.experiment_ma(
+        report_dir=str(tmp_path / "report"),
+        mux_intervals=[0, 100],
+        instr_runtime=1,
+        num_measurements=2,
+        release_fps=500,
+        deadline_ms=1,
+    )
+    report = _read_report(tmp_path, "report_selectableweights.json")
+    # the calibration runs free
+    calibration_point = report["checksum_calibration"]["points"]["0"]
+    assert calibration_point["release_period_cycles"] == 0
+    assert calibration_point["run_frames"] == 1000
+    for mux, point in report["test"].items():
+        assert point["latency_reference"] == "release"
+        assert point["release_period_cycles"] == 400000 and point["release_fps"] == 500
+        assert point["deadline_cycles"] == 200000 and point["deadline_ms"] == 1
+        assert point["run_frames"] == 1000
+        # no switching-time estimate: the input idles between released frames
+        assert "estimated_switching_time_s" not in point
+    fixed, switching = report["test"]["0"], report["test"]["100"]
+    assert fixed["max_latency_cycles"] == 5000 and fixed["deadline_misses"] == 0
+    assert fixed["release_backlog_max_frames"] == 0
+    assert switching["max_latency_cycles"] == 5000 + 400000
+    assert switching["release_backlog_max_frames"] == 1
+    assert switching["deadline_misses"] == 10 and switching["deadline_miss_rate"] == 0.01
+    # the instrumentation is configured for free-running input again afterwards
+    ov.start_accelerator()
+    assert hw.regs["rt_period"] == 0 and hw.regs["rt_deadline"] == 0
+
+
+def test_schedule_with_own_release_settings(drv, clock, tmp_path):
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.experiment_schedule(
+        report_dir=str(tmp_path / "report"),
+        schedules=[
+            {"name": "band_scan", "schedule": [[0, 20], [1, 20]], "release_fps": 400},
+            {"name": "free", "schedule": [[0, 1]], "deadline_ms": 2},
+        ],
+        deadline_ms=1,
+        instr_runtime=1,
+        num_measurements=2,
+    )
+    points = _read_report(tmp_path, "report_selectableweights_schedule.json")["test"]
+    scan, free = points["band_scan"], points["free"]
+    assert scan["release_period_cycles"] == 500000 and scan["deadline_ms"] == 1
+    assert scan["run_frames"] == 800 and scan["frames_per_variant"] == {"0": 400, "1": 400}
+    assert free["release_period_cycles"] == 0 and free["release_fps"] is None
+    assert free["latency_reference"] == "start" and free["deadline_ms"] == 2
+    assert free["run_frames"] == 2000
+
+
 def test_legacy_bitstream(drv, clock, tmp_path):
     hw = FakeInstrumentation(clock, legacy=True)
     ov = make_overlay(drv, hw, tmp_path)
@@ -519,8 +623,12 @@ def test_legacy_bitstream(drv, clock, tmp_path):
     assert "skipped" in report["checksum_calibration"]
     points = report["test"]
     assert not points["2"]["error"] and "checksum_mismatch" not in points["2"]
+    assert "max_latency_cycles" not in points["2"]
     with pytest.raises(RuntimeError):
         ov.program_schedule([(0, 1)])
+    with pytest.raises(RuntimeError):
+        ov.program_release(1000, None)
+    ov.program_release(None, 0)
 
 
 # -- power per point

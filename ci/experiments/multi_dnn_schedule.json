@@ -28,7 +28,13 @@
                     {"name": "fixed_1", "schedule": [[1, 1]]},
                     {"name": "alternate_10000", "schedule": [[0, 10000], [1, 10000]]},
                     {"name": "alternate_1000", "schedule": [[0, 1000], [1, 1000]]},
-                    {"name": "dwell_90_10", "schedule": [[0, 9000], [1, 1000]]}
+                    {"name": "dwell_90_10", "schedule": [[0, 9000], [1, 1000]]},
+                    {"name": "scan_1kfps_dwell_10ms", "schedule": [[0, 10], [1, 10]],
+                     "release_fps": 1000, "deadline_ms": 10},
+                    {"name": "scan_1kfps_dwell_50ms", "schedule": [[0, 50], [1, 50]],
+                     "release_fps": 1000, "deadline_ms": 10},
+                    {"name": "fixed_0_1kfps", "schedule": [[0, 1]],
+                     "release_fps": 1000, "deadline_ms": 10}
                 ]
             }
           }

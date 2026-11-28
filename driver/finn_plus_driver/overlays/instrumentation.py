@@ -118,15 +118,67 @@ class FINNInstrumentationOverlay(Overlay):
 
         Returns:
             Dict with ``num_tuser_values`` (variants selectable through tUSER, ``None`` if
-            the bitstream does not report it) and ``sched_max`` (entries of the schedule
-            table, 0 without a table).
+            the bitstream does not report it), ``sched_max`` (entries of the schedule
+            table, 0 without a table) and ``release`` (whether the real-time release mode
+            exists).
         """
         if not self.has_instrumentation_register("capabilities"):
-            return {"num_tuser_values": None, "sched_max": 0}
+            return {"num_tuser_values": None, "sched_max": 0, "release": False}
         caps = self.instrumentation_read("capabilities")
         return {
             "num_tuser_values": caps & 0xFF,
             "sched_max": (caps >> 8) & 0xFFFF if caps & (1 << 24) else 0,
+            "release": bool(caps & (1 << 25)),
+        }
+
+    def program_release(self, release_period: int | None, deadline: int | None) -> None:
+        """Configure the real-time release mode of the instrumentation.
+
+        Frame k of a run is released ``k * release_period`` cycles after the start and
+        starts once released and accepted by the input; the latencies then count from the
+        release. The instrumentation counts the frames whose latency exceeds ``deadline``
+        cycles. Takes effect with the next start.
+
+        Args:
+            release_period: Cycles between two releases, ``None`` or 0 for free-running
+                input.
+            deadline: Latency limit in cycles for the deadline misses, ``None`` or 0 for
+                none.
+
+        Raises:
+            RuntimeError: If a release period or deadline is given but the bitstream has
+                no release mode.
+            ValueError: If a value is out of range.
+        """
+        for name, value in (("rt_period", release_period), ("rt_deadline", deadline)):
+            value = int(value or 0)
+            # the release time is compared as a signed 32-bit cycle difference
+            limit = (1 << 31) if name == "rt_period" else (1 << 32)
+            if not 0 <= value < limit:
+                raise ValueError(f"{name} must be in 0..{limit - 1} cycles, got {value}")
+            if self.has_instrumentation_register(name):
+                self.instrumentation_write(name, value)
+            elif value:
+                raise RuntimeError(
+                    "The instrumentation of this bitstream has no real-time release mode."
+                )
+
+    def observe_release(self) -> dict:
+        """Read the latency maximum, the release backlog and the deadline misses.
+
+        Returns:
+            Dict with ``max_latency`` (cycles since the reset), ``backlog`` (released frames
+            that have not started), ``backlog_max`` (its maximum since the start) and
+            ``misses`` (frames since the start whose latency exceeded the deadline), or an
+            empty dict if the bitstream does not have these registers.
+        """
+        if not self.has_instrumentation_register("rt_misses"):
+            return {}
+        return {
+            "max_latency": self.instrumentation_read("max_latency"),
+            "backlog": self.instrumentation_read("rt_backlog"),
+            "backlog_max": self.instrumentation_read("rt_backlog_max"),
+            "misses": self.instrumentation_read("rt_misses"),
         }
 
     def program_schedule(self, schedule: Iterable[Sequence[int]] | None) -> int:
@@ -188,6 +240,8 @@ class FINNInstrumentationOverlay(Overlay):
         avg_window_size: int = 64,
         mux_interval: int = 0,
         schedule: Iterable[Sequence[int]] | None = None,
+        release_period: int | None = None,
+        deadline: int | None = None,
     ) -> None:
         """Start the accelerator.
 
@@ -196,10 +250,14 @@ class FINNInstrumentationOverlay(Overlay):
         controls tUSER round-robin scheduling: 0 = fixed tUSER=0, N = advance tUSER
         every N frames. A schedule ``[(variant, frames), ...]`` replaces the round robin:
         the instrumentation replays it from its first entry, wrapping around, and a single
-        entry selects one variant for every frame.
+        entry selects one variant for every frame. A release_period (cycles) releases
+        frame k at k * release_period cycles after the start instead of feeding frames
+        as fast as possible (throttle_interval is ignored then), see program_release;
+        deadline (cycles) is the latency limit of the deadline-miss counter.
         """
         # Load or clear the schedule table first, the replay restarts with the run start
         self.program_schedule(schedule)
+        self.program_release(release_period, deadline)
         # Set seed
         lfsr_seed = (self.seed << 16) & 0xFFFF0000  # upper 16 bits
         self.instrumentation_write("seed", lfsr_seed)
