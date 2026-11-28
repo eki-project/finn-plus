@@ -136,6 +136,21 @@ class Experiment:
         else:
             self._driver_inst = self._driver_class(**self.params_dict)
 
+    def _add_power_to_reports(self, report_dir):
+        """Add the power of the recorded samples to the measurement windows of the reports.
+
+        Driver functions mark the wall-clock span of each measured point with a
+        ``power_window`` entry, see ``finn_plus_driver.power_windows``.
+        """
+        try:
+            from finn_plus_driver.power_windows import annotate_power_window_reports
+
+            samples = self._recorder.get_dfs()[0].to_dict("records")
+            for path in annotate_power_window_reports(report_dir, samples):
+                print(f"[EM] ADDED POWER OF {len(samples)} SAMPLES TO {path}")
+        except Exception as e:  # noqa: BLE001  (a report without power must not fail the run)
+            print(f"[EM] WARNING: could not add the power to the reports: {e}")
+
     def start_experiment(self):
         """Main method to start an experiment.
 
@@ -193,6 +208,7 @@ class Experiment:
             self._recorder.stop()
             self._recorder.save_dfs_to_xlsx(experiment_path, f"{self._name}_run_{i}")
             self._recorder.save_dfs_to_json(experiment_path, f"{self._name}_run_{i}")
+            self._add_power_to_reports(iteration_path)
             self._recorder.reset()
 
             if (

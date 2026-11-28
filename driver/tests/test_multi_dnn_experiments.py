@@ -521,3 +521,69 @@ def test_legacy_bitstream(drv, clock, tmp_path):
     assert not points["2"]["error"] and "checksum_mismatch" not in points["2"]
     with pytest.raises(RuntimeError):
         ov.program_schedule([(0, 1)])
+
+
+# -- power per point
+
+
+def test_window_power():
+    from finn_plus_driver.power_windows import window_power
+
+    samples = [
+        {"timestamp": t, "0V85_power": 2.0 + t, "3V3_power": 1.0, "total_power": 3.0 + t}
+        for t in range(10)
+    ]
+    samples.append({"timestamp": float("nan"), "total_power": 100.0})
+    result = window_power({"t_start": 2.5, "t_end": 5.0, "frames": 500}, samples)
+    assert result["power_samples"] == 3
+    assert result["avg_power_w"] == pytest.approx(7.0)
+    assert result["avg_rail_power_w"] == {"0V85": pytest.approx(6.0), "3V3": 1.0}
+    assert result["energy_per_frame_j"] == pytest.approx(7.0 * 2.5 / 500)
+    empty = window_power({"t_start": 20, "t_end": 30, "frames": 0}, samples)
+    assert empty["power_samples"] == 0
+    assert empty["avg_power_w"] is None and empty["energy_per_frame_j"] is None
+
+
+def test_power_is_added_to_every_point(drv, clock, tmp_path):
+    from finn_plus_driver.power_windows import annotate_power_window_reports
+
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path)
+    t0 = clock.t
+    ov.experiment_ma(
+        report_dir=str(tmp_path / "report"),
+        mux_intervals=[0, 10],
+        instr_runtime=1,
+        num_measurements=5,
+        idle_power_runtime=3,
+    )
+    # the experiment manager samples the board once per second meanwhile: 5 W while idle,
+    # 8 W with the accelerator running
+    report = _read_report(tmp_path, "report_selectableweights.json")
+    points = [*report["test"].values(), *report["checksum_calibration"]["points"].values()]
+    windows = [(p["power_window"]["t_start"], p["power_window"]["t_end"]) for p in points]
+    samples = []
+    # off the window boundaries: with the simulated clock a point starts at the very
+    # instant the one before ends
+    t = t0 + 0.25
+    while t < clock.t:
+        busy = any(a <= t <= b for a, b in windows)
+        samples.append({"timestamp": t, "0V85_power": 6.0 if busy else 3.0, "3V3_power": 2.0})
+        samples[-1]["total_power"] = samples[-1]["0V85_power"] + 2.0
+        t += 0.5
+    changed = annotate_power_window_reports(tmp_path / "report", samples)
+    assert [p.name for p in changed] == ["report_selectableweights.json"]
+    report = _read_report(tmp_path, "report_selectableweights.json")
+    assert report["idle"]["avg_power_w"] == pytest.approx(5.0)
+    assert report["idle"]["energy_per_frame_j"] is None
+    for point in report["test"].values():
+        window = point["power_window"]
+        assert window["t_end"] - window["t_start"] == pytest.approx(5.0)
+        assert window["frames"] == point["run_frames"] == 5000
+        assert point["power_samples"] == 10
+        assert point["avg_power_w"] == pytest.approx(8.0)
+        assert point["avg_rail_power_w"]["0V85"] == pytest.approx(6.0)
+        assert point["energy_per_frame_j"] == pytest.approx(8.0 * 5.0 / 5000)
+    # calibration points carry a window as well
+    for point in report["checksum_calibration"]["points"].values():
+        assert point["avg_power_w"] == pytest.approx(8.0)
