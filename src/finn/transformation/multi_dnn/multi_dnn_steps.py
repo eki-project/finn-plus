@@ -1,9 +1,13 @@
 """Build-flow steps for multi-DNN model construction and collapsing."""
 
 import json
+from onnx import helper
 from pathlib import Path
+from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
+from qonnx.custom_op.registry import getCustomOp
 from qonnx.transformation.general import GiveUniqueNodeNames
+from qonnx.transformation.infer_datatypes import InferDataTypes
 from typing import cast
 
 from finn.builder.build_dataflow_config import DataflowBuildConfig
@@ -20,6 +24,7 @@ from finn.transformation.multi_dnn.multi_dnn_wrapper_transformations import (
 )
 from finn.transformation.multi_dnn.nodecontainer_transformations import NameNodeContainerNodes
 from finn.util.exception import FINNUserError
+from finn.util.logging import log
 
 
 def _resolve_multi_dnn_mode(cfg: DataflowBuildConfig) -> tuple[str, dict | None]:
@@ -71,6 +76,85 @@ def step_collapse_multi_dnn(model: ModelWrapper, cfg: DataflowBuildConfig) -> Mo
     model = model.transform(SpecializeLayers(cfg._resolve_fpga_part()))  # noqa: SLF001
     model = model.transform(GiveUniqueNodeNames())
     model = model.transform(NameNodeContainerNodes())
+    return model
+
+
+#: Producers of co-located outputs whose datatype can be widened: matrix-vector units
+#: without activation, whose output is the accumulator.
+_WIDENABLE_PRODUCERS = ("MVAU_hls", "MVAU_rtl", "VVAU_hls", "VVAU_rtl")
+
+
+def _covering_datatype(dtypes: list) -> DataType:
+    """Return the smallest integer datatype that holds every value of `dtypes`."""
+    lo = min(dt.min() for dt in dtypes)
+    hi = max(dt.max() for dt in dtypes)
+    prefix = "INT" if lo < 0 else "UINT"
+    for bits in range(2 if prefix == "INT" else 1, 65):
+        candidate = DataType[f"{prefix}{bits}"]
+        if candidate.min() <= lo and candidate.max() >= hi:
+            return candidate
+    return DataType[f"{prefix}64"]
+
+
+def step_merge_colocated_outputs(
+    model: ModelWrapper, cfg: DataflowBuildConfig  # noqa: ARG001  (build step signature)
+) -> ModelWrapper:
+    """Join co-located outputs with a MergeMultiHeads instead of a StreamingConcat.
+
+    The Parallel multi-DNN flow concatenates the outputs of the co-located models with a
+    StreamingConcat, which reads its inputs one after the other: N cycles per output
+    vector, so N co-located models that each produce one vector per cycle run at 1/N of
+    their rate. MergeMultiHeads reads one beat of every input per cycle.
+
+    Run after step_minimize_bit_width: MergeMultiHeads needs one input datatype, while the
+    variants' accumulators are minimized separately (their weights differ). Every
+    StreamingConcat_hls whose inputs have the same shape and come directly from MVAU/VVAU
+    layers without activation gets these producers widened to a common datatype and is
+    replaced by a MergeMultiHeads_hls. Other concatenations are left unchanged.
+    """
+    replaced = False
+    for node in list(model.graph.node):
+        if node.op_type != "StreamingConcat_hls":
+            continue
+        shapes = [list(model.get_tensor_shape(i)) for i in node.input]
+        producers = [model.find_producer(i) for i in node.input]
+        if any(sh != shapes[0] for sh in shapes):
+            continue
+        if any(p is None or p.op_type not in _WIDENABLE_PRODUCERS for p in producers):
+            continue
+        insts = [getCustomOp(p) for p in producers]
+        if any(inst.get_nodeattr("noActivation") != 1 for inst in insts):
+            continue
+        common = _covering_datatype([inst.get_output_datatype() for inst in insts])
+        for inst, prod in zip(insts, producers, strict=True):
+            inst.set_nodeattr("accDataType", common.name)
+            inst.set_nodeattr("outputDataType", common.name)
+            model.set_tensor_datatype(prod.output[0], common)
+        merge = helper.make_node(
+            "MergeMultiHeads_hls",
+            list(node.input),
+            list(node.output),
+            domain="finn.custom_op.fpgadataflow.hls",
+            backend="fpgadataflow",
+            name=node.name.replace("StreamingConcat_hls", "MergeMultiHeads_hls"),
+            heads=len(node.input),
+            packed=0,
+            squeezed=1,
+            dtype=common.name,
+            num_elems=int(shapes[0][-1]),
+            num_inputs=[int(x) for x in shapes[0][:-1]],
+        )
+        idx = list(model.graph.node).index(node)
+        model.graph.node.remove(node)
+        model.graph.node.insert(idx, merge)
+        model.set_tensor_datatype(node.output[0], common)
+        log.info(
+            f"{node.name}: joining {len(node.input)} co-located outputs with "
+            f"{merge.name} ({common.name})"
+        )
+        replaced = True
+    if replaced:
+        model = model.transform(InferDataTypes())
     return model
 
 

@@ -284,6 +284,16 @@ class bench_mvau_multi_dnn(bench):
                 "finn.transformation.multi_dnn.multi_dnn_steps.step_maximize_concat_split_simd"
             )
             steps.insert(collapse_idx + 1, {maximize_simd_step: "Collapsed_Model"})
+            if self._params.get("merge_output_heads", False):
+                # join the outputs with one cycle per vector instead of one per model,
+                # after the accumulators are minimized (see step_merge_colocated_outputs)
+                minimize_idx = next(
+                    i for i, st in enumerate(steps) if "step_minimize_bit_width" in st
+                )
+                merge_step = (
+                    "finn.transformation.multi_dnn.multi_dnn_steps.step_merge_colocated_outputs"
+                )
+                steps.insert(minimize_idx + 1, {merge_step: "Collapsed_Model"})
         elif scenario == 3:
             generation = {
                 "mode": "SelectableWeights",
