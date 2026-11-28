@@ -257,6 +257,7 @@ class MakeZYNQProject(Transformation):
         enable_finn_switch: bool = False,
         live_fifo_sizing: bool = False,
         reset_pipeline_stages: int = 0,
+        pr_bitstream_compression: bool = False,
     ) -> None:
         """Initialize MakeZYNQProject with the target platform and clock period.
 
@@ -269,11 +270,14 @@ class MakeZYNQProject(Transformation):
             reset_pipeline_stages: Reset stages the kernels were stitched with (see
                 `CreateStitchedIP`); the DFX wrappers wait for this pipelined reset
                 after every partial reconfiguration.
+            pr_bitstream_compression: Compress the partial bitstreams
+                (BITSTREAM.GENERAL.COMPRESS).
         """
         super().__init__()
         self.platform = platform
         self.period_ns = period_ns
         self.reset_pipeline_stages = reset_pipeline_stages
+        self.pr_bitstream_compression = pr_bitstream_compression
         self.enable_finn_switch = enable_finn_switch
         self.live_fifo_sizing = live_fifo_sizing
         self.enable_debug = 1 if enable_debug else 0
@@ -1681,6 +1685,9 @@ class MakeZYNQProject(Transformation):
             )
 
         pr_config.append("open_run synth_1 -name synth_1")
+        if self.pr_bitstream_compression:
+            # saved into the constraints below, so every configuration's run inherits it
+            pr_config.append("set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]")
 
         cell_names: list[str] = []
         pblock_names: list[str] = []
@@ -1818,6 +1825,7 @@ class ZynqBuild(Transformation):
         partition_model_dir: Path | str | None = None,
         reset_pipeline_stages: int = 0,
         stream_register_slices: bool = False,
+        pr_bitstream_compression: bool = False,
     ) -> None:
         """Initialize ZynqBuild with platform and build settings.
 
@@ -1834,6 +1842,8 @@ class ZynqBuild(Transformation):
                 kernels (see `CreateStitchedIP`).
             stream_register_slices: Register slice in front of every node input another
                 node drives (`DataflowBuildConfig.stream_register_slices`).
+            pr_bitstream_compression: Compress the partial bitstreams of a partial-
+                reconfiguration build (`DataflowBuildConfig.pr_bitstream_compression`).
         """
         super().__init__()
         self.fpga_part = pynq_part_map[platform]
@@ -1847,6 +1857,7 @@ class ZynqBuild(Transformation):
         self.live_fifo_sizing = live_fifo_sizing
         self.reset_pipeline_stages = reset_pipeline_stages
         self.stream_register_slices = stream_register_slices
+        self.pr_bitstream_compression = pr_bitstream_compression
         self.partition_model_dir = (
             str(partition_model_dir) if partition_model_dir is not None else None
         )
@@ -1927,6 +1938,7 @@ class ZynqBuild(Transformation):
                 enable_finn_switch=enable_finn_switch,
                 live_fifo_sizing=self.live_fifo_sizing,
                 reset_pipeline_stages=self.reset_pipeline_stages,
+                pr_bitstream_compression=self.pr_bitstream_compression,
             )
         )
 
