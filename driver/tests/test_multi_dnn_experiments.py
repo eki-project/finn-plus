@@ -118,6 +118,8 @@ class FakeInstrumentation:
         self.regs = dict.fromkeys(self.names, 0)
         self.table = [0] * sched_max
         self.fps = 1000.0
+        # pipeline time lost per variant switch
+        self.switch_cost_s = 0.0
         self.variant_checksums = {v: 0x100 * (v + 1) + 7 for v in range(num_variants)}
         # frames after which the pipeline stops completing frames (None: never)
         self.stall_after_frames = None
@@ -134,10 +136,25 @@ class FakeInstrumentation:
         self.t_start = None
         self.regs["cfg"] = 0
 
+    def period(self):
+        """Frames and variant switches of one period of the current tUSER sequence."""
+        sched_len = self.regs.get("sched_len", 0)
+        if sched_len:
+            words = self.table[: min(sched_len, self.sched_max)]
+            variants = [w >> 24 for w in words]
+            frames = sum(max(w & 0xFFFFFF, 1) for w in words)
+            return frames, sum(1 for i, v in enumerate(variants) if v != variants[i - 1])
+        m = self.regs["mux_interval"]
+        if m == 0 or self.num_variants == 1:
+            return 1, 0
+        return m * self.num_variants, self.num_variants
+
     def frames(self):
         if self.t_start is None:
             return 0
-        n = int(self.fps * (self.clock.t - self.t_start))
+        frames, switches = self.period()
+        fps = frames / (frames / self.fps + switches * self.switch_cost_s)
+        n = int(fps * (self.clock.t - self.t_start) + 1e-6)
         if self.stall_after_frames is not None:
             n = min(n, self.stall_after_frames)
         return n
@@ -329,12 +346,21 @@ def test_sweep_reports_every_point(drv, clock, tmp_path):
         num_measurements=3,
     )
     report = _read_report(tmp_path, "report_selectableweights.json")
+    calibration = report["checksum_calibration"]
+    assert calibration["variant_checksums"] == {"0": 0x107, "1": 0x207}
+    assert not calibration["error"] and not calibration["variants_identical"]
+    assert calibration["points"]["1"]["observed_checksums"] == [0x207]
     points = report["test"]
     assert list(points) == ["0", "100", "1"]
     for point in points.values():
         assert not point["error"] and not point["stalled"]
+        assert not point["checksum_mismatch"]
         assert point["run_frames"] == 3000
     assert points["0"]["observed_checksums"] == [hw.variant_checksums[0]]
+    assert points["0"]["variants_seen"] == [0]
+    assert points["0"]["frames_per_variant"] == {"0": 3000}
+    assert points["100"]["frames_per_variant"] == {"0": 1500, "1": 1500}
+    assert points["100"]["switches"] == 29
     assert points["100"]["mux_frequency_hz"] == pytest.approx(10.0)
     # the sweep leaves the schedule table unused
     assert hw.regs["sched_len"] == 0
@@ -373,6 +399,106 @@ def test_schedule_experiment(drv, clock, tmp_path):
     assert fixed["observed_checksums"] == [hw.variant_checksums[1]]
 
 
+def test_switch_time_is_estimated(drv, clock, tmp_path):
+    hw = FakeInstrumentation(clock)
+    hw.switch_cost_s = 0.002
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.experiment_ma(
+        report_dir=str(tmp_path / "report"),
+        mux_intervals=[0, 50],
+        instr_runtime=1,
+        num_measurements=4,
+    )
+    points = _read_report(tmp_path, "report_selectableweights.json")["test"]
+    assert points["0"]["estimated_switching_time_s"] == pytest.approx(0.0, abs=2e-3)
+    assert points["0"]["estimated_time_per_switch_ms"] is None
+    # 4 s at 100 frames + 2 switches per 0.104 s
+    assert points["50"]["switches"] > 70
+    assert points["50"]["estimated_time_per_switch_ms"] == pytest.approx(2.0, rel=0.05)
+
+
+def test_checksum_mismatch_is_flagged(drv, clock, tmp_path):
+    hw = FakeInstrumentation(clock)
+    # wrong outputs of variant 1 after the two calibration runs
+    hw.corrupt_variant = 1
+    hw.corrupt_from_start = 2
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.experiment_schedule(
+        report_dir=str(tmp_path / "report"),
+        # reads after 500, 1000 and 1500 frames see variants 0, 1 and 0
+        schedules=[[[0, 1]], [[1, 1]], [[0, 700], [1, 300]]],
+        instr_runtime=0.5,
+        num_measurements=3,
+    )
+    report = _read_report(tmp_path, "report_selectableweights_schedule.json")
+    assert not report["checksum_calibration"]["error"]
+    points = report["test"]
+    assert not points["schedule_0"]["checksum_mismatch"] and not points["schedule_0"]["error"]
+    assert points["schedule_1"]["checksum_mismatch"] and points["schedule_1"]["error"]
+    assert points["schedule_1"]["unknown_checksums"] == [0xBAD001]
+    assert points["schedule_2"]["checksum_mismatch"]
+    assert points["schedule_2"]["variants_seen"] == [0]
+
+
+@pytest.mark.parametrize("identical_ok", [False, True])
+def test_identical_variants(drv, clock, tmp_path, identical_ok):
+    hw = FakeInstrumentation(clock)
+    hw.variant_checksums = {0: 0x4242, 1: 0x4242}
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.experiment_ma(
+        report_dir=str(tmp_path / "report"),
+        mux_intervals=[1],
+        instr_runtime=1,
+        num_measurements=2,
+        variants_identical_ok=identical_ok,
+    )
+    report = _read_report(tmp_path, "report_selectableweights.json")
+    calibration = report["checksum_calibration"]
+    assert calibration["variants_identical"]
+    assert calibration["error"] is not identical_ok
+    # identical variants still match their (common) checksum
+    assert not report["test"]["1"]["checksum_mismatch"]
+
+
+def test_unstable_calibration_is_an_error(drv, clock, tmp_path):
+    hw = FakeInstrumentation(clock)
+    hw.stall_after_frames = 0
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.experiment_ma(
+        report_dir=str(tmp_path / "report"), mux_intervals=[0], instr_runtime=1, num_measurements=2
+    )
+    calibration = _read_report(tmp_path, "report_selectableweights.json")["checksum_calibration"]
+    # no frames at all: no checksum to record
+    assert calibration["error"] and calibration["variant_checksums"] == {"0": None, "1": None}
+
+
+def test_partial_reconfiguration_reloads_rm0(drv, clock, tmp_path, monkeypatch):
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path, multidnn_mode="PartialReconfiguration")
+    loads = []
+
+    class FakeDFX:
+        max_num_rm = 2
+
+        def load_rm(self, rm_id, vsm):
+            loads.append((rm_id, vsm, hw.starts))
+            return False
+
+    monkeypatch.setattr(
+        type(ov), "_setup_reconfiguration", lambda self, folder, prefix: (["sock_1"], FakeDFX())
+    )
+    ov.experiment_ma(
+        report_dir=str(tmp_path / "report"),
+        mux_intervals=[0, 10],
+        instr_runtime=1,
+        num_measurements=2,
+    )
+    report = _read_report(tmp_path, "report_pr.json")
+    assert set(report["test"]) == {"0", "10"}
+    # RM 0 before each of the two calibration runs and the two sweep points
+    assert loads == [(0, "sock_1", 0), (0, "sock_1", 1), (0, "sock_1", 2), (0, "sock_1", 3)]
+
+
 def test_schedule_variant_out_of_range(drv, clock, tmp_path):
     hw = FakeInstrumentation(clock, num_variants=2)
     ov = make_overlay(drv, hw, tmp_path)
@@ -389,7 +515,9 @@ def test_legacy_bitstream(drv, clock, tmp_path):
         instr_runtime=1,
         num_measurements=2,
     )
-    points = _read_report(tmp_path, "report_selectableweights.json")["test"]
-    assert not points["2"]["error"]
+    report = _read_report(tmp_path, "report_selectableweights.json")
+    assert "skipped" in report["checksum_calibration"]
+    points = report["test"]
+    assert not points["2"]["error"] and "checksum_mismatch" not in points["2"]
     with pytest.raises(RuntimeError):
         ov.program_schedule([(0, 1)])

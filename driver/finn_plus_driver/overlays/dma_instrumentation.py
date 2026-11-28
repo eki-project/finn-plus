@@ -624,8 +624,166 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             else 0,
         }
 
+    def _num_variants(self, kwargs: dict, dfx: Any) -> int | None:
+        """Number of variants: kwarg ``num_variants``, the bitstream or the PR modules."""
+        if kwargs.get("num_variants") is not None:
+            return int(kwargs["num_variants"])
+        num_variants = self.instrumentation_capabilities()["num_tuser_values"]
+        if num_variants:
+            return num_variants
+        return dfx.max_num_rm if dfx is not None else None
+
+    def _calibrate_variant_checksums(
+        self,
+        *,
+        num_variants: int | None,
+        runtime: float,
+        avg_window_size: int,
+        variants_identical_ok: bool,
+        socket_names: list[str],
+        dfx: Any,
+    ) -> dict:
+        """Run every variant on its own and record the checksum of its frames.
+
+        All generated input frames are identical, so the frame checksum identifies the
+        variant that computed a frame. Variant k runs with the schedule ``[(k, 1)]`` for
+        two reads ``runtime / 2`` apart (for PR the first frame reconfigures to RM k
+        through the tUSER path, like every switch of the sweep).
+
+        Args:
+            num_variants: Number of variants, ``None`` if unknown.
+            runtime: Run time per variant in seconds.
+            avg_window_size: Sliding averaging window of the instrumentation in frames.
+            variants_identical_ok: Whether variants are meant to compute identical outputs.
+            socket_names: PR sockets that have to be reset to RM 0 first.
+            dfx: DFX Controller of the PR sockets.
+
+        Returns:
+            The ``checksum_calibration`` report entry. ``variant_checksums`` maps each
+            variant to its checksum (``None`` if it completed no frames).
+        """
+        if self.instrumentation_capabilities()["sched_max"] == 0:
+            print("Checksum calibration skipped: the instrumentation has no schedule table")
+            return {"skipped": "the instrumentation has no schedule table"}
+        if not num_variants:
+            print("Checksum calibration skipped: the number of variants is unknown")
+            return {"skipped": "the number of variants is unknown, set num_variants"}
+        points = {}
+        checksums: dict[int, int | None] = {}
+        error = False
+        for k in range(num_variants):
+            point = self._measure_point(
+                f"checksum calibration variant {k}",
+                instr_runtime=runtime / 2,
+                num_measurements=2,
+                avg_window_size=avg_window_size,
+                schedule=[(k, 1)],
+                socket_names=socket_names,
+                dfx=dfx,
+            )
+            observed = point["observed_checksums"]
+            # more than one checksum while a single variant runs: the outputs are not
+            # deterministic, or the variant did not switch in before the first read
+            point["checksum_unstable"] = len(observed) > 1
+            point["throughput_run_fps"] = self._run_avg_fps(point)
+            checksums[k] = point["checksum"] if observed else None
+            error = error or point["error"] or not observed or point["checksum_unstable"]
+            points[str(k)] = point
+        known = [c for c in checksums.values() if c is not None]
+        identical = len(set(known)) < len(known)
+        if identical:
+            print(
+                "Checksum calibration: variants compute identical outputs: "
+                + ", ".join(f"{k}: 0x{c:06x}" for k, c in checksums.items() if c is not None)
+            )
+        return {
+            "variant_checksums": {str(k): c for k, c in checksums.items()},
+            "variant_checksums_hex": {
+                str(k): None if c is None else f"0x{c:06x}" for k, c in checksums.items()
+            },
+            "variants_identical": identical,
+            "variants_identical_ok": variants_identical_ok,
+            "error": error or (identical and not variants_identical_ok),
+            "runtime_s": runtime,
+            "points": points,
+        }
+
+    def _check_point(
+        self, point: dict, calibration: dict, schedule: list[tuple[int, int]] | None
+    ) -> None:
+        """Add the variant accounting and the checksum check to a measured point.
+
+        Args:
+            point: Report entry of the point, updated in place.
+            calibration: The ``checksum_calibration`` entry.
+            schedule: Schedule equivalent to the tUSER sequence of the point, ``None`` if
+                it is not known.
+        """
+        variant_checksums = {
+            int(k): c for k, c in calibration.get("variant_checksums", {}).items() if c is not None
+        }
+        if schedule is not None:
+            frames_per_variant, switches = schedule_frame_stats(schedule, point["run_frames"])
+            point["switches"] = switches
+            point["frames_per_variant"] = {str(v): n for v, n in sorted(frames_per_variant.items())}
+            # Time the frames of each variant take at the throughput of that variant on its
+            # own; the rest of the run time is spent switching
+            fps = {
+                int(k): p["throughput_run_fps"]
+                for k, p in calibration.get("points", {}).items()
+                if p.get("throughput_run_fps")
+            }
+            if all(v in fps for v in frames_per_variant):
+                per_variant = {v: n / fps[v] for v, n in frames_per_variant.items()}
+                run_time_s = point["run_cycles"] / (self.fclk_mhz_actual * 1e6)
+                switching_s = run_time_s - sum(per_variant.values())
+                point["estimated_time_per_variant_s"] = {
+                    str(v): round(t, 6) for v, t in sorted(per_variant.items())
+                }
+                point["estimated_switching_time_s"] = round(switching_s, 6)
+                point["estimated_time_per_switch_ms"] = (
+                    round(switching_s / switches * 1e3, 6) if switches > 0 else None
+                )
+        if variant_checksums:
+            observed = point["observed_checksums"]
+            unknown = [c for c in observed if c not in variant_checksums.values()]
+            point["checksum_mismatch"] = bool(unknown)
+            point["unknown_checksums"] = unknown
+            point["variants_seen"] = sorted(
+                k for k, c in variant_checksums.items() if c in observed
+            )
+            if unknown:
+                print(
+                    f"Checksum mismatch: frame checksum(s) "
+                    f"{', '.join(f'0x{c:06x}' for c in unknown)} belong to no variant"
+                )
+                point["error"] = True
+
     def experiment_ma(self, **kwargs: Any) -> int:
-        """Run a multi-DNN reconfiguration experiment and save results."""
+        """Run a multi-DNN reconfiguration experiment and save results.
+
+        Sweeps the round-robin interval ``mux_intervals``. Before the sweep every variant
+        runs on its own to record its frame checksum (``checksum_check``), every sweep point
+        then flags checksums that belong to no variant.
+
+        Keyword Args:
+            mux_intervals: Frames per variant of the round robin (0: variant 0 only).
+            instr_runtime: Seconds between two reads of the instrumentation (default 1).
+            num_measurements: Reads per point (default 10).
+            avg_window_size: Sliding averaging window in frames (default 64).
+            checksum_check: Calibrate and check the per-variant checksums (default True).
+            checksum_calibration_runtime: Run time per variant of the calibration in s
+                (default 1).
+            variants_identical_ok: Variants are meant to compute identical outputs, so equal
+                checksums are no error (default False).
+            num_variants: Number of variants, if the bitstream does not report it.
+            measure_reconfiguration_time: Also time full and partial reconfigurations.
+            pr_bitstream_prefix: Name prefix of the PR sockets.
+            report_dir: Directory of the report.
+
+        Returns:
+            0 on completion; problems are flagged in the report.
+        """
         report_dir = kwargs.get("report_dir")
         Path(report_dir).mkdir(parents=True, exist_ok=True)
         report = {}
@@ -696,6 +854,18 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
 
         partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
         socket_names, dfx = self._setup_reconfiguration(pr_bitstream_folder, socket_prefix)
+        num_variants = self._num_variants(kwargs, dfx)
+        calibration = {"skipped": "disabled by checksum_check"}
+        if kwargs.get("checksum_check", True):
+            calibration = self._calibrate_variant_checksums(
+                num_variants=num_variants,
+                runtime=kwargs.get("checksum_calibration_runtime", 1.0),
+                avg_window_size=avg_window_size,
+                variants_identical_ok=kwargs.get("variants_identical_ok", False),
+                socket_names=socket_names,
+                dfx=dfx,
+            )
+        report["checksum_calibration"] = calibration
 
         # Sweep mux_interval: how many frames each tUSER value is held before the
         # instrumentation wrapper advances to the next one in round-robin order.
@@ -716,7 +886,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 dfx=dfx,
             )
             run_avg_fps = self._run_avg_fps(point)
-            test_results[mux_interval] = {
+            point = {
                 "mux_interval": mux_interval,
                 # switches of the selected RM per second (F_mux)
                 "mux_frequency_hz": round(run_avg_fps / mux_interval, 3)
@@ -724,6 +894,15 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 else 0.0,
                 **point,
             }
+            # the round robin as a schedule: num_variants entries of mux_interval frames
+            if mux_interval == 0:
+                equivalent = [(0, 1)]
+            elif num_variants:
+                equivalent = [(k, mux_interval) for k in range(num_variants)]
+            else:
+                equivalent = None
+            self._check_point(point, calibration, equivalent)
+            test_results[mux_interval] = point
         report["test"] = test_results
         del dfx
 
@@ -844,6 +1023,11 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             instr_runtime: Seconds between two reads of the instrumentation (default 1).
             num_measurements: Reads per schedule (default 10).
             avg_window_size: Sliding averaging window in frames (default 64).
+            checksum_check, checksum_calibration_runtime, variants_identical_ok,
+            num_variants: Per-variant checksum calibration and check, see
+                ``experiment_ma``. With the calibration, every schedule also reports the
+                time its frames take at the throughput of their variant alone and the
+                switching time that remains.
             pr_bitstream_prefix: Name prefix of the PR sockets.
             report_dir: Directory of the report.
 
@@ -863,7 +1047,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         if not specs:
             raise ValueError("experiment_schedule needs the 'schedules' or 'schedule' kwarg")
         schedules = load_schedules(specs, self._schedule_search_dirs(kwargs.get("schedule_dir")))
-        num_variants = self.instrumentation_capabilities()["num_tuser_values"]
+        num_variants = self._num_variants(kwargs, None)
         for name, schedule in schedules:
             unknown = sorted({v for v, _ in schedule if num_variants and v >= num_variants})
             if unknown:
@@ -879,6 +1063,17 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
 
         self.set_current_mode("instr")
         socket_names, dfx = self._setup_reconfiguration(pr_bitstream_folder, socket_prefix)
+        num_variants = self._num_variants(kwargs, dfx)
+        calibration = {"skipped": "disabled by checksum_check"}
+        if kwargs.get("checksum_check", True):
+            calibration = self._calibrate_variant_checksums(
+                num_variants=num_variants,
+                runtime=kwargs.get("checksum_calibration_runtime", 1.0),
+                avg_window_size=avg_window_size,
+                variants_identical_ok=kwargs.get("variants_identical_ok", False),
+                socket_names=socket_names,
+                dfx=dfx,
+            )
 
         fclk = self.fclk_mhz_actual * 1e6
         test_results = {}
@@ -892,12 +1087,12 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 socket_names=socket_names,
                 dfx=dfx,
             )
-            frames_per_variant, switches = schedule_frame_stats(schedule, point["run_frames"])
+            _, switches = schedule_frame_stats(schedule, point["run_frames"])
             switches_per_period = sum(
                 1 for i, (v, _) in enumerate(schedule) if v != schedule[i - 1][0]
             )
             run_time_s = point["run_cycles"] / fclk
-            test_results[name] = {
+            point = {
                 "schedule_name": name,
                 "schedule": [list(entry) for entry in schedule],
                 "schedule_period_frames": sum(f for _, f in schedule),
@@ -906,14 +1101,19 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 "mux_interval": None,
                 # measured variant switches per second (F_mux)
                 "mux_frequency_hz": round(switches / run_time_s, 3) if run_time_s > 0 else 0.0,
-                "switches": switches,
-                "frames_per_variant": {str(v): n for v, n in sorted(frames_per_variant.items())},
                 **point,
             }
+            # adds switches and frames_per_variant
+            self._check_point(point, calibration, schedule)
+            test_results[name] = point
         del dfx
 
         partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
-        report = {"test": test_results, "fclk_mhz": self.fclk_mhz}
+        report = {
+            "test": test_results,
+            "checksum_calibration": calibration,
+            "fclk_mhz": self.fclk_mhz,
+        }
         mode_tag = "pr" if partial_reconfiguration else "selectableweights"
         reportfile = Path(report_dir) / f"report_{mode_tag}_schedule.json"
         with reportfile.open("w") as f:
