@@ -122,19 +122,52 @@ def release_settings(settings: dict, fclk_hz: float) -> tuple[int, int]:
     return period, deadline
 
 
+def round_robin_schedule(frames: int, num_variants: int | None) -> list[tuple[int, int]]:
+    """Return the schedule that runs every variant for ``frames`` frames in turn.
+
+    Args:
+        frames: Consecutive frames per variant.
+        num_variants: Number of variants of the design.
+
+    Returns:
+        ``[(0, frames), (1, frames), ..., (num_variants - 1, frames)]``.
+
+    Raises:
+        ValueError: If the number of variants is unknown.
+    """
+    if not num_variants:
+        raise ValueError(
+            "A round_robin schedule needs the number of variants: the bitstream does not "
+            "report it, set the num_variants kwarg"
+        )
+    return [(variant, int(frames)) for variant in range(int(num_variants))]
+
+
+def _schedule_entry(spec: dict, num_variants: int | None) -> Any:
+    """The schedule of a dict spec: its ``schedule``, or its ``round_robin`` expanded."""
+    if "round_robin" in spec:
+        if "schedule" in spec:
+            raise ValueError("Give either schedule or round_robin, not both")
+        return round_robin_schedule(spec["round_robin"], num_variants)
+    return spec["schedule"]
+
+
 def load_schedules(
-    specs: Sequence[Any], search_dirs: Sequence[Path]
+    specs: Sequence[Any], search_dirs: Sequence[Path], num_variants: int | None = None
 ) -> list[tuple[str, list[tuple[int, int]], dict]]:
     """Resolve the schedules given to ``experiment_schedule``.
 
     Each item is an inline list ``[[variant, frames], ...]``, a JSON string of such a list, the
     path of a JSON file holding such a list (or a dict with a ``schedule`` and optional
-    ``name`` entry), or a dict ``{"name": ..., "schedule": <any of the above>}``. Dicts may
-    also hold release settings (``RELEASE_KEYS``) for their schedule.
+    ``name`` entry), or a dict ``{"name": ..., "schedule": <any of the above>}``. In a dict,
+    ``"round_robin": frames`` may replace the schedule: every variant of the design for
+    ``frames`` frames in turn, so the same spec fits designs with any number of variants.
+    Dicts may also hold release settings (``RELEASE_KEYS``) for their schedule.
 
     Args:
         specs: The schedule specifications.
         search_dirs: Directories that relative file paths are looked up in, in order.
+        num_variants: Number of variants of the design, for ``round_robin`` schedules.
 
     Returns:
         Unique names, the validated schedules and their release settings.
@@ -151,7 +184,7 @@ def load_schedules(
         if isinstance(spec, dict):
             name = spec.get("name")
             options = {k: spec[k] for k in RELEASE_KEYS if k in spec}
-            spec = spec["schedule"]
+            spec = _schedule_entry(spec, num_variants)
         if isinstance(spec, str) and spec.lstrip().startswith(("[", "{")):
             spec = json.loads(spec)
         if isinstance(spec, str):
@@ -169,7 +202,7 @@ def load_schedules(
             if name is None:
                 name = spec.get("name")
             options = {**{k: spec[k] for k in RELEASE_KEYS if k in spec}, **options}
-            spec = spec["schedule"]
+            spec = _schedule_entry(spec, num_variants)
         if name is None:
             name = f"schedule_{index}"
         unique = str(name)
@@ -1229,11 +1262,19 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         schedule with the fields of an ``experiment_ma`` sweep point plus the schedule, the
         frames completed per variant and the number of variant switches.
 
+        A design without per-frame variant selection (co-location, a single DNN) runs every
+        model on every frame: each schedule then only sets the release settings of its
+        point (``schedule_applied`` false, no switches, no checksum calibration), so that
+        one experiment config measures all multi-DNN modes alike. Its report is
+        ``report_<parallel|single>_schedule.json``.
+
         Keyword Args:
             schedules: List of schedules. Each is an inline list ``[[variant, frames], ...]``,
                 a JSON string of one, the path of a JSON file holding one (relative paths are
                 looked up in ``schedule_dir``, the deployment directory, the bitfile directory
-                and the working directory), or ``{"name": ..., "schedule": ...}``.
+                and the working directory), or ``{"name": ..., "schedule": ...}``; in a dict,
+                ``"round_robin": frames`` runs every variant of the design for ``frames``
+                frames in turn.
             schedule: A single schedule, used if ``schedules`` is not given.
             schedule_dir: Additional directory for relative schedule file paths.
             instr_runtime: Seconds between two reads of the instrumentation (default 1).
@@ -1256,21 +1297,20 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         """
         report_dir = kwargs.get("report_dir")
         Path(report_dir).mkdir(parents=True, exist_ok=True)
-        if self.multidnn_mode not in SWEEP_MODES:
-            raise RuntimeError(
-                f"experiment_schedule needs a design with per-frame variant selection "
-                f"({', '.join(SWEEP_MODES)}), this one is {self.multidnn_mode}."
-            )
+        # without per-frame variant selection every frame runs every (co-located) model
+        selectable = self.multidnn_mode in SWEEP_MODES
         specs = kwargs.get("schedules")
         if specs is None and kwargs.get("schedule") is not None:
             specs = [kwargs["schedule"]]
         if not specs:
             raise ValueError("experiment_schedule needs the 'schedules' or 'schedule' kwarg")
-        schedules = load_schedules(specs, self._schedule_search_dirs(kwargs.get("schedule_dir")))
-        num_variants = self._num_variants(kwargs, None)
+        num_variants = self._num_variants(kwargs, None) if selectable else 1
+        schedules = load_schedules(
+            specs, self._schedule_search_dirs(kwargs.get("schedule_dir")), num_variants
+        )
         for name, schedule, _ in schedules:
             unknown = sorted({v for v, _ in schedule if num_variants and v >= num_variants})
-            if unknown:
+            if unknown and selectable:
                 raise ValueError(
                     f"Schedule {name} selects variant(s) {unknown}, the design has "
                     f"{num_variants} variants."
@@ -1291,14 +1331,19 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         avg_window_size = kwargs.get("avg_window_size", 64)
         num_measurements = kwargs.get("num_measurements", 10)
         partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
-        mode_tag = "pr" if partial_reconfiguration else "selectableweights"
+        if selectable:
+            mode_tag = "pr" if partial_reconfiguration else "selectableweights"
+        else:
+            mode_tag = (self.multidnn_mode or "single").lower()
         reportfile = Path(report_dir) / f"report_{mode_tag}_schedule.json"
 
         self.set_current_mode("instr")
         socket_names, dfx = self._setup_reconfiguration(pr_bitstream_folder, socket_prefix)
-        num_variants = self._num_variants(kwargs, dfx)
         calibration = {"skipped": "disabled by checksum_check"}
-        if kwargs.get("checksum_check", True):
+        if not selectable:
+            calibration = {"skipped": "no per-frame variant selection"}
+        elif kwargs.get("checksum_check", True):
+            num_variants = self._num_variants(kwargs, dfx)
             calibration = self._calibrate_variant_checksums(
                 num_variants=num_variants,
                 runtime=kwargs.get("checksum_calibration_runtime", 1.0),
@@ -1324,20 +1369,23 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 instr_runtime=instr_runtime,
                 num_measurements=num_measurements,
                 avg_window_size=avg_window_size,
-                schedule=schedule,
+                schedule=schedule if selectable else None,
                 socket_names=socket_names,
                 dfx=dfx,
                 release_period=release_period,
                 deadline=deadline,
             )
-            _, switches = schedule_frame_stats(schedule, point["run_frames"])
-            switches_per_period = sum(
-                1 for i, (v, _) in enumerate(schedule) if v != schedule[i - 1][0]
-            )
+            switches, switches_per_period = 0, 0
+            if selectable:
+                _, switches = schedule_frame_stats(schedule, point["run_frames"])
+                switches_per_period = sum(
+                    1 for i, (v, _) in enumerate(schedule) if v != schedule[i - 1][0]
+                )
             run_time_s = point["run_cycles"] / fclk
             point = {
                 "schedule_name": name,
                 "schedule": [list(entry) for entry in schedule],
+                "schedule_applied": selectable,
                 "schedule_period_frames": sum(f for _, f in schedule),
                 "schedule_switches_per_period": switches_per_period,
                 # no round robin: the schedule selects the variants
@@ -1347,7 +1395,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 **point,
             }
             # adds switches and frames_per_variant
-            self._check_point(point, calibration, schedule)
+            self._check_point(point, calibration, schedule if selectable else None)
+            point.setdefault("switches", switches)
             test_results[name] = point
             # after every point, so that an aborted run keeps the points measured so far
             with reportfile.open("w") as f:
