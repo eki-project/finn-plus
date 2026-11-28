@@ -9,6 +9,7 @@ import time
 from collections.abc import Sequence
 from finn_plus_driver.overlays.dma import FINNDMAOverlay
 from finn_plus_driver.overlays.instrumentation import FINNInstrumentationOverlay, normalize_schedule
+from finn_plus_driver.power_windows import power_window
 from pathlib import Path
 from pynq import Bitstream, allocate
 from typing import Any
@@ -539,6 +540,10 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         self.start_accelerator(
             avg_window_size=avg_window_size, mux_interval=mux_interval, schedule=schedule
         )
+        # wall-clock span of the run, to attribute the power samples of the experiment
+        # manager to this point (see finn_plus_driver.power_windows)
+        t_start = time.time()
+        t_end = t_start
         samples = []
         any_error = False
         # A stalled pipeline stops completing frames. The overhead of a switch is not
@@ -563,6 +568,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 run_cycles,
                 run_frames,
             ) = self.observe_instrumentation(debug_print=False)
+            t_end = time.time()
             any_error = any_error or overflow_err or underflow_err or interval == 0
             stalled = stalled or run_frames <= prev_run_frames
             prev_run_frames = run_frames
@@ -622,7 +628,25 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             "pipeline_depth": round(avg_latency_mean / avg_interval_mean, 2)
             if avg_interval_mean != 0
             else 0,
+            # the experiment manager adds avg_power_w and energy_per_frame_j for this span
+            "power_window": power_window(t_start, t_end, last_run_frames),
         }
+
+    def _measure_idle(self, runtime: float) -> dict:
+        """Hold the stopped accelerator for a power baseline.
+
+        Args:
+            runtime: Seconds to wait.
+
+        Returns:
+            Report entry with the ``power_window`` of the idle time.
+        """
+        self.reset_accelerator()
+        self.set_current_mode("instr")
+        self.stop_accelerator()
+        t_start = time.time()
+        time.sleep(runtime)
+        return {"runtime_s": runtime, "power_window": power_window(t_start, time.time(), 0)}
 
     def _num_variants(self, kwargs: dict, dfx: Any) -> int | None:
         """Number of variants: kwarg ``num_variants``, the bitstream or the PR modules."""
@@ -777,9 +801,16 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             variants_identical_ok: Variants are meant to compute identical outputs, so equal
                 checksums are no error (default False).
             num_variants: Number of variants, if the bitstream does not report it.
+            idle_power_runtime: Seconds to hold the stopped accelerator before the sweep, for
+                a power baseline in the ``idle`` entry (default 0: none).
             measure_reconfiguration_time: Also time full and partial reconfigurations.
             pr_bitstream_prefix: Name prefix of the PR sockets.
             report_dir: Directory of the report.
+
+        Every point (and ``idle``) has a ``power_window`` with its wall-clock span and
+        completed frames; the experiment manager of the CI adds ``avg_power_w``,
+        ``avg_rail_power_w``, ``power_samples`` and ``energy_per_frame_j`` from the board
+        power it samples meanwhile.
 
         Returns:
             0 on completion; problems are flagged in the report.
@@ -801,6 +832,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         if self.multidnn_mode not in SWEEP_MODES:
             # co-location (or a single DNN): nothing to switch, one measurement
             self.start_accelerator(avg_window_size=avg_window_size)
+            t_start = time.time()
             # read num_measurements times, the pipeline must complete frames in between
             stalled = False
             prev_run_frames = 0
@@ -821,6 +853,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 ) = self.observe_instrumentation(debug_print=False)
                 stalled = stalled or run_frames <= prev_run_frames
                 prev_run_frames = run_frames
+            t_end = time.time()
             self.stop_accelerator()
             fclk = self.fclk_mhz_actual * 1e6
             report = {
@@ -845,6 +878,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 else 0,
                 "min_pipeline_depth": round(min_latency / interval, 2) if interval != 0 else 0,
                 "pipeline_depth": round(latency / interval, 2) if interval != 0 else 0,
+                "power_window": power_window(t_start, t_end, run_frames),
             }
             mode_tag = (self.multidnn_mode or "single").lower()
             reportfile = Path(report_dir) / f"report_{mode_tag}.json"
@@ -866,6 +900,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 dfx=dfx,
             )
         report["checksum_calibration"] = calibration
+        if kwargs.get("idle_power_runtime", 0) > 0:
+            report["idle"] = self._measure_idle(kwargs["idle_power_runtime"])
 
         # Sweep mux_interval: how many frames each tUSER value is held before the
         # instrumentation wrapper advances to the next one in round-robin order.
@@ -1028,6 +1064,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 ``experiment_ma``. With the calibration, every schedule also reports the
                 time its frames take at the throughput of their variant alone and the
                 switching time that remains.
+            idle_power_runtime: Power baseline, see ``experiment_ma``.
             pr_bitstream_prefix: Name prefix of the PR sockets.
             report_dir: Directory of the report.
 
@@ -1075,6 +1112,10 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 dfx=dfx,
             )
 
+        idle = None
+        if kwargs.get("idle_power_runtime", 0) > 0:
+            idle = self._measure_idle(kwargs["idle_power_runtime"])
+
         fclk = self.fclk_mhz_actual * 1e6
         test_results = {}
         for name, schedule in schedules:
@@ -1114,6 +1155,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             "checksum_calibration": calibration,
             "fclk_mhz": self.fclk_mhz,
         }
+        if idle is not None:
+            report["idle"] = idle
         mode_tag = "pr" if partial_reconfiguration else "selectableweights"
         reportfile = Path(report_dir) / f"report_{mode_tag}_schedule.json"
         with reportfile.open("w") as f:
