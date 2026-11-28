@@ -19,7 +19,10 @@
  *	    start and after a change of sched_len, the clamping to SCHED_MAX and the
  *	    return to the round robin,
  *	  - a constant tUSER within every frame, one checksum per variant and the
- *	    capabilities register.
+ *	    capabilities register,
+ *	  - the release mode: no frame starts before its release, none waits while
+ *	    the input could take it, the latencies count from the release, the
+ *	    backlog and the deadline misses match the testbench's own bookkeeping.
  *
  *	The filled-in template (top_instrumentation_wrapper.cpp) is included, it
  *	defines the build parameters (ILEN, OLEN, TUSER_WIDTH, ...). Prints PASS or
@@ -70,10 +73,18 @@ public:
 	// AXI-lite inputs
 	ap_uint<32>  cfg = 0, seed = 1u << 16, avg_n = 4, mux_interval = 0;
 	ap_uint<32>  sched_len = 0, sched_waddr = 0, sched_wdata = 0;
+	ap_uint<32>  rt_period = 0, rt_deadline = 0;
 	// AXI-lite outputs
 	ap_uint<32>  status, latency, interval, checksum, min_latency;
 	ap_uint<32>  lat_sum_lo, lat_sum_hi, int_sum_lo, int_sum_hi, avg_fill;
 	ap_uint<32>  run_cycles_lo, run_cycles_hi, run_frames, capabilities;
+	ap_uint<32>  max_latency, rt_backlog, rt_backlog_max, rt_misses;
+
+	// release bookkeeping of the current run
+	uint64_t  run_start_cycle = 0;
+	size_t  run_first_frame = 0;
+	uint64_t  backlog = 0, backlog_max = 0;
+	unsigned  backlog_drained = 0;	// times the backlog returned to 0
 
 	uint64_t  cycle = 0;
 	unsigned  switch_stall = SWITCH_STALL;
@@ -98,11 +109,19 @@ private:
 public:
 	void step() {
 		tb_finnix_full = in_q.size() >= 2;
+		// frames released (including in this cycle) and started so far in release mode
+		bool const  releasing = rt_period != 0 && cfg[0];
+		uint64_t const  released = releasing? (cycle - run_start_cycle) / unsigned(rt_period) + 1 : 0;
+		uint64_t const  started = frames.size() - run_first_frame;
+		bool const  can_start = !tb_finnix_full && gen_beat == 0;
+		size_t const  frames_before = frames.size();
+
 		instrument<PENDING, ILEN, OLEN, KO, AVG_N, TI, TO>(
 			finnix, finnox, cfg, seed, avg_n, mux_interval,
 			status, latency, interval, checksum, min_latency, lat_sum_lo, lat_sum_hi,
 			int_sum_lo, int_sum_hi, avg_fill, run_cycles_lo, run_cycles_hi, run_frames,
-			sched_len, sched_waddr, sched_wdata, capabilities
+			sched_len, sched_waddr, sched_wdata, capabilities,
+			rt_period, rt_deadline, max_latency, rt_backlog, rt_backlog_max, rt_misses
 		);
 
 		// The instrumentation consumed the last output beat of a frame in this cycle,
@@ -127,6 +146,16 @@ public:
 			check(last == (gen_beat == ILEN-1), "tLast not on the last beat of a frame");
 			gen_beat = last? 0 : gen_beat + 1;
 			in_q.push_back(beat);
+		}
+
+		if(releasing) {
+			bool const  started_now = frames.size() > frames_before;
+			if(started_now)  check(released > started, "frame started before its release");
+			else if(can_start && released > started)  check(false, "released frame waits at an idle input");
+			uint64_t const  prev = backlog;
+			backlog = released - started - (started_now? 1 : 0);
+			backlog_max = std::max(backlog_max, backlog);
+			if(prev > 0 && backlog == 0)  backlog_drained++;
 		}
 
 		// accelerator input
@@ -181,7 +210,14 @@ public:
 		}
 		run_cycles(4 * (LAT + OLEN) + 4);
 	}
-	void start() { cfg = cfg | ap_uint<32>(1); }
+	void start() {
+		cfg = cfg | ap_uint<32>(1);
+		// the instrumentation sees the start in the next cycle
+		run_start_cycle = cycle;
+		run_first_frame = frames.size();
+		backlog = backlog_max = 0;
+		backlog_drained = 0;
+	}
 	// Register write by software: takes effect in the next cycle, a few cycles apart.
 	void write(ap_uint<32> &reg, uint32_t const  value) { reg = value; run_cycles(3); }
 	void program_schedule(std::vector<std::pair<unsigned, unsigned>> const &entries, uint32_t const  len) {
@@ -232,7 +268,8 @@ static std::vector<unsigned> replay(std::vector<std::pair<unsigned, unsigned>> c
 static void test_round_robin() {
 	Tb  tb;
 	tb.run_cycles(5);
-	check(tb.capabilities == ((1u << 24) | (SCHED_MAX << 8) | NUM_TUSER_VALUES), "capabilities register");
+	check(tb.capabilities == ((3u << 24) | (SCHED_MAX << 8) | NUM_TUSER_VALUES), "capabilities register");
+	tb.write(tb.rt_deadline, 1);	// every frame takes longer, also without release mode
 	tb.write(tb.mux_interval, 2);
 	tb.start();
 	tb.run_frames_generated(5 * NUM_TUSER_VALUES);
@@ -241,6 +278,8 @@ static void test_round_robin() {
 	expect_sequence(tb, 0, expected, "round robin with mux_interval 2");
 	tb.drain();
 	check(tb.run_frames == tb.frames.size(), "run_frames counts all completed frames");
+	check(tb.rt_misses == tb.run_frames, "deadline misses without release mode");
+	check(tb.rt_backlog_max == 0, "no backlog without release mode");
 	std::printf("round robin: %zu frames\n", tb.frames.size());
 }
 
@@ -333,6 +372,64 @@ static void test_checksums() {
 	check(tb.status == 0, "no timestamp overflow or underflow");
 }
 
+// Release mode: P cycles between releases, a schedule that switches every 5 frames.
+static void test_release(
+	unsigned const  period, unsigned const  stall, unsigned const  frames, bool const  recovers
+) {
+	Tb  tb;
+	tb.switch_stall = stall;
+	tb.program_schedule({{0, 5}, {1, 5}}, 2);
+	tb.write(tb.cfg, 2 * 7);	// a minimum interval, which the release mode ignores
+	tb.write(tb.rt_period, period);
+	// a deadline between the latency without and with a switch stall
+	unsigned const  deadline = ILEN + LAT + OLEN + 2 + stall / 2;
+	tb.write(tb.rt_deadline, deadline);
+	tb.start();
+	tb.run_frames_generated(frames);
+	uint64_t const  backlog_max = tb.backlog_max;
+	unsigned const  drained = tb.backlog_drained;
+	check(tb.rt_backlog == tb.backlog, "current backlog");
+	tb.drain();
+	check(tb.rt_backlog_max == backlog_max, "maximum backlog");
+
+	// latencies from the release of every frame of the run
+	uint64_t  lat_min = ~uint64_t(0), lat_max = 0, last_done = 0, last_lat = 0;
+	unsigned  misses = 0, done = 0;
+	for(size_t  k = tb.run_first_frame; k < tb.frames.size(); k++) {
+		Frame const &f = tb.frames[k];
+		uint64_t const  release = tb.run_start_cycle + (k - tb.run_first_frame) * period;
+		check(f.done != 0, "every frame completes");
+		uint64_t const  lat = f.done - release;
+		lat_min = std::min(lat_min, lat);
+		lat_max = std::max(lat_max, lat);
+		if(lat > deadline)  misses++;
+		if(f.done >= last_done) { last_done = f.done; last_lat = lat; }
+		done++;
+	}
+	check(tb.run_frames == done, "run_frames in release mode");
+	check(tb.min_latency == lat_min, "minimum latency from the release");
+	check(tb.max_latency == lat_max, "maximum latency from the release");
+	check(tb.latency == last_lat, "last latency from the release");
+	check(tb.rt_misses == misses, "deadline misses");
+	if(stall == 0 && period >= ILEN) {
+		check(backlog_max == 0, "no backlog while the pipeline keeps up");
+		check(lat_min == lat_max, "constant latency while the pipeline keeps up");
+	}
+	if(stall > 2 * period)  check(backlog_max > 0, "switch stalls build a backlog");
+	// the backlog drains after every switch (one every 5 frames) if the stall fits into the slack
+	if(recovers && stall > 0)  check(drained + 1 >= frames / 5 - 1, "the backlog drains at full speed");
+	std::printf(
+		"release P=%u stall=%u: %u frames, latency %llu..%llu, backlog max %llu, %u misses (deadline %u)\n",
+		period, stall, done, (unsigned long long)lat_min, (unsigned long long)lat_max,
+		(unsigned long long)backlog_max, misses, deadline
+	);
+}
+static void test_release_keeps_up() { test_release(2 * ILEN + 3, 0, 30, true); }
+// 5 frames take 5*ILEN + stall cycles, less than the 5 periods between their releases
+static void test_release_switch_stalls() { test_release(2 * ILEN + 3, 4 * ILEN + 11, 60, true); }
+static void test_release_switch_overload() { test_release(2 * ILEN + 3, 12 * ILEN + 30, 60, false); }
+static void test_release_overload() { test_release(ILEN > 1? ILEN - 1 : 1, 0, 40, false); }
+
 // C simulation has no reset: run every test in a child process that starts from
 // the initial state of the static variables of instrument().
 static unsigned run_isolated(char const *const  name, void (*const  test)()) {
@@ -360,6 +457,10 @@ int main() {
 	failed += run_isolated("schedule", test_schedule);
 	failed += run_isolated("schedule_clamp", test_schedule_clamp);
 	failed += run_isolated("checksums", test_checksums);
+	failed += run_isolated("release_keeps_up", test_release_keeps_up);
+	failed += run_isolated("release_switch_stalls", test_release_switch_stalls);
+	failed += run_isolated("release_switch_overload", test_release_switch_overload);
+	failed += run_isolated("release_overload", test_release_overload);
 	if(failed == 0)  std::printf("PASS\n");
 	else  std::printf("FAIL: %u failed tests\n", failed);
 	return  int(failed);
