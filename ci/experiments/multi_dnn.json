@@ -22,7 +22,8 @@
             "kwargs" : {
                 "instr_runtime": 1,
                 "avg_window_size": 64,
-                "num_measurements": 10
+                "num_measurements": 10,
+                "idle_power_runtime": 5
             }
           }
         ]

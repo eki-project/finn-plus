@@ -1,0 +1,52 @@
+# Co-location points of multi_dnn_num_variants with the outputs joined by MergeMultiHeads
+# (one cycle per vector, merge_output_heads) instead of a StreamingConcat (one cycle per
+# model and vector), which capped N co-located models at full parallelism at 1/N of their
+# rate in pipeline 165804. LUTs of both variants should agree; throughput should not.
+# Launch: MANUAL_CFG_PATH=multi_dnn_num_variants_coloc, TEST_SUITE=none (3 + 6 + 3 = 12 runs).
+[
+    # A: HLS MVAU 32x32
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "idt": ["INT4"], "wdt": ["INT4"], "sparsity_amount": [0],
+        "nhw": [[1,32,32]], "mw": [32], "mh": [32], "pe_simd": [[32, 32]], "m": [1],
+        "num_dnns": [2, 4, 8],
+        "scenario_mem_mode": [[0, "internal_embedded"]], "merge_output_heads": [true],
+        "ram_style": ["distributed"], "ram_style_thr": ["distributed"],
+        "backend": ["hls"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # B: DA MVAU 32x32 and 64x64
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "idt": ["INT4"], "wdt": ["INT4"], "sparsity_amount": [0],
+        "nhw": [[1,32,32]], "mw_mh": [[32, 32], [64, 64]], "pe_simd_div": [[1, 1]], "m": [1],
+        "num_dnns": [2, 4, 8],
+        "scenario_mem_mode": [[0, "internal_embedded"]], "merge_output_heads": [true],
+        "ram_style": ["distributed"], "ram_style_thr": ["distributed"],
+        "backend": ["rtl"], "da_hard_dc": [2],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # C: HLS MVAU 64x64
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "idt": ["INT4"], "wdt": ["INT4"], "sparsity_amount": [0],
+        "nhw": [[1,32,32]], "mw_mh": [[64, 64]], "pe_simd_div": [[1, 1]], "m": [1],
+        "num_dnns": [2, 4, 8],
+        "scenario_mem_mode": [[0, "internal_embedded"]], "merge_output_heads": [true],
+        "ram_style": ["distributed"], "ram_style_thr": ["distributed"],
+        "backend": ["hls"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]
