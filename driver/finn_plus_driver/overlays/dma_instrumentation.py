@@ -1060,6 +1060,11 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             return 0
 
         partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
+        release_period, deadline = release_settings(kwargs, self.fclk_mhz_actual * 1e6)
+        report_name = (
+            "report_pr.json" if partial_reconfiguration else "report_selectableweights.json"
+        )
+        reportfile = Path(report_dir) / report_name
         socket_names, dfx = self._setup_reconfiguration(pr_bitstream_folder, socket_prefix)
         num_variants = self._num_variants(kwargs, dfx)
         calibration = {"skipped": "disabled by checksum_check"}
@@ -1075,7 +1080,6 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         report["checksum_calibration"] = calibration
         if kwargs.get("idle_power_runtime", 0) > 0:
             report["idle"] = self._measure_idle(kwargs["idle_power_runtime"])
-        release_period, deadline = release_settings(kwargs, self.fclk_mhz_actual * 1e6)
 
         # Sweep mux_interval: how many frames each tUSER value is held before the
         # instrumentation wrapper advances to the next one in round-robin order.
@@ -1085,6 +1089,8 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         mux_intervals = kwargs.get("mux_intervals", DEFAULT_MUX_INTERVALS)
 
         test_results = {}
+        report["test"] = test_results
+        report["fclk_mhz"] = self.fclk_mhz
         for mux_interval in mux_intervals:
             point = self._measure_point(
                 f"mux_interval {mux_interval}",
@@ -1115,7 +1121,9 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 equivalent = None
             self._check_point(point, calibration, equivalent)
             test_results[mux_interval] = point
-        report["test"] = test_results
+            # after every point, so that an aborted sweep keeps the points measured so far
+            with reportfile.open("w") as f:
+                json.dump(report, f, indent=2)
         del dfx
 
         if measure_reconfiguration_time and partial_reconfiguration:
@@ -1199,10 +1207,6 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             report["partial_configuration"] = partial_configuration_report
 
         report["fclk_mhz"] = self.fclk_mhz
-        report_name = (
-            "report_pr.json" if partial_reconfiguration else "report_selectableweights.json"
-        )
-        reportfile = Path(report_dir) / report_name
         with reportfile.open("w") as f:
             json.dump(report, f, indent=2)
         return 0
@@ -1271,11 +1275,24 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                     f"Schedule {name} selects variant(s) {unknown}, the design has "
                     f"{num_variants} variants."
                 )
+        fclk = self.fclk_mhz_actual * 1e6
+        # resolve the release settings before measuring anything
+        release = {}
+        for name, _, options in schedules:
+            # a schedule's own release period or deadline replaces the global one
+            settings = {}
+            for pair in (("release_period", "release_fps"), ("deadline", "deadline_ms")):
+                source = options if any(k in options for k in pair) else kwargs
+                settings.update({k: source[k] for k in pair if k in source})
+            release[name] = release_settings(settings, fclk)
         pr_bitstream_folder = str(Path(self.bitfile_name).parent / "partial_bitstreams")
         socket_prefix = kwargs.get("pr_bitstream_prefix", "StreamingDataflowPartition")
         instr_runtime = kwargs.get("instr_runtime", 1)
         avg_window_size = kwargs.get("avg_window_size", 64)
         num_measurements = kwargs.get("num_measurements", 10)
+        partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
+        mode_tag = "pr" if partial_reconfiguration else "selectableweights"
+        reportfile = Path(report_dir) / f"report_{mode_tag}_schedule.json"
 
         self.set_current_mode("instr")
         socket_names, dfx = self._setup_reconfiguration(pr_bitstream_folder, socket_prefix)
@@ -1291,19 +1308,17 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
                 dfx=dfx,
             )
 
-        idle = None
-        if kwargs.get("idle_power_runtime", 0) > 0:
-            idle = self._measure_idle(kwargs["idle_power_runtime"])
-
-        fclk = self.fclk_mhz_actual * 1e6
         test_results = {}
-        for name, schedule, options in schedules:
-            # a schedule's own release period or deadline replaces the global one
-            settings = {}
-            for pair in (("release_period", "release_fps"), ("deadline", "deadline_ms")):
-                source = options if any(k in options for k in pair) else kwargs
-                settings.update({k: source[k] for k in pair if k in source})
-            release_period, deadline = release_settings(settings, fclk)
+        report = {
+            "test": test_results,
+            "checksum_calibration": calibration,
+            "fclk_mhz": self.fclk_mhz,
+        }
+        if kwargs.get("idle_power_runtime", 0) > 0:
+            report["idle"] = self._measure_idle(kwargs["idle_power_runtime"])
+
+        for name, schedule, _ in schedules:
+            release_period, deadline = release[name]
             point = self._measure_point(
                 f"schedule {name}",
                 instr_runtime=instr_runtime,
@@ -1334,18 +1349,10 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             # adds switches and frames_per_variant
             self._check_point(point, calibration, schedule)
             test_results[name] = point
+            # after every point, so that an aborted run keeps the points measured so far
+            with reportfile.open("w") as f:
+                json.dump(report, f, indent=2)
         del dfx
-
-        partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
-        report = {
-            "test": test_results,
-            "checksum_calibration": calibration,
-            "fclk_mhz": self.fclk_mhz,
-        }
-        if idle is not None:
-            report["idle"] = idle
-        mode_tag = "pr" if partial_reconfiguration else "selectableweights"
-        reportfile = Path(report_dir) / f"report_{mode_tag}_schedule.json"
         with reportfile.open("w") as f:
             json.dump(report, f, indent=2)
         return 0

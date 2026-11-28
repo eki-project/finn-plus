@@ -775,3 +775,43 @@ def test_dfx_controller_is_set_up_once(drv, clock, tmp_path, monkeypatch):
     again = ov._setup_reconfiguration(str(folder), "StreamingDataflowPartition")
     assert first == again and first[1] is again[1]
     assert created == [["StreamingDataflowPartition_1", "StreamingDataflowPartition_3"]]
+
+
+def test_aborted_sweep_keeps_the_points_so_far(drv, clock, tmp_path, monkeypatch):
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path, multidnn_mode="PartialReconfiguration")
+
+    class FailingDFX(FakeDFX):
+        def load_rm(self, rm_id, vsm):
+            # two calibration runs and one sweep point, then the controller fails
+            if len(self.loads) == 3:
+                raise RuntimeError("Loading RM 0 failed")
+            return super().load_rm(rm_id, vsm)
+
+    dfx = FailingDFX()
+    monkeypatch.setattr(
+        type(ov), "_setup_reconfiguration", lambda self, folder, prefix: (["sock_1"], dfx)
+    )
+    with pytest.raises(RuntimeError):
+        ov.experiment_ma(
+            report_dir=str(tmp_path / "report"),
+            mux_intervals=[0, 10],
+            instr_runtime=1,
+            num_measurements=2,
+        )
+    report = _read_report(tmp_path, "report_pr.json")
+    assert list(report["test"]) == ["0"] and "checksum_calibration" in report
+
+
+@pytest.mark.parametrize("experiment", ["experiment_ma", "experiment_schedule"])
+def test_invalid_release_settings_fail_before_measuring(drv, clock, tmp_path, experiment):
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path)
+    with pytest.raises(ValueError):
+        getattr(ov, experiment)(
+            report_dir=str(tmp_path / "report"),
+            schedules=[[[0, 1]], {"schedule": [[1, 1]], "release_fps": 0}],
+            mux_intervals=[0],
+            release_fps=-1 if experiment == "experiment_ma" else None,
+        )
+    assert hw.starts == 0
