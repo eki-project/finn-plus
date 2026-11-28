@@ -34,6 +34,7 @@ from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
 from finn.transformation.fpgadataflow.insert_dwc import InsertDWC
 from finn.transformation.fpgadataflow.prepare_ip import PrepareIP
 from finn.transformation.fpgadataflow.specialize_layers import SpecializeLayers
+from finn.transformation.qonnx.give_unique_node_names_recursive import GiveUniqueNodeNamesRecursive
 from finn.util.basic import (
     MAX_ALLOWED_AP_INT_W,
     getHWCustomOp,
@@ -1399,13 +1400,32 @@ class BuildSimulation(Transformation):
     If simulation binaries already exist, enter their directory and only re-compile."""
 
     def __init__(
-        self, fpgapart: str, clk_ns: float, functional_sim: bool, performance_sim: bool = False
+        self,
+        fpgapart: str,
+        clk_ns: float,
+        functional_sim: bool,
+        performance_sim: bool = False,
+        node_name_prefix: str | None = None,
     ) -> None:
-        """Create a new BuildSimulation transform."""
+        """Create a new BuildSimulation transform.
+
+        Args:
+            fpgapart: FPGA part to build for.
+            clk_ns: Clock period in ns.
+            functional_sim: Whether to build a functional simulation.
+            performance_sim: Whether to build a performance simulation.
+            node_name_prefix: Prefix of the node names the model must keep (as given to
+                GiveUniqueNodeNamesRecursive by the caller). The IPs generated here are
+                reused by the final build, so they must be generated under the final node
+                names: the bodies of a multi-DNN NodeContainer are named
+                <container>_body_<i>_<op>, and without the prefix every body's IPs would be
+                named alike and collide in the final Vivado project.
+        """
         self.functional_sim = functional_sim
         self.fpgapart = fpgapart
         self.clk_ns = clk_ns
         self.performance_sim = performance_sim
+        self.node_name_prefix = node_name_prefix
 
     def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
         """Build / compile the model. Modifies the model."""
@@ -1552,7 +1572,12 @@ class BuildSimulation(Transformation):
         log.info("[BuildSimulation] Specializing layers...")
         self.model = self.model.transform(SpecializeLayers(self.fpgapart))
         log.info("[BuildSimulation] Assigning unique and readable node and tensor names...")
-        self.model = self.model.transform(GiveUniqueNodeNames())
+        if self.node_name_prefix is None:
+            self.model = self.model.transform(GiveUniqueNodeNames())
+        else:
+            self.model = self.model.transform(
+                GiveUniqueNodeNamesRecursive(prefix=self.node_name_prefix)
+            )
         old_input_names = [i.name for i in self.model.graph.input]
         self.model = self.model.transform(GiveReadableTensorNames())
         # Restore the original input tensor names after GiveReadableTensorNames().
