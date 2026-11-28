@@ -6,11 +6,135 @@ import numpy as np
 import os
 import re
 import time
+from collections.abc import Sequence
 from finn_plus_driver.overlays.dma import FINNDMAOverlay
-from finn_plus_driver.overlays.instrumentation import FINNInstrumentationOverlay
+from finn_plus_driver.overlays.instrumentation import FINNInstrumentationOverlay, normalize_schedule
 from pathlib import Path
 from pynq import Bitstream, allocate
 from typing import Any
+
+#: Multi-DNN modes whose variants are selected per frame through tUSER.
+SWEEP_MODES = ("PartialReconfiguration", "SelectableWeights")
+
+#: Default round-robin intervals of experiment_ma, in frames per variant (0: variant 0 only).
+DEFAULT_MUX_INTERVALS = [
+    0,
+    200000,
+    100000,
+    50000,
+    20000,
+    10000,
+    5000,
+    2000,
+    1000,
+    500,
+    200,
+    100,
+    50,
+    20,
+    10,
+    5,
+    2,
+    1,
+]
+
+
+def schedule_frame_stats(
+    schedule: Sequence[Sequence[int]], num_frames: int
+) -> tuple[dict[int, int], int]:
+    """Count the frames per variant and the variant switches of a schedule replay.
+
+    The instrumentation replays the schedule from its first entry, wrapping around, and the
+    pipeline completes frames in order, so the first ``num_frames`` frames of the replay are
+    exactly the completed ones.
+
+    Args:
+        schedule: Pairs of variant and number of consecutive frames.
+        num_frames: Number of frames replayed.
+
+    Returns:
+        Frames per variant and the number of frames whose variant differs from the one of
+        the frame before.
+    """
+    entries = normalize_schedule(schedule)
+    period = sum(frames for _, frames in entries)
+    full, rest = divmod(max(num_frames, 0), period)
+    counts: dict[int, int] = {}
+    for variant, frames in entries:
+        counts[variant] = counts.get(variant, 0) + full * frames
+    for variant, frames in entries:
+        take = min(frames, rest)
+        counts[variant] += take
+        rest -= take
+        if rest == 0:
+            break
+    # a switch happens at the first frame of every entry whose variant differs from the one
+    # of the entry before it (cyclically), except at the very first frame of the replay
+    switches = 0
+    offset = 0
+    for i, (variant, frames) in enumerate(entries):
+        if variant != entries[i - 1][0] and num_frames - 1 >= offset:
+            first_k = 1 if offset == 0 else 0
+            last_k = (num_frames - 1 - offset) // period
+            switches += max(0, last_k - first_k + 1)
+        offset += frames
+    return counts, switches
+
+
+def load_schedules(
+    specs: Sequence[Any], search_dirs: Sequence[Path]
+) -> list[tuple[str, list[tuple[int, int]]]]:
+    """Resolve the schedules given to ``experiment_schedule``.
+
+    Each item is an inline list ``[[variant, frames], ...]``, a JSON string of such a list, the
+    path of a JSON file holding such a list (or a dict with a ``schedule`` and optional
+    ``name`` entry), or a dict ``{"name": ..., "schedule": <any of the above>}``.
+
+    Args:
+        specs: The schedule specifications.
+        search_dirs: Directories that relative file paths are looked up in, in order.
+
+    Returns:
+        Unique names and the validated schedules.
+
+    Raises:
+        FileNotFoundError: If a schedule file is not found in any of the search dirs.
+        ValueError: If a schedule is malformed.
+    """
+    resolved = []
+    names: set[str] = set()
+    for index, spec in enumerate(specs):
+        name = None
+        if isinstance(spec, dict):
+            name = spec.get("name")
+            spec = spec["schedule"]
+        if isinstance(spec, str) and spec.lstrip().startswith(("[", "{")):
+            spec = json.loads(spec)
+        if isinstance(spec, str):
+            path = Path(spec)
+            candidates = [path] if path.is_absolute() else [d / path for d in search_dirs]
+            found = next((c for c in candidates if c.is_file()), None)
+            if found is None:
+                tried = ", ".join(str(c) for c in candidates)
+                raise FileNotFoundError(f"Schedule file {spec} not found, tried: {tried}")
+            content = json.loads(found.read_text())
+            if name is None:
+                name = content.get("name", found.stem) if isinstance(content, dict) else found.stem
+            spec = content
+        if isinstance(spec, dict):
+            if name is None:
+                name = spec.get("name")
+            spec = spec["schedule"]
+        if name is None:
+            name = f"schedule_{index}"
+        unique = str(name)
+        suffix = 2
+        while unique in names:
+            unique = f"{name}_{suffix}"
+            suffix += 1
+        names.add(unique)
+        resolved.append((unique, normalize_schedule(spec)))
+    return resolved
 
 
 class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
@@ -336,6 +460,170 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         self.set_current_mode("dma")
         return super().validate(*args, **kwargs)
 
+    def _setup_reconfiguration(
+        self, pr_bitstream_folder: str, socket_prefix: str
+    ) -> tuple[list[str], Any]:
+        """Find the PR sockets and set up the DFX Controller (partial reconfiguration only).
+
+        Args:
+            pr_bitstream_folder: Folder holding the partial bitstreams.
+            socket_prefix: Name prefix of the reconfigurable partitions.
+
+        Returns:
+            The socket names in index order and the DFX Controller, or ``([], None)`` for
+            other multi-DNN modes.
+        """
+        if self.multidnn_mode != "PartialReconfiguration":
+            return [], None
+        socket_names = []
+        pattern = rf".*_{re.escape(socket_prefix)}_(\d+)_"
+        for entry in Path(pr_bitstream_folder).iterdir():
+            match = re.search(pattern, entry.name)
+            if match:
+                name = f"{socket_prefix}_{match.group(1)}"
+                if name not in socket_names:
+                    socket_names.append(name)
+        socket_names = sorted(socket_names, key=lambda x: int(x.split("_")[-1]))
+        self.enable_icap()
+        dfx = self.DFXController(
+            self.dfx_controller_0, sockets=socket_names, bitstream_folder=pr_bitstream_folder
+        )
+        return socket_names, dfx
+
+    def _run_avg_fps(self, point: dict) -> float:
+        """Average throughput of a measured point over its whole run, in frames/s."""
+        run_cycles = point["run_cycles"]
+        if run_cycles <= 0:
+            return 0.0
+        return point["run_frames"] / (run_cycles / (self.fclk_mhz_actual * 1e6))
+
+    def _measure_point(
+        self,
+        label: str,
+        *,
+        instr_runtime: float,
+        num_measurements: int,
+        avg_window_size: int,
+        mux_interval: int = 0,
+        schedule: list[tuple[int, int]] | None = None,
+        socket_names: list[str] | tuple = (),
+        dfx: Any = None,
+    ) -> dict:
+        """Run the instrumentation with one tUSER schedule and summarize the readings.
+
+        Reloads RM 0 into every PR socket, resets the accelerator, runs it for
+        ``num_measurements`` reads ``instr_runtime`` seconds apart and stops it again.
+
+        Args:
+            label: Name of the point in log messages.
+            instr_runtime: Seconds between two reads of the instrumentation.
+            num_measurements: Number of reads.
+            avg_window_size: Sliding averaging window of the instrumentation in frames.
+            mux_interval: Round-robin interval, used if ``schedule`` is ``None``.
+            schedule: Schedule table ``[(variant, frames), ...]`` to replay instead.
+            socket_names: PR sockets that have to be reset to RM 0 first.
+            dfx: DFX Controller of the PR sockets.
+
+        Returns:
+            The report entry of the point.
+        """
+        # The previous point may have ended with another RM loaded, while the reset
+        # below returns every dfx_wrapper to RM 0: load RM 0 again first, so that the
+        # first frames of this point do not run on the wrong RM.
+        for socket in socket_names:  # partial reconfiguration only
+            if dfx.load_rm(0, vsm=socket):
+                print(f"{label}: reloaded RM 0 into {socket}")
+        # reset instrumentation and accelerator (not DFX controller) for clean measurement:
+        self.reset_accelerator()
+        self.set_current_mode("instr")  # need to set FINN_switch mode again after reset
+        self.start_accelerator(
+            avg_window_size=avg_window_size, mux_interval=mux_interval, schedule=schedule
+        )
+        samples = []
+        any_error = False
+        # A stalled pipeline stops completing frames. The overhead of a switch is not
+        # known in advance (it is what the sweep measures), but any running pipeline
+        # completes frames between two reads that lie further apart than one
+        # reconfiguration, so run_frames (cumulative since the start) must grow
+        # between consecutive reads.
+        stalled = False
+        prev_run_frames = 0
+        for _ in range(num_measurements):
+            time.sleep(instr_runtime)
+            (
+                overflow_err,
+                underflow_err,
+                _frame,
+                checksum,
+                min_latency,
+                latency,
+                interval,
+                avg_latency,
+                avg_interval,
+                run_cycles,
+                run_frames,
+            ) = self.observe_instrumentation(debug_print=False)
+            any_error = any_error or overflow_err or underflow_err or interval == 0
+            stalled = stalled or run_frames <= prev_run_frames
+            prev_run_frames = run_frames
+            samples.append(
+                (
+                    min_latency,
+                    latency,
+                    interval,
+                    avg_latency,
+                    avg_interval,
+                    checksum,
+                    run_cycles,
+                    run_frames,
+                )
+            )
+        self.stop_accelerator()
+        time.sleep(1)  # ensure accelerator is flushed and DFX controller is idle before reset
+        fclk = self.fclk_mhz_actual * 1e6
+        n = len(samples)
+        avg_min_latency = sum(s[0] for s in samples) / n
+        avg_latency_mean = sum(s[1] for s in samples) / n
+        avg_interval_mean = sum(s[2] for s in samples) / n
+        avg_avg_latency = sum(s[3] for s in samples) / n
+        avg_avg_interval = sum(s[4] for s in samples) / n
+        # Use last checksum (frame counter) as reference
+        last_checksum = samples[-1][5]
+        # run_cycles/run_frames are cumulative since start; use last sample
+        last_run_cycles = samples[-1][6]
+        last_run_frames = samples[-1][7]
+        run_avg_fps = last_run_frames / (last_run_cycles / fclk) if last_run_cycles > 0 else 0.0
+        if stalled:
+            print(f"{label}: the pipeline stalled after {last_run_frames} frames")
+        return {
+            "error": any_error or stalled,
+            "stalled": stalled,
+            "checksum": last_checksum,
+            # every frame checksum read while frames completed: one value per variant
+            "observed_checksums": sorted({s[5] for s in samples if s[7] > 0}),
+            "num_measurements": num_measurements,
+            "min_latency_cycles": avg_min_latency,
+            "latency_cycles": avg_latency_mean,
+            "interval_cycles": avg_interval_mean,
+            "avg_latency_cycles": avg_avg_latency,
+            "avg_interval_cycles": avg_avg_interval,
+            "run_cycles": last_run_cycles,
+            "run_frames": last_run_frames,
+            "frequency_mhz": round(self.fclk_mhz_actual),
+            "min_latency_ms": round(avg_min_latency / fclk * 1e3, 6),
+            "latency_ms": round(avg_latency_mean / fclk * 1e3, 6),
+            "avg_latency_ms": round(avg_avg_latency / fclk * 1e3, 6),
+            "throughput_fps": round(fclk / avg_interval_mean) if avg_interval_mean != 0 else 0,
+            "avg_throughput_fps": round(fclk / avg_avg_interval) if avg_avg_interval != 0 else 0,
+            "run_avg_throughput_fps": round(run_avg_fps),
+            "min_pipeline_depth": round(avg_min_latency / avg_interval_mean, 2)
+            if avg_interval_mean != 0
+            else 0,
+            "pipeline_depth": round(avg_latency_mean / avg_interval_mean, 2)
+            if avg_interval_mean != 0
+            else 0,
+        }
+
     def experiment_ma(self, **kwargs: Any) -> int:
         """Run a multi-DNN reconfiguration experiment and save results."""
         report_dir = kwargs.get("report_dir")
@@ -352,8 +640,7 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
 
         self.set_current_mode("instr")
 
-        sweep_modes = ("PartialReconfiguration", "SelectableWeights")
-        if self.multidnn_mode not in sweep_modes:
+        if self.multidnn_mode not in SWEEP_MODES:
             # co-location (or a single DNN): nothing to switch, one measurement
             self.start_accelerator(avg_window_size=avg_window_size)
             # read num_measurements times, the pipeline must complete frames in between
@@ -408,154 +695,34 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             return 0
 
         partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
-        socket_names = []
-        dfx = None
-        if partial_reconfiguration:
-            pattern = rf".*_{re.escape(socket_prefix)}_(\d+)_"
-            for entry in Path(pr_bitstream_folder).iterdir():
-                match = re.search(pattern, entry.name)
-                if match:
-                    name = f"{socket_prefix}_{match.group(1)}"
-                    if name not in socket_names:
-                        socket_names.append(name)
-            socket_names = sorted(socket_names, key=lambda x: int(x.split("_")[-1]))
-            self.enable_icap()
-            dfx = self.DFXController(
-                self.dfx_controller_0, sockets=socket_names, bitstream_folder=pr_bitstream_folder
-            )
+        socket_names, dfx = self._setup_reconfiguration(pr_bitstream_folder, socket_prefix)
 
         # Sweep mux_interval: how many frames each tUSER value is held before the
         # instrumentation wrapper advances to the next one in round-robin order.
         # The dfx_wrapper detects the tUSER change and triggers partial reconfiguration,
         # the sw_wrapper selects the other weight set for the next frame.
         # mux_interval=0 means tUSER stays at 0 (no switching, baseline measurement).
-        mux_intervals = kwargs.get(
-            "mux_intervals",
-            [
-                0,
-                200000,
-                100000,
-                50000,
-                20000,
-                10000,
-                5000,
-                2000,
-                1000,
-                500,
-                200,
-                100,
-                50,
-                20,
-                10,
-                5,
-                2,
-                1,
-            ],
-        )
+        mux_intervals = kwargs.get("mux_intervals", DEFAULT_MUX_INTERVALS)
 
         test_results = {}
         for mux_interval in mux_intervals:
-            # The previous point may have ended with another RM loaded, while the reset
-            # below returns every dfx_wrapper to RM 0: load RM 0 again first, so that the
-            # first frames of this point do not run on the wrong RM.
-            for socket in socket_names:  # partial reconfiguration only
-                if dfx.load_rm(0, vsm=socket):
-                    print(f"mux_interval {mux_interval}: reloaded RM 0 into {socket}")
-            # reset instrumentation and accelerator (not DFX controller) for clean measurement:
-            self.reset_accelerator()
-            self.set_current_mode("instr")  # need to set FINN_switch mode again after reset
-            self.start_accelerator(avg_window_size=avg_window_size, mux_interval=mux_interval)
-            samples = []
-            any_error = False
-            # A stalled pipeline stops completing frames. The overhead of a switch is not
-            # known in advance (it is what the sweep measures), but any running pipeline
-            # completes frames between two reads that lie further apart than one
-            # reconfiguration, so run_frames (cumulative since the start) must grow
-            # between consecutive reads.
-            stalled = False
-            prev_run_frames = 0
-            for _ in range(num_measurements):
-                time.sleep(instr_runtime)
-                (
-                    overflow_err,
-                    underflow_err,
-                    _frame,
-                    checksum,
-                    min_latency,
-                    latency,
-                    interval,
-                    avg_latency,
-                    avg_interval,
-                    run_cycles,
-                    run_frames,
-                ) = self.observe_instrumentation(debug_print=False)
-                any_error = any_error or overflow_err or underflow_err or interval == 0
-                stalled = stalled or run_frames <= prev_run_frames
-                prev_run_frames = run_frames
-                samples.append(
-                    (
-                        min_latency,
-                        latency,
-                        interval,
-                        avg_latency,
-                        avg_interval,
-                        checksum,
-                        run_cycles,
-                        run_frames,
-                    )
-                )
-            self.stop_accelerator()
-            time.sleep(1)  # ensure accelerator is flushed and DFX controller is idle before reset
-            fclk = self.fclk_mhz_actual * 1e6
-            n = len(samples)
-            avg_min_latency = sum(s[0] for s in samples) / n
-            avg_latency_mean = sum(s[1] for s in samples) / n
-            avg_interval_mean = sum(s[2] for s in samples) / n
-            avg_avg_latency = sum(s[3] for s in samples) / n
-            avg_avg_interval = sum(s[4] for s in samples) / n
-            # Use last checksum (frame counter) as reference
-            last_checksum = samples[-1][5]
-            # run_cycles/run_frames are cumulative since start; use last sample
-            last_run_cycles = samples[-1][6]
-            last_run_frames = samples[-1][7]
-            run_avg_fps = last_run_frames / (last_run_cycles / fclk) if last_run_cycles > 0 else 0.0
-            if stalled:
-                print(
-                    f"mux_interval {mux_interval}: the pipeline stalled after "
-                    f"{last_run_frames} frames"
-                )
+            point = self._measure_point(
+                f"mux_interval {mux_interval}",
+                instr_runtime=instr_runtime,
+                num_measurements=num_measurements,
+                avg_window_size=avg_window_size,
+                mux_interval=mux_interval,
+                socket_names=socket_names,
+                dfx=dfx,
+            )
+            run_avg_fps = self._run_avg_fps(point)
             test_results[mux_interval] = {
                 "mux_interval": mux_interval,
-                "error": any_error or stalled,
-                "stalled": stalled,
                 # switches of the selected RM per second (F_mux)
                 "mux_frequency_hz": round(run_avg_fps / mux_interval, 3)
                 if mux_interval > 0
                 else 0.0,
-                "checksum": last_checksum,
-                "num_measurements": num_measurements,
-                "min_latency_cycles": avg_min_latency,
-                "latency_cycles": avg_latency_mean,
-                "interval_cycles": avg_interval_mean,
-                "avg_latency_cycles": avg_avg_latency,
-                "avg_interval_cycles": avg_avg_interval,
-                "run_cycles": last_run_cycles,
-                "run_frames": last_run_frames,
-                "frequency_mhz": round(self.fclk_mhz_actual),
-                "min_latency_ms": round(avg_min_latency / fclk * 1e3, 6),
-                "latency_ms": round(avg_latency_mean / fclk * 1e3, 6),
-                "avg_latency_ms": round(avg_avg_latency / fclk * 1e3, 6),
-                "throughput_fps": round(fclk / avg_interval_mean) if avg_interval_mean != 0 else 0,
-                "avg_throughput_fps": round(fclk / avg_avg_interval)
-                if avg_avg_interval != 0
-                else 0,
-                "run_avg_throughput_fps": round(run_avg_fps),
-                "min_pipeline_depth": round(avg_min_latency / avg_interval_mean, 2)
-                if avg_interval_mean != 0
-                else 0,
-                "pipeline_depth": round(avg_latency_mean / avg_interval_mean, 2)
-                if avg_interval_mean != 0
-                else 0,
+                **point,
             }
         report["test"] = test_results
         del dfx
@@ -645,6 +812,110 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
             "report_pr.json" if partial_reconfiguration else "report_selectableweights.json"
         )
         reportfile = Path(report_dir) / report_name
+        with reportfile.open("w") as f:
+            json.dump(report, f, indent=2)
+        return 0
+
+    def _schedule_search_dirs(self, schedule_dir: str | None) -> list[Path]:
+        """Directories that relative schedule file paths are looked up in, in order."""
+        bitfile = Path(self.bitfile_name).resolve()
+        # deployment package layout: <deploy dir>/bitfile/finn-accel.bit
+        dirs = [bitfile.parent.parent, bitfile.parent, Path.cwd()]
+        if schedule_dir is not None:
+            dirs.insert(0, Path(schedule_dir))
+        return dirs
+
+    def experiment_schedule(self, **kwargs: Any) -> int:
+        """Replay tUSER schedules of a multi-DNN design, measuring each like a sweep point.
+
+        The instrumentation replays every schedule ``[[variant, frames], ...]`` from its first
+        entry, wrapping around, for ``num_measurements`` reads ``instr_runtime`` seconds
+        apart. The report ``report_<pr|selectableweights>_schedule.json`` holds one entry per
+        schedule with the fields of an ``experiment_ma`` sweep point plus the schedule, the
+        frames completed per variant and the number of variant switches.
+
+        Keyword Args:
+            schedules: List of schedules. Each is an inline list ``[[variant, frames], ...]``,
+                a JSON string of one, the path of a JSON file holding one (relative paths are
+                looked up in ``schedule_dir``, the deployment directory, the bitfile directory
+                and the working directory), or ``{"name": ..., "schedule": ...}``.
+            schedule: A single schedule, used if ``schedules`` is not given.
+            schedule_dir: Additional directory for relative schedule file paths.
+            instr_runtime: Seconds between two reads of the instrumentation (default 1).
+            num_measurements: Reads per schedule (default 10).
+            avg_window_size: Sliding averaging window in frames (default 64).
+            pr_bitstream_prefix: Name prefix of the PR sockets.
+            report_dir: Directory of the report.
+
+        Returns:
+            0 on completion; problems are flagged in the report.
+        """
+        report_dir = kwargs.get("report_dir")
+        Path(report_dir).mkdir(parents=True, exist_ok=True)
+        if self.multidnn_mode not in SWEEP_MODES:
+            raise RuntimeError(
+                f"experiment_schedule needs a design with per-frame variant selection "
+                f"({', '.join(SWEEP_MODES)}), this one is {self.multidnn_mode}."
+            )
+        specs = kwargs.get("schedules")
+        if specs is None and kwargs.get("schedule") is not None:
+            specs = [kwargs["schedule"]]
+        if not specs:
+            raise ValueError("experiment_schedule needs the 'schedules' or 'schedule' kwarg")
+        schedules = load_schedules(specs, self._schedule_search_dirs(kwargs.get("schedule_dir")))
+        num_variants = self.instrumentation_capabilities()["num_tuser_values"]
+        for name, schedule in schedules:
+            unknown = sorted({v for v, _ in schedule if num_variants and v >= num_variants})
+            if unknown:
+                raise ValueError(
+                    f"Schedule {name} selects variant(s) {unknown}, the design has "
+                    f"{num_variants} variants."
+                )
+        pr_bitstream_folder = str(Path(self.bitfile_name).parent / "partial_bitstreams")
+        socket_prefix = kwargs.get("pr_bitstream_prefix", "StreamingDataflowPartition")
+        instr_runtime = kwargs.get("instr_runtime", 1)
+        avg_window_size = kwargs.get("avg_window_size", 64)
+        num_measurements = kwargs.get("num_measurements", 10)
+
+        self.set_current_mode("instr")
+        socket_names, dfx = self._setup_reconfiguration(pr_bitstream_folder, socket_prefix)
+
+        fclk = self.fclk_mhz_actual * 1e6
+        test_results = {}
+        for name, schedule in schedules:
+            point = self._measure_point(
+                f"schedule {name}",
+                instr_runtime=instr_runtime,
+                num_measurements=num_measurements,
+                avg_window_size=avg_window_size,
+                schedule=schedule,
+                socket_names=socket_names,
+                dfx=dfx,
+            )
+            frames_per_variant, switches = schedule_frame_stats(schedule, point["run_frames"])
+            switches_per_period = sum(
+                1 for i, (v, _) in enumerate(schedule) if v != schedule[i - 1][0]
+            )
+            run_time_s = point["run_cycles"] / fclk
+            test_results[name] = {
+                "schedule_name": name,
+                "schedule": [list(entry) for entry in schedule],
+                "schedule_period_frames": sum(f for _, f in schedule),
+                "schedule_switches_per_period": switches_per_period,
+                # no round robin: the schedule selects the variants
+                "mux_interval": None,
+                # measured variant switches per second (F_mux)
+                "mux_frequency_hz": round(switches / run_time_s, 3) if run_time_s > 0 else 0.0,
+                "switches": switches,
+                "frames_per_variant": {str(v): n for v, n in sorted(frames_per_variant.items())},
+                **point,
+            }
+        del dfx
+
+        partial_reconfiguration = self.multidnn_mode == "PartialReconfiguration"
+        report = {"test": test_results, "fclk_mhz": self.fclk_mhz}
+        mode_tag = "pr" if partial_reconfiguration else "selectableweights"
+        reportfile = Path(report_dir) / f"report_{mode_tag}_schedule.json"
         with reportfile.open("w") as f:
             json.dump(report, f, indent=2)
         return 0

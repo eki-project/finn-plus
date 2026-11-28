@@ -1,0 +1,38 @@
+{
+    "global": {
+      "bitfile_name": "bitfile/finn-accel.bit",
+      "report_path": "report",
+
+      "PAF": {
+        "rails": [
+          "0V85",
+          "3V3"
+        ],
+        "sensors": []
+      }
+    },
+    "experiments": [
+      {
+        "name": "multi_dnn_schedule",
+        "warmup": 1,
+        "num_runs": 1,
+        "functions": [
+          {
+            "function_name": "experiment_schedule",
+            "kwargs" : {
+                "instr_runtime": 1,
+                "avg_window_size": 64,
+                "num_measurements": 10,
+                "schedules": [
+                    {"name": "fixed_0", "schedule": [[0, 1]]},
+                    {"name": "fixed_1", "schedule": [[1, 1]]},
+                    {"name": "alternate_10000", "schedule": [[0, 10000], [1, 10000]]},
+                    {"name": "alternate_1000", "schedule": [[0, 1000], [1, 1000]]},
+                    {"name": "dwell_90_10", "schedule": [[0, 9000], [1, 1000]]}
+                ]
+            }
+          }
+        ]
+      }
+    ]
+  }
