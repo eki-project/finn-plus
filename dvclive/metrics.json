@@ -1,0 +1,66 @@
+{
+    "status": "ok",
+    "estimate": {
+        "resources": {
+            "LUT": 1578080.0,
+            "DSP": 0.0,
+            "BRAM_18K": 0.0,
+            "URAM": 0.0
+        },
+        "performance": {
+            "critical_path_cycles": 3072,
+            "max_cycles": 1024,
+            "max_cycles_node_name": "SplitMultiHeads_hls_0",
+            "estimated_throughput_fps": 195312.5,
+            "estimated_latency_ns": 15360.0
+        }
+    },
+    "hls_estimate": {
+        "resources": {
+            "LUT": 585363.0,
+            "FF": 47513.0,
+            "DSP": 0.0,
+            "DSP48E": 0.0,
+            "BRAM_18K": 0.0,
+            "URAM": 0.0
+        }
+    },
+    "empirical_estimate": {
+        "resources": {
+            "LUT": 236667.0,
+            "DSP": 0.0,
+            "BRAM_18K": 0.0,
+            "URAM": 0.0
+        },
+        "power": {
+            "power": 24741.406806514144
+        }
+    },
+    "synth": {
+        "resources": {
+            "LUT": 289459,
+            "FF": 186828,
+            "SRL": 660,
+            "DSP": 0,
+            "BRAM_18K": 0,
+            "BRAM_36K": 5,
+            "URAM": 0
+        }
+    },
+    "time": {
+        "step_apply_multi_dnn": 0,
+        "step_collapse_multi_dnn": 0,
+        "finn.transformation.multi_dnn.multi_dnn_steps.step_maximize_concat_split_simd": 0,
+        "step_minimize_bit_width": 0,
+        "finn.transformation.multi_dnn.multi_dnn_steps.step_merge_colocated_outputs": 0,
+        "step_generate_estimate_reports": 0,
+        "step_prepare_nodecontainer": 0,
+        "step_hw_codegen": 0,
+        "step_hw_ipgen": 216,
+        "step_create_stitched_ip": 0,
+        "step_synthesize_bitfile": 3133,
+        "step_make_driver": 0,
+        "step_deployment_package": 0,
+        "total_build_time": 3349
+    }
+}
