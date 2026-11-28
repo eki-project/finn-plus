@@ -1,0 +1,129 @@
+# Use case "time-sliced band scanning" (plan E6 B): a spectrum-monitoring receiver scans K
+# bands, dwelling T ms on each in turn; every band has its own VGG-10 RadioML classifier
+# (band-specific weights), and only the active band's classifier has to run.
+#   colocation (shared input)  all K classifiers on the chip, fed from one input, K-1 idle
+#   weight_switching           one compute array and K weight sets, selected per frame
+#   pr                         one region with K bodies, the active band's classifier loaded
+# Frames of 1024 IQ samples arrive in real time at f = 2000 frames/s (2.048 MS/s per band);
+# ci/experiments/multi_dnn_bandscan.json replays the K-band round robin for T = 2 ... 100 ms
+# with frames released at f, plus a free-running reference.
+# Variants: 0 = the "own trained" VGG-10 (A), 1 = the "finn trained" one (B), 2 .. K-1 = A
+# with re-drawn weights (column permutation, seeds chosen so that every variant gives
+# another label for the instrumentation's input frame, see dut_info.json). k = all: the
+# variants differ in all 10 MVAU stages; the PR region spans the first MVAU to the last
+# bias (the input padding/SWG in front and the LabelSelect behind it stay static).
+# Foldings (single-model names, derived from the type0 multi-DNN configs):
+#   variants/vgg10_fc_quarter_embedded.json   quarter parallelism, embedded weights
+#   variants/vgg10_fc_half_embedded.json      half parallelism, embedded weights
+#   type3/vgg10_fc_quarter_type3_decoupled_distributed.json  quarter, streamed weights in
+#       LUTRAM (no quarter type3 config existed: the half type3 config with the quarter PE/SIMD)
+# All FIFOs minimal (no FIFO config exists for the quarter type3 folding; the chain has no
+# fork except the co-location fork at the input, whose branches run at the same rate).
+# Estimates (step_generate_estimate_reports, 200 MHz; xczu48dr: 425,280 LUTs):
+#   run  mode               K  folding   LUT est.  BRAM18 URAM  fps0 est.
+#   0    colocation         4  quarter    235,648     52   12    48,828
+#   1    colocation         8  quarter    471,296    104   24    48,828
+#   2    weight_switching   4  quarter     62,191      0    0    48,828
+#   3    weight_switching   8  quarter     62,191      0    0    48,828
+#   4    pr (region)        4  quarter     58,912     13    3    48,828
+#   5    pr (region)        8  quarter     58,912     13    3    48,828
+#   6    pr (region)        4  half       104,897     13    4    97,656
+# The LUT estimates are pessimistic: the CI-measured type0 quarter embedded pair was 101,902
+# LUTs against 117,824 estimated for two of these models (0.865). Co-location of 8 then needs
+# about 0.865 * 471 k = 408 k LUTs, 96 % of the device: expected not to place and route (the
+# point is the "does not fit" end of the area axis; drop run 1 to save the build). The
+# weight-switching estimate holds one parameter set only (NodeContainer estimate of the
+# reference body): each further set adds ~514 kbit (283 k weights + 231 k thresholds) in
+# LUTRAM, roughly +8 k LUTs, so about 86 k (K = 4) and 118 k (K = 8) are expected.
+# Expected switch time t_sw = partial bitstream / 800 MB/s: about 4-8 MB (5-10 ms) for the
+# quarter region, 7-12 MB (9-15 ms) at half; T_min = t_sw / (1 - f / fps0) is then 5-11 ms
+# (quarter) and 9-16 ms (half), so PR should miss the 2 and 5 ms dwells and keep up from
+# 10 or 20 ms on; weight switching and co-location keep up at every dwell
+# (scripts/multi_dnn_poster/bandscan_model.py has the model).
+# Launch: MANUAL_CFG_PATH=multi_dnn_bandscan, TEST_SUITE=none (2 + 2 + 2 + 1 = 7 runs).
+[
+    # Co-location of K = 4 and 8 classifiers with one shared input, quarter parallelism
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_quarter_embedded.json"],
+
+        "mode": ["colocation"],
+        "shared_input": [true],
+        "k": ["all"],
+        "num_variants": [4, 8],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Weight switching: one quarter-parallelism array, K = 4 and 8 weight sets
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/type3/vgg10_fc_quarter_type3_decoupled_distributed.json"],
+
+        "mode": ["weight_switching"],
+        "k": ["all"],
+        "num_variants": [4, 8],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR: one contiguous region with K = 4 and 8 bodies, quarter parallelism
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_quarter_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "num_variants": [4, 8],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR at half parallelism, K = 4: twice the throughput to catch up after a switch, but a
+    # larger region and partial bitstream (longer switch)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_half_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "num_variants": [4],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]
