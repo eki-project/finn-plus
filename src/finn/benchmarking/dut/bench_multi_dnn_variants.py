@@ -285,28 +285,13 @@ def make_multi_task(
     shape_b = b.get_tensor_shape(out_b)
     out_shape = [*shape_a[:-1], shape_a[-1] + shape_b[-1]]
     mt_out = "global_out_multi_task"
-    if list(shape_a) == list(shape_b):
-        # MergeMultiHeads reads one beat of every input per cycle; a StreamingConcat
-        # reads its inputs one after the other and would halve the rate of a design
-        # that takes one beat per frame (e.g. a fully unrolled MLP)
-        join = helper.make_node(
-            "MergeMultiHeads",
-            [out_a, rename[out_b]],
-            [mt_out],
-            domain="finn.custom_op.fpgadataflow",
-            backend="fpgadataflow",
-            name="MergeMultiHeads_tasks",
-            heads=2,
-            packed=0,
-            squeezed=1,
-            dtype=a.get_tensor_datatype(out_a).name,
-            num_elems=int(shape_a[-1]),
-            num_inputs=[int(x) for x in shape_a[:-1]],
-        )
-    else:
-        join = helper.make_node(
-            "Concat", [out_a, rename[out_b]], [mt_out], axis=-1, name="Concat_tasks"
-        )
+    # joined with a Concat here; step_merge_colocated_outputs (after the accumulators are
+    # minimized) turns it into a MergeMultiHeads, which reads one beat of every input per
+    # cycle, where the heads' shapes match. The StreamingConcat reads its inputs one after
+    # the other and would halve the rate of a design that takes one beat per frame.
+    join = helper.make_node(
+        "Concat", [out_a, rename[out_b]], [mt_out], axis=-1, name="Concat_tasks"
+    )
     mt.graph.node.append(join)
     out_vi = helper.make_tensor_value_info(
         mt_out, mt.graph.output[0].type.tensor_type.elem_type, out_shape
@@ -587,10 +572,16 @@ class bench_multi_dnn_variants(bench):
                     "step_maximize_concat_split_simd": collapsed
                 }
             )
-        steps += [
-            {"step_minimize_bit_width": collapsed},
-            {"step_generate_estimate_reports": collapsed},
-        ]
+        steps.append({"step_minimize_bit_width": collapsed})
+        if mode in ("colocation", "multi_task"):
+            # join equal outputs with one cycle per vector instead of one per model
+            steps.append(
+                {
+                    "finn.transformation.multi_dnn.multi_dnn_steps."
+                    "step_merge_colocated_outputs": collapsed
+                }
+            )
+        steps.append({"step_generate_estimate_reports": collapsed})
         if mode in ("weight_switching", "pr"):
             steps.append({"step_prepare_nodecontainer": collapsed})
         steps += [
