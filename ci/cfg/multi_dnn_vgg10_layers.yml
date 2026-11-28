@@ -1,0 +1,169 @@
+# VGG-10 (RadioML) variants that differ in k of their 10 MVAU stages (plan E2): where does
+# partial reconfiguration (PR) of a DNN variant beat co-location, a multi-task design and
+# weight switching? The multi_dnn_variants DUT runs the front end of the two trained VGG-10
+# models at build time and makes variant B a hybrid: the parameters of the "own trained"
+# model A everywhere, those of the "finn trained" model in the k differing stages (a stage
+# is an MVAU with its thresholds, the last one with its bias). "front": the first k stages
+# differ; "back": the last k stages differ (shared backbone, task-specific later layers).
+# k = all: B is the second trained model. Accuracy is not measured.
+#
+# Modes, all at the full-parallelism folding of multi_dnn.yml:
+#   pr               one reconfigurable region spanning every node from the first to the last
+#                    differing stage (SWG, pooling and padding in between included), so a
+#                    switch loads one partial bitstream; per_stage keeps the 8-region layout of
+#                    vgg10_multidnn_config_type4.json (each switch reconfigures all 8) as the
+#                    comparison point for k = all. Embedded weights (type4 folding).
+#   colocation       A and B side by side (the whole network twice), embedded weights. Its
+#                    cost does not depend on k, so it runs for k = all and for k = 1 only.
+#   multi_task       back only: the shared backbone once, both heads (the last k stages and
+#                    LabelSelect) in parallel behind a DuplicateStreams fork, their outputs
+#                    concatenated (MergeMultiHeads), as one model. Embedded weights.
+#   weight_switching one compute array with streamed weights (type3 folding and FIFO depths);
+#                    stages with the same weights in A and B keep a single weight set, only the
+#                    k differing stages store two.
+# The FIFOs are all minimal (as in the type0/type4 runs of multi_dnn.yml) except for weight
+# switching, which uses the type3 FIFO config (the FIFO names do not change with k).
+# Launch: MANUAL_CFG_PATH=multi_dnn_vgg10_layers, TEST_SUITE=none
+# (8 PR + 3 co-location + 3 multi-task + 7 weight switching = 21 runs).
+[
+    # PR, one contiguous region: front/back x k = 1, 2, 4 (6 runs)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_full_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "direction": ["front", "back"],
+        "k": [1, 2, 4],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR, k = all: one region with all 10 stages vs. the 8-region layout (2 runs)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_full_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous", "per_stage"],
+        "k": ["all"],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Co-location of A and B: k = all (1 run)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_full_embedded.json"],
+
+        "mode": ["colocation"],
+        "k": ["all"],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Co-location of A and the hybrid: k = 1, front and back, to check that the cost does
+    # not depend on k (2 runs)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_full_embedded.json"],
+
+        "mode": ["colocation"],
+        "direction": ["front", "back"],
+        "k": [1],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Multi-task: shared backbone, two heads of k = 1, 2, 4 stages (3 runs)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_full_embedded.json"],
+
+        "mode": ["multi_task"],
+        "direction": ["back"],
+        "k": [1, 2, 4],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Weight switching of the hybrid pair: front/back x k = 1, 2, 4 (6 runs)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [false],
+        "fifo_config_file": ["models/multi_dnn/vgg10/type3/vgg10_fc_full_type3_decoupled_distributed_fifo.json"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/type3/vgg10_fc_full_type3_decoupled_distributed.json"],
+
+        "mode": ["weight_switching"],
+        "direction": ["front", "back"],
+        "k": [1, 2, 4],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Weight switching, k = all (1 run; as the type3 run of multi_dnn.yml)
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [false],
+        "fifo_config_file": ["models/multi_dnn/vgg10/type3/vgg10_fc_full_type3_decoupled_distributed_fifo.json"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/type3/vgg10_fc_full_type3_decoupled_distributed.json"],
+
+        "mode": ["weight_switching"],
+        "k": ["all"],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]

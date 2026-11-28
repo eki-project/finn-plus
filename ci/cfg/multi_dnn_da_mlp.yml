@@ -1,0 +1,88 @@
+# Distributed arithmetic (DA) and partial reconfiguration (PR) on fully unrolled MLPs
+# (plan E4). Every layer is unrolled (one frame per cycle, the regression_da foldings) and
+# its weights are constants: with enable_da_mvau the MVAUs become DA cores (MVAU_rtl with
+# internal_embedded weights, an adder graph per weight matrix), otherwise HLS MVAUs with
+# embedded weights. The multi_dnn_variants DUT makes the second variant at build time:
+#   cybsec, tfc-w1a2   B has the structure of A with re-drawn weights: every output column
+#                      of each weight matrix is permuted, so datatypes, sparsity and
+#                      accumulator bounds (and with them the thresholds) stay A's.
+#   tfc-w1a1/tfc-w2a2  a structurally different pair (1 vs. 2 bit weights and activations);
+#                      one PR region hosts both. The XNOR MVAUs of w1a1 have no DA core and
+#                      stay HLS MVAUs when enable_da_mvau is set.
+# Modes: co-location (both MLPs side by side, fed with the same input through a
+# DuplicateStreams fork: the channel-wise combined input of the Parallel mode would be a
+# 12544-bit stream for TFC, too wide for HLS; a MergeMultiHeads node joins the two outputs
+# in one cycle, the StreamingConcat of the Parallel mode needs one cycle per input and would
+# halve the rate of these one-frame-per-cycle designs) and PR (one region from the first to
+# the last differing node; for the TFC pair that is the whole dataflow graph).
+# Not built:
+#   - weight switching: it needs streamed weights, and at full unroll the weight stream of
+#     the first layer is SIMD*PE*bits = 600*64*2 = 76800 bits (cybsec) and 784*64*1 = 50176
+#     bits (TFC-w1a2), the hidden layers of cybsec 64*64*2 = 8192 bits, all beyond the 8191
+#     bits HLS allows (AP_INT_MAX_W); the DA cores have no weight memory to switch at all.
+#     For the w1a1/w2a2 pair the graphs differ anyway.
+#   - KWS: fully unrolled it needs 699 k LUTs as DA cores (regression_da, pipeline 152373),
+#     the xczu28dr has 425 k.
+# Launch: MANUAL_CFG_PATH=multi_dnn_da_mlp, TEST_SUITE=none (3 pairs x 2 modes x HLS/DA =
+# 12 runs).
+[
+    # cybsec MLP (600 -> 64 -> 64 -> 64 -> 1, 2-bit weights), B with permuted weights
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["cybsec"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "submodel_folding_config": ["models/cybsec/unrolled_hls_embedded_folding_config.json"],
+
+        "mode": ["colocation", "pr"],
+        "shared_input": [true],
+        "enable_da_mvau": [false, true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # TFC-w1a2 (784 -> 64 -> 64 -> 64 -> 10, +-1 weights, 2-bit activations, flat input),
+    # B with permuted weights
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["tfc-w1a2"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "submodel_folding_config": ["models/bnn-pynq/tfc-w1a2_unrolled_hls_embedded_folding_config.json"],
+
+        "mode": ["colocation", "pr"],
+        "shared_input": [true],
+        "enable_da_mvau": [false, true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # TFC-w1a1 and TFC-w2a2: structurally different variants of the same MLP
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["tfc-w1a1"],
+        "network_b": ["tfc-w2a2"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "submodel_folding_config": ["models/bnn-pynq/tfc-w1a2_unrolled_hls_embedded_folding_config.json"],
+
+        "mode": ["colocation", "pr"],
+        "shared_input": [true],
+        "enable_da_mvau": [false, true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]
