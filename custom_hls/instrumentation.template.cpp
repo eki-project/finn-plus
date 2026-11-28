@@ -50,10 +50,42 @@
  *	run_cycles by run_frames in software gives the average initiation interval
  *	over an arbitrarily large window without any on-chip buffer.
  *
+ *	The tUSER of every generated frame selects the variant of a multi-DNN
+ *	design. Two schedules are available:
+ *	  - sched_len == 0: round robin over NUM_TUSER_VALUES values, advancing
+ *	    every mux_interval frames (mux_interval == 0: always 0).
+ *	  - sched_len  > 0: replay of the first sched_len entries of a table of
+ *	    SCHED_MAX entries, wrapping around. Entry word: [31:24] tUSER value,
+ *	    [23:0] number of frames (0 behaves like 1). The replay restarts at
+ *	    entry 0 with the first frame after a rising edge of cfg[0] and after
+ *	    every change of sched_len; a change of sched_len back to 0 restarts
+ *	    the round robin at value 0. Entries are written through two
+ *	    registers: entry i is set to sched_wdata while sched_waddr[31] is set
+ *	    and sched_waddr[30:0] == i, so software writes sched_waddr = 0,
+ *	    sched_wdata = word, sched_waddr = 1<<31 | i for every entry and ends
+ *	    with sched_waddr = 0.
+ *	Both schedules advance at frame boundaries of the generated input.
+ *	Real-time release mode (rt_period != 0): frame k of a run is released at
+ *	k * rt_period cycles after the run start (rising edge of cfg[0]) and
+ *	starts as soon as it is released and the input accepts it; frames that are
+ *	released but cannot start yet form a backlog that is fed at full speed. The
+ *	minimum interval of cfg[31:1] does not apply. All latencies (latency,
+ *	min_latency, max_latency, lat_sum) then count from the release of a frame
+ *	instead of its start. rt_backlog is the number of released frames that
+ *	have not started, rt_backlog_max its maximum since the run start. In any
+ *	mode, rt_misses counts the frames since the run start whose latency
+ *	exceeded rt_deadline cycles (rt_deadline == 0: none are counted). Set
+ *	rt_period before the run starts.
+ *
+ *	The read-only register capabilities describes the build:
+ *	[7:0] NUM_TUSER_VALUES, [23:8] SCHED_MAX if the schedule table exists
+ *	(0 otherwise), [24] schedule table present, [25] release mode present.
+ *
  * @param PENDING	maximum number of feature maps in the FINN dataflow pipeline
  * @param ILEN		number of input transactions per IFM
  * @param OLEN		number of output transactions per OFM
  * @param KO        number of subwords within output payload vector
+ * @param SCHED_MAX	number of entries of the tUSER schedule table
  * @param TI		type of input payload vector
  * @param TO		type of output payload vector
  *******************************************************************************/
@@ -71,8 +103,15 @@
  constexpr unsigned  AVG_N            = @AVG_N@;            // Max frames in averaging window
  constexpr unsigned  TUSER_WIDTH      = @TUSER_WIDTH@;      // Width of tUSER field on finnix output
  constexpr unsigned  NUM_TUSER_VALUES = @NUM_TUSER_VALUES@; // Number of round-robin tUSER values (1 = fixed at 0)
+ constexpr unsigned  SCHED_MAX        = @SCHED_MAX@;        // Entries of the tUSER schedule table
  using  TI = @TI@;  // IFM transaction word
  using  TO = @TO@;  // OFM transaction word
+
+ // Testbench hook: C simulation streams are never full, a testbench can model
+ // backpressure on the generated input by defining this macro.
+ #ifndef INSTRUMENTATION_FINNIX_FULL
+ #define INSTRUMENTATION_FINNIX_FULL(s) (s).full()
+ #endif
 
  //---------------------------------------------------------------------------
  // Utility Functions
@@ -184,7 +223,18 @@
      ap_uint<32> &avg_fill_out,		// number of valid entries in sliding window (divisor)
      ap_uint<32> &run_cycles_lo,	// lower 32 bits of cycle count since cfg[0] rising edge
      ap_uint<32> &run_cycles_hi,	// upper 32 bits of cycle count since cfg[0] rising edge
-     ap_uint<32> &run_frames		// completed output frames since cfg[0] rising edge
+     ap_uint<32> &run_frames,		// completed output frames since cfg[0] rising edge
+     // Ports added later follow here, so that the register offsets above stay unchanged.
+     ap_uint<32>  sched_len,		// number of schedule table entries to replay (0 = round robin)
+     ap_uint<32>  sched_waddr,		// [31] - write enable; [30:0] - schedule table entry to write
+     ap_uint<32>  sched_wdata,		// schedule table entry: [31:24] - tUSER value; [23:0] - frames
+     ap_uint<32> &capabilities,		// build configuration, see the file header
+     ap_uint<32>  rt_period,		// release period in cycles (0 = release mode off)
+     ap_uint<32>  rt_deadline,		// latency limit in cycles for rt_misses (0 = none)
+     ap_uint<32> &max_latency,		// maximum latency since reset
+     ap_uint<32> &rt_backlog,		// released frames that have not started
+     ap_uint<32> &rt_backlog_max,	// maximum of rt_backlog since the run start
+     ap_uint<32> &rt_misses		// frames since the run start with latency > rt_deadline
  ) {
  #pragma HLS pipeline II=1 style=flp
 
@@ -192,7 +242,11 @@
      using clock_t = ap_uint<32>;
      static clock_t  cnt_clk = 0;
  #pragma HLS reset variable=cnt_clk
+ #ifdef __SYNTHESIS__
      hls::stream<clock_t>  timestamps;
+ #else
+     static hls::stream<clock_t>  timestamps;	// C simulation: keep the FIFO across calls
+ #endif
  #pragma HLS stream variable=timestamps depth=PENDING
      static bool  timestamp_ovf = false;
      static bool  timestamp_unf = false;
@@ -214,14 +268,82 @@
  #pragma HLS reset variable=tuser_val
  #pragma HLS reset variable=frame_mux_cnt
 
-     if(!finnix.full()) {
+     // Schedule table state (only used with NUM_TUSER_VALUES > 1)
+     constexpr unsigned  SCHED_IDX_BITS = clog2nz(SCHED_MAX);
+     static ap_uint<32>  sched_tbl[SCHED_MAX];
+ #pragma HLS array_partition variable=sched_tbl complete
+ #pragma HLS reset variable=sched_tbl off
+     static ap_uint<SCHED_IDX_BITS>  sched_ptr = 0;     // current table entry
+     static ap_uint<24>  sched_cnt     = 0;	// frames completed at the current entry
+     static ap_uint<24>  sched_frames  = 0;	// frames of the current entry
+     static ap_uint<32>  prev_sched_len = 0;
+     static bool  sched_restart = false;	// restart the schedule with the next frame
+ #pragma HLS reset variable=sched_ptr
+ #pragma HLS reset variable=sched_cnt
+ #pragma HLS reset variable=sched_frames
+ #pragma HLS reset variable=prev_sched_len
+ #pragma HLS reset variable=sched_restart
+     bool const  use_sched = (NUM_TUSER_VALUES > 1) && (sched_len != 0);
+     ap_uint<SCHED_IDX_BITS+1> const  sched_last =
+         (sched_len > SCHED_MAX)? ap_uint<SCHED_IDX_BITS+1>(SCHED_MAX-1) : ap_uint<SCHED_IDX_BITS+1>(sched_len-1);
+
+     // Running Throughput Measurement State (resets on rising edge of cfg[0])
+     static bool  prev_cfg0  = false;
+ #pragma HLS reset variable=prev_cfg0
+     bool const  run_start = cfg[0] && !prev_cfg0;
+
+     if(NUM_TUSER_VALUES > 1) {
+         if((run_start && use_sched) || (sched_len != prev_sched_len))  sched_restart = true;
+         prev_sched_len = sched_len;
+     }
+
+     // Real-time release state
+     static clock_t  rt_next = 0;	// release time of the next frame to be released
+     static clock_t  rt_rel = 0;	// release time of the next frame to start
+     static ap_uint<32>  rt_wait = 0;	// released frames that have not started
+     static ap_uint<32>  rt_wait_max = 0;
+ #pragma HLS reset variable=rt_next
+ #pragma HLS reset variable=rt_rel
+ #pragma HLS reset variable=rt_wait
+ #pragma HLS reset variable=rt_wait_max
+     bool const  use_rt = rt_period != 0;
+     if(run_start) {
+         rt_next = cnt_clk;	// frame 0 is released with the run start
+         rt_rel  = cnt_clk;
+         rt_wait = 0;
+         rt_wait_max = 0;
+     }
+     bool const  rt_released = use_rt && cfg[0] && (ap_int<32>(cnt_clk - rt_next) >= 0);
+     if(rt_released)  rt_next += rt_period;
+     ap_uint<32> const  rt_avail = rt_wait + (rt_released? 1 : 0);
+     bool  rt_started = false;
+
+     if(!INSTRUMENTATION_FINNIX_FULL(finnix)) {
 
          bool const  first = icnt == 0;
          bool  wr = false;
 
-         // Rate limiting: enforce minimum interval between IFM starts
+         // (Re)start the schedule between frames
+         if(NUM_TUSER_VALUES > 1 && first && sched_restart) {
+             sched_restart = false;
+             if(use_sched) {
+                 ap_uint<32> const  e = sched_tbl[0];
+                 tuser_val    = ap_uint<8>(e(31, 24));
+                 sched_frames = e(23, 0);
+                 sched_ptr    = 0;
+                 sched_cnt    = 0;
+             }
+             else {
+                 tuser_val     = 0;
+                 frame_mux_cnt = 0;
+             }
+         }
+
+         // Rate limiting: enforce minimum interval between IFM starts,
+         // or start released frames only in release mode
          ap_uint<31> const  min_interval = cfg(31, 1);
-         bool const  interval_ok = (min_interval == 0) || ((cnt_clk - last_ifm_start) >= min_interval);
+         bool const  interval_ok = use_rt? (rt_avail != 0) :
+             (min_interval == 0) || ((cnt_clk - last_ifm_start) >= min_interval);
 
          if(first) {
              // Start of new feature map (only if minimum interval elapsed)
@@ -256,9 +378,27 @@
              beat(TI::width + TUSER_WIDTH - 1, TI::width) = tuser_val;
              beat[TI::width + TUSER_WIDTH]              = frame_last ? ap_uint<1>(1) : ap_uint<1>(0);
              finnix.write_nb(beat);
-             if(first)  timestamp_ovf |= !timestamps.write_nb(cnt_clk);
-             // After the last beat of a frame, advance the tUSER round-robin schedule
-             if(frame_last && NUM_TUSER_VALUES > 1 && mux_interval > 0) {
+             // latency counts from the start of a frame, or from its release
+             if(first)  timestamp_ovf |= !timestamps.write_nb(use_rt? rt_rel : cnt_clk);
+             if(first && use_rt) {
+                 rt_rel += rt_period;
+                 rt_started = true;
+             }
+             // After the last beat of a frame, advance the tUSER schedule
+             if(frame_last && NUM_TUSER_VALUES > 1 && use_sched) {
+                 if(sched_cnt + 1 >= sched_frames) {
+                     ap_uint<SCHED_IDX_BITS> const  nxt =
+                         (sched_ptr >= sched_last)? ap_uint<SCHED_IDX_BITS>(0) : ap_uint<SCHED_IDX_BITS>(sched_ptr + 1);
+                     ap_uint<32> const  e = sched_tbl[nxt];
+                     tuser_val    = ap_uint<8>(e(31, 24));
+                     sched_frames = e(23, 0);
+                     sched_ptr    = nxt;
+                     sched_cnt    = 0;
+                 } else {
+                     sched_cnt++;
+                 }
+             }
+             else if(frame_last && NUM_TUSER_VALUES > 1 && mux_interval > 0) {
                  if(frame_mux_cnt >= ap_uint<32>(mux_interval - 1)) {
                      frame_mux_cnt = 0;
                      tuser_val = (tuser_val == ap_uint<TUSER_WIDTH>(NUM_TUSER_VALUES - 1))
@@ -272,6 +412,9 @@
          }
      }
 
+     rt_wait = rt_avail - (rt_started? 1 : 0);
+     rt_wait_max = std::max(rt_wait_max, rt_wait);
+
      // Output Tracking
      static ap_uint<clog2nz(OLEN)>  ocnt = 0;
  #pragma HLS reset variable=ocnt
@@ -279,6 +422,8 @@
      static clock_t  last_latency = 0;
      static clock_t  last_interval = 0;
      static clock_t  cur_min_latency = ~0;
+     static clock_t  cur_max_latency = 0;
+ #pragma HLS reset variable=cur_max_latency
  #pragma HLS reset variable=ts1
  #pragma HLS reset variable=last_latency
  #pragma HLS reset variable=last_interval
@@ -301,11 +446,11 @@
  #pragma HLS reset variable=prev_avg_n
 
      // Running Throughput Measurement State (resets on rising edge of cfg[0])
-     static bool  prev_cfg0  = false;
      static bool  run_active = false;  // true after the first cfg[0] rising edge
      static ap_uint<64>  run_total_cycles = 0;
      static ap_uint<32>  run_frame_count  = 0;
- #pragma HLS reset variable=prev_cfg0
+     static ap_uint<32>  run_misses = 0;
+ #pragma HLS reset variable=run_misses
  #pragma HLS reset variable=run_active
  #pragma HLS reset variable=run_total_cycles
  #pragma HLS reset variable=run_frame_count
@@ -321,10 +466,11 @@
 
      // Detect rising edge of cfg[0]: reset running throughput counters
      bool const  cur_cfg0    = cfg[0];
-     if(cur_cfg0 && !prev_cfg0) {
+     if(run_start) {
          run_active       = true;
          run_total_cycles = 0;
          run_frame_count  = 0;
+         run_misses       = 0;
      }
 
      TO  oval;
@@ -362,6 +508,8 @@
                  last_latency  = cnt_clk - ts0;	// completion - start
                  last_interval = cnt_clk - ts1;	// completion - previous completion
                  cur_min_latency = std::min(cur_min_latency, last_latency);
+                 cur_max_latency = std::max(cur_max_latency, last_latency);
+                 if(run_active && rt_deadline != 0 && last_latency > rt_deadline)  run_misses++;
                  ts1 = cnt_clk;	// mark completion ^
 
                  // Sliding-window average update
@@ -396,6 +544,12 @@
          }
      }
 
+     // Schedule table writes
+     if(NUM_TUSER_VALUES > 1 && sched_waddr[31]) {
+         ap_uint<31> const  widx = sched_waddr(30, 0);
+         if(widx < SCHED_MAX)  sched_tbl[widx] = sched_wdata;
+     }
+
      // Advance Timestamp Counter
      cnt_clk++;
 
@@ -417,6 +571,13 @@
      run_cycles_lo = run_total_cycles(31,  0);
      run_cycles_hi = run_total_cycles(63, 32);
      run_frames    = run_frame_count;
+     capabilities  = (NUM_TUSER_VALUES > 1)
+         ? ap_uint<32>((3u << 24) | ((SCHED_MAX & 0xFFFFu) << 8) | std::min(NUM_TUSER_VALUES, 255u))
+         : ap_uint<32>((2u << 24) | std::min(NUM_TUSER_VALUES, 255u));
+     max_latency    = cur_max_latency;
+     rt_backlog     = rt_wait;
+     rt_backlog_max = rt_wait_max;
+     rt_misses      = run_misses;
 
  } // instrument()
 
@@ -439,7 +600,18 @@
      ap_uint<32> &avg_fill,
      ap_uint<32> &run_cycles_lo,
      ap_uint<32> &run_cycles_hi,
-     ap_uint<32> &run_frames
+     ap_uint<32> &run_frames,
+     // Ports added later follow here, so that the register offsets above stay unchanged.
+     ap_uint<32>  sched_len,
+     ap_uint<32>  sched_waddr,
+     ap_uint<32>  sched_wdata,
+     ap_uint<32> &capabilities,
+     ap_uint<32>  rt_period,
+     ap_uint<32>  rt_deadline,
+     ap_uint<32> &max_latency,
+     ap_uint<32> &rt_backlog,
+     ap_uint<32> &rt_backlog_max,
+     ap_uint<32> &rt_misses
  ) {
  #pragma HLS interface axis port=finnix
  #pragma HLS interface axis port=finnox
@@ -460,6 +632,16 @@
  #pragma HLS interface s_axilite bundle=ctrl port=run_cycles_lo
  #pragma HLS interface s_axilite bundle=ctrl port=run_cycles_hi
  #pragma HLS interface s_axilite bundle=ctrl port=run_frames
+ #pragma HLS interface s_axilite bundle=ctrl port=sched_len
+ #pragma HLS interface s_axilite bundle=ctrl port=sched_waddr
+ #pragma HLS interface s_axilite bundle=ctrl port=sched_wdata
+ #pragma HLS interface s_axilite bundle=ctrl port=capabilities
+ #pragma HLS interface s_axilite bundle=ctrl port=rt_period
+ #pragma HLS interface s_axilite bundle=ctrl port=rt_deadline
+ #pragma HLS interface s_axilite bundle=ctrl port=max_latency
+ #pragma HLS interface s_axilite bundle=ctrl port=rt_backlog
+ #pragma HLS interface s_axilite bundle=ctrl port=rt_backlog_max
+ #pragma HLS interface s_axilite bundle=ctrl port=rt_misses
  #pragma HLS interface ap_ctrl_none port=return
 
  #pragma HLS dataflow disable_start_propagation
@@ -476,7 +658,7 @@
 
      // Main — writes to internal FIFO (enables II=1 in instrument)
      // TI and TO must be explicit: TI cannot be deduced from ap_uint<TI::width+...>
-     instrument<PENDING, ILEN, OLEN, KO, AVG_N, TI, TO>(finnix0, finnox0, cfg, seed, avg_n, mux_interval, status, latency, interval, checksum, min_latency, lat_sum_lo, lat_sum_hi, int_sum_lo, int_sum_hi, avg_fill, run_cycles_lo, run_cycles_hi, run_frames);
+     instrument<PENDING, ILEN, OLEN, KO, AVG_N, TI, TO>(finnix0, finnox0, cfg, seed, avg_n, mux_interval, status, latency, interval, checksum, min_latency, lat_sum_lo, lat_sum_hi, int_sum_lo, int_sum_hi, avg_fill, run_cycles_lo, run_cycles_hi, run_frames, sched_len, sched_waddr, sched_wdata, capabilities, rt_period, rt_deadline, max_latency, rt_backlog, rt_backlog_max, rt_misses);
 
      // FIFO -> AXI-Stream: reconstruct hls::axis beat from packed internal word
      move<TI, TUSER_WIDTH>(finnix0, finnix);

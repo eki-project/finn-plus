@@ -401,8 +401,9 @@ class Recorder:
             Tuple containing two dataframes. The first dataframe contains the header for the appropriate rails.
             The second the header for the appropriate sensors.
         """
-        # prepare dataframe for rails
-        rails_columns = []
+        # prepare dataframe for rails, every sample with its wall-clock time (time.time()),
+        # so that the power of a part of the experiment can be told apart later
+        rails_columns = ["timestamp"]
 
         for element in rails:
             # check if the element in rails list is a list aswell
@@ -424,7 +425,7 @@ class Recorder:
         df_rails = pd.DataFrame(columns=rails_columns)
 
         # prepare dataframe for sensors
-        sensors_columns = []
+        sensors_columns = ["timestamp"]
         for sensor in sensors:
             sensors_columns = sensors_columns + self._prepare_sensor(sensor)
         df_sensors = pd.DataFrame(columns=sensors_columns)
@@ -588,9 +589,10 @@ class Recorder:
         power_supply : PowerSupply
             PowerSupply object of the connected power supply.
         """
+        timestamp = time.time()
 
         if len(rails) > 0:
-            rail_measurements = []
+            rail_measurements = [timestamp]
             total_power = 0.0
             for element in rails:
                 if isinstance(element, list):
@@ -616,7 +618,7 @@ class Recorder:
             self._df_rails.loc[self._index, :] = rail_measurements
 
         if len(sensors) > 0:
-            sensor_measurements = []
+            sensor_measurements = [timestamp]
             for sensor in sensors:
                 sensor.update()
                 sensor_measurements.append(sensor.value)

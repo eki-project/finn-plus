@@ -39,6 +39,54 @@ def collect_ip_dirs(model: ModelWrapper, ipstitch_path: str) -> list[str]:
     return ip_dirs
 
 
+def instrumentation_template_source(
+    *,
+    pending: int,
+    ilen: int,
+    olen: int,
+    ko: int,
+    avg_n: int,
+    ti: str,
+    to: str,
+    num_tuser_values: int,
+    sched_max: int = 64,
+) -> str:
+    """Return the instrumentation wrapper source filled in with the given parameters.
+
+    Args:
+        pending: Maximum number of frames in flight (depth of the timestamp FIFO).
+        ilen: Input transactions per frame.
+        olen: Output transactions per frame.
+        ko: Subwords per output transaction (checksum granularity).
+        avg_n: Maximum size of the sliding averaging window in frames.
+        ti: C++ type of an input transaction, e.g. ``ap_uint<8>``.
+        to: C++ type of an output transaction.
+        num_tuser_values: Number of variants selectable through tUSER (1: no multi-DNN).
+        sched_max: Number of entries of the tUSER schedule table.
+
+    Returns:
+        The C++ source of the instrumentation wrapper.
+    """
+    if not 1 <= sched_max <= 0xFFFF:
+        raise FINNInternalError(f"sched_max must be in 1..65535, got {sched_max}")
+    tuser_width = max(math.ceil(math.log2(max(num_tuser_values, 2))), 1)
+    src = (Path(get_settings().finn_custom_hls) / "instrumentation.template.cpp").read_text()
+    for key, value in {
+        "@PENDING@": pending,
+        "@AVG_N@": avg_n,
+        "@ILEN@": ilen,
+        "@OLEN@": olen,
+        "@TI@": ti,
+        "@TO@": to,
+        "@KO@": ko,
+        "@TUSER_WIDTH@": tuser_width,
+        "@NUM_TUSER_VALUES@": num_tuser_values,
+        "@SCHED_MAX@": sched_max,
+    }.items():
+        src = src.replace(key, str(value))
+    return src
+
+
 class GenerateInstrumentationIP(Transformation):
     """Generate instrumentation IP for performance monitoring."""
 
@@ -49,13 +97,23 @@ class GenerateInstrumentationIP(Transformation):
         avg_n: int = 64,
         # "ip" for Vivado (Zynq) or "xo" for Vitis (Alveo/Versal)
         output_format: str = "ip",
+        sched_max: int = 64,
     ) -> None:
-        """Initialize instrumentation IP generation with FPGA part and clock settings."""
+        """Initialize instrumentation IP generation with FPGA part and clock settings.
+
+        Args:
+            fpga_part: FPGA part to synthesize for.
+            clk_period_ns: Target clock period in ns.
+            avg_n: Maximum size of the sliding averaging window in frames.
+            output_format: "ip" for Vivado (Zynq) or "xo" for Vitis (Alveo/Versal).
+            sched_max: Number of entries of the tUSER schedule table of multi-DNN designs.
+        """
         super().__init__()
         self.fpga_part = fpga_part
         self.clk_period_ns = clk_period_ns
         self.avg_n = avg_n
         self.output_format = output_format
+        self.sched_max = sched_max
 
     def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
         """Generate instrumentation IP core."""
@@ -92,17 +150,6 @@ class GenerateInstrumentationIP(Transformation):
         olen = np.prod(out_shape_folded[:-1])
         to = f"ap_uint<{out_stream_width}>"
         ko = out_shape_folded[-1]
-        # fill out instrumentation wrapper template
-        instrwrp_cpp = (
-            Path(get_settings().finn_custom_hls) / "instrumentation.template.cpp"
-        ).read_text()
-        instrwrp_cpp = instrwrp_cpp.replace("@PENDING@", str(pending))
-        instrwrp_cpp = instrwrp_cpp.replace("@AVG_N@", str(self.avg_n))
-        instrwrp_cpp = instrwrp_cpp.replace("@ILEN@", str(ilen))
-        instrwrp_cpp = instrwrp_cpp.replace("@OLEN@", str(olen))
-        instrwrp_cpp = instrwrp_cpp.replace("@TI@", str(ti))
-        instrwrp_cpp = instrwrp_cpp.replace("@TO@", str(to))
-        instrwrp_cpp = instrwrp_cpp.replace("@KO@", str(ko))
         # Derive the number of distinct tUSER values from NodeContainer nodes in the model.
         # PR and SW containers both use tUSER low-bits to select the active body/weight-set.
         # Take the max across all NodeContainers so the width covers all of them.
@@ -114,9 +161,18 @@ class GenerateInstrumentationIP(Transformation):
                 num_tuser_values = max(
                     num_tuser_values, cast("int", nc_inst.get_nodeattr("bodies"))
                 )
-        tuser_width = max(math.ceil(math.log2(max(num_tuser_values, 2))), 1)
-        instrwrp_cpp = instrwrp_cpp.replace("@TUSER_WIDTH@", str(tuser_width))
-        instrwrp_cpp = instrwrp_cpp.replace("@NUM_TUSER_VALUES@", str(num_tuser_values))
+        # fill out instrumentation wrapper template
+        instrwrp_cpp = instrumentation_template_source(
+            pending=pending,
+            ilen=int(ilen),
+            olen=int(olen),
+            ko=int(ko),
+            avg_n=self.avg_n,
+            ti=ti,
+            to=to,
+            num_tuser_values=num_tuser_values,
+            sched_max=self.sched_max,
+        )
         (Path(wrapper_output_dir) / "top_instrumentation_wrapper.cpp").write_text(instrwrp_cpp)
         # fill out HLS synthesis tcl template
         prjname = "project_instrwrap"

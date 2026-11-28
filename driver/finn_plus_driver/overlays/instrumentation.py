@@ -2,11 +2,67 @@
 
 import json
 import time
+from collections.abc import Iterable, Sequence
 from finn_plus_driver.hwh import get_clk_wiz_params_from_hwh
 from pathlib import Path
 from pynq import Overlay
 from pynq.ps import Clocks
 from typing import Any
+
+#: Largest frame count of one schedule table entry (24-bit field).
+SCHEDULE_MAX_FRAMES = (1 << 24) - 1
+#: Largest tUSER value of one schedule table entry (8-bit field).
+SCHEDULE_MAX_VARIANT = 0xFF
+
+
+def normalize_schedule(schedule: Iterable[Sequence[int]]) -> list[tuple[int, int]]:
+    """Validate a tUSER schedule given as ``[(variant, frames), ...]``.
+
+    Args:
+        schedule: Pairs of variant (tUSER value) and number of consecutive frames.
+
+    Returns:
+        The schedule as a list of integer tuples.
+
+    Raises:
+        ValueError: If the schedule is empty or an entry is out of range.
+    """
+    entries = []
+    for entry in schedule:
+        if len(entry) != 2:
+            raise ValueError(f"Schedule entries must be [variant, frames] pairs, got {entry!r}")
+        variant, frames = int(entry[0]), int(entry[1])
+        if not 0 <= variant <= SCHEDULE_MAX_VARIANT:
+            raise ValueError(f"Schedule variant {variant} is outside 0..{SCHEDULE_MAX_VARIANT}")
+        if frames < 1:
+            raise ValueError(f"Schedule entry {entry!r} must hold its variant for >= 1 frame")
+        entries.append((variant, frames))
+    if not entries:
+        raise ValueError("A schedule needs at least one entry")
+    return entries
+
+
+def encode_schedule(schedule: Iterable[Sequence[int]]) -> list[int]:
+    """Encode a schedule into instrumentation schedule table words.
+
+    Each word holds the variant in bits [31:24] and the number of frames in bits [23:0].
+    Entries longer than ``SCHEDULE_MAX_FRAMES`` frames are split into several words with
+    the same variant, which replay identically.
+
+    Args:
+        schedule: Pairs of variant (tUSER value) and number of consecutive frames.
+
+    Returns:
+        The table words in replay order.
+    """
+    words = []
+    for variant, frames in normalize_schedule(schedule):
+        remaining = frames
+        while remaining > 0:
+            chunk = min(remaining, SCHEDULE_MAX_FRAMES)
+            words.append((variant << 24) | chunk)
+            remaining -= chunk
+    return words
 
 
 class FINNInstrumentationOverlay(Overlay):
@@ -53,6 +109,125 @@ class FINNInstrumentationOverlay(Overlay):
             value=value,
         )
 
+    def has_instrumentation_register(self, name: str) -> bool:
+        """Whether the instrumentation IP of the loaded bitstream has the named register."""
+        return name in self.ip_dict["instrumentation_wrap_0"]["registers"]
+
+    def instrumentation_capabilities(self) -> dict:
+        """Describe the instrumentation features of the loaded bitstream.
+
+        Returns:
+            Dict with ``num_tuser_values`` (variants selectable through tUSER, ``None`` if
+            the bitstream does not report it), ``sched_max`` (entries of the schedule
+            table, 0 without a table) and ``release`` (whether the real-time release mode
+            exists).
+        """
+        if not self.has_instrumentation_register("capabilities"):
+            return {"num_tuser_values": None, "sched_max": 0, "release": False}
+        caps = self.instrumentation_read("capabilities")
+        return {
+            "num_tuser_values": caps & 0xFF,
+            "sched_max": (caps >> 8) & 0xFFFF if caps & (1 << 24) else 0,
+            "release": bool(caps & (1 << 25)),
+        }
+
+    def program_release(self, release_period: int | None, deadline: int | None) -> None:
+        """Configure the real-time release mode of the instrumentation.
+
+        Frame k of a run is released ``k * release_period`` cycles after the start and
+        starts once released and accepted by the input; the latencies then count from the
+        release. The instrumentation counts the frames whose latency exceeds ``deadline``
+        cycles. Takes effect with the next start.
+
+        Args:
+            release_period: Cycles between two releases, ``None`` or 0 for free-running
+                input.
+            deadline: Latency limit in cycles for the deadline misses, ``None`` or 0 for
+                none.
+
+        Raises:
+            RuntimeError: If a release period or deadline is given but the bitstream has
+                no release mode.
+            ValueError: If a value is out of range.
+        """
+        for name, value in (("rt_period", release_period), ("rt_deadline", deadline)):
+            value = int(value or 0)
+            # the release time is compared as a signed 32-bit cycle difference
+            limit = (1 << 31) if name == "rt_period" else (1 << 32)
+            if not 0 <= value < limit:
+                raise ValueError(f"{name} must be in 0..{limit - 1} cycles, got {value}")
+            if self.has_instrumentation_register(name):
+                self.instrumentation_write(name, value)
+            elif value:
+                raise RuntimeError(
+                    "The instrumentation of this bitstream has no real-time release mode."
+                )
+
+    def observe_release(self) -> dict:
+        """Read the latency maximum, the release backlog and the deadline misses.
+
+        Returns:
+            Dict with ``max_latency`` (cycles since the reset), ``backlog`` (released frames
+            that have not started), ``backlog_max`` (its maximum since the start) and
+            ``misses`` (frames since the start whose latency exceeded the deadline), or an
+            empty dict if the bitstream does not have these registers.
+        """
+        if not self.has_instrumentation_register("rt_misses"):
+            return {}
+        return {
+            "max_latency": self.instrumentation_read("max_latency"),
+            "backlog": self.instrumentation_read("rt_backlog"),
+            "backlog_max": self.instrumentation_read("rt_backlog_max"),
+            "misses": self.instrumentation_read("rt_misses"),
+        }
+
+    def program_schedule(self, schedule: Iterable[Sequence[int]] | None) -> int:
+        """Load a tUSER schedule into the instrumentation, or switch back to the round robin.
+
+        The instrumentation replays the entries in order, wrapping around, and starts at
+        the first entry with the first frame after the next start. ``None`` clears the
+        schedule, so that ``mux_interval`` selects the variants again.
+
+        Args:
+            schedule: Pairs of variant (tUSER value) and number of consecutive frames, or
+                ``None``.
+
+        Returns:
+            Number of table entries in use (0 without a schedule).
+
+        Raises:
+            RuntimeError: If a schedule is given but the bitstream has no schedule table.
+            ValueError: If the schedule does not fit into the table.
+        """
+        if schedule is None:
+            # bitstreams without a schedule table always use the round robin
+            if self.has_instrumentation_register("sched_len"):
+                self.instrumentation_write("sched_len", 0)
+            return 0
+        words = encode_schedule(schedule)
+        sched_max = self.instrumentation_capabilities()["sched_max"]
+        if sched_max == 0:
+            raise RuntimeError(
+                "The instrumentation of this bitstream has no tUSER schedule table (it was "
+                "built without it, or the design has a single variant)."
+            )
+        if len(words) > sched_max:
+            raise ValueError(
+                f"The schedule needs {len(words)} table entries, the instrumentation has "
+                f"{sched_max}."
+            )
+        # an entry is written while sched_waddr[31] is set, so change the data only while
+        # the write enable is clear
+        self.instrumentation_write("sched_len", 0)
+        for index, word in enumerate(words):
+            self.instrumentation_write("sched_waddr", 0)
+            self.instrumentation_write("sched_wdata", word)
+            self.instrumentation_write("sched_waddr", (1 << 31) | index)
+        self.instrumentation_write("sched_waddr", 0)
+        # a change of sched_len restarts the replay at entry 0 with the next frame
+        self.instrumentation_write("sched_len", len(words))
+        return len(words)
+
     def reset_accelerator(self) -> None:
         """Reset the accelerator."""
         self.axi_gpio_0.write(
@@ -60,15 +235,29 @@ class FINNInstrumentationOverlay(Overlay):
         )
 
     def start_accelerator(
-        self, throttle_interval: int = 0, avg_window_size: int = 64, mux_interval: int = 0
+        self,
+        throttle_interval: int = 0,
+        avg_window_size: int = 64,
+        mux_interval: int = 0,
+        schedule: Iterable[Sequence[int]] | None = None,
+        release_period: int | None = None,
+        deadline: int | None = None,
     ) -> None:
         """Start the accelerator.
 
         Input is throttled to the specified interval (in cycles) by pausing after each
         FM transmission. A throttle_interval of 0 means no throttling. mux_interval
         controls tUSER round-robin scheduling: 0 = fixed tUSER=0, N = advance tUSER
-        every N frames.
+        every N frames. A schedule ``[(variant, frames), ...]`` replaces the round robin:
+        the instrumentation replays it from its first entry, wrapping around, and a single
+        entry selects one variant for every frame. A release_period (cycles) releases
+        frame k at k * release_period cycles after the start instead of feeding frames
+        as fast as possible (throttle_interval is ignored then), see program_release;
+        deadline (cycles) is the latency limit of the deadline-miss counter.
         """
+        # Load or clear the schedule table first, the replay restarts with the run start
+        self.program_schedule(schedule)
+        self.program_release(release_period, deadline)
         # Set seed
         lfsr_seed = (self.seed << 16) & 0xFFFF0000  # upper 16 bits
         self.instrumentation_write("seed", lfsr_seed)
