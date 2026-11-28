@@ -238,27 +238,39 @@ class bench_mvau_multi_dnn(bench):
             ram_style_thresholds=ram_style_thr,
             backend=backend,
         )
-        model_a.graph.name = "mvau_A"
+        # num_dnns models with the same structure and different random weights; the first two
+        # keep the seeds of the two-DNN experiments
+        num_dnns = int(self._params.get("num_dnns", 2))
+        if num_dnns < 2:
+            raise FINNUserError(f"num_dnns must be at least 2, got {num_dnns}")
+        output_dict["num_dnns"] = num_dnns
+        names = [f"mvau_{chr(ord('A') + i)}" for i in range(num_dnns)]
+        model_a.graph.name = names[0]
         model_a = model_a.transform(GiveUniqueNodeNames())
-
-        model_b = deepcopy(model_a)
-        model_b.graph.name = "mvau_B"
 
         mvau_node_a = model_a.graph.node[0]
         weight_tensor_name = mvau_node_a.input[1]
         actual_wdt = model_a.get_tensor_datatype(weight_tensor_name)
 
-        np.random.seed(654321)  # noqa: NPY002  (seeds the legacy global RNG used below)
-        weights_b = gen_finn_dt_tensor(actual_wdt, (mw, mh))
-        weights_b = self._apply_sparsity(weights_b, mw, mh)
-        model_b.set_initializer(weight_tensor_name, weights_b)
+        models = [model_a]
+        weights = [weights_a]
+        for i in range(1, num_dnns):
+            model_i = deepcopy(model_a)
+            model_i.graph.name = names[i]
+            np.random.seed(654321 + 1000 * (i - 1))  # noqa: NPY002  (legacy global RNG, see above)
+            weights_i = gen_finn_dt_tensor(actual_wdt, (mw, mh))
+            weights_i = self._apply_sparsity(weights_i, mw, mh)
+            model_i.set_initializer(weight_tensor_name, weights_i)
+            models.append(model_i)
+            weights.append(weights_i)
 
         if da_core:
-            # alkaid cost of both weight matrices: the two DA cores differ in size, which
-            # sets the co-location LUTs and the size the reconfigurable region needs
+            # alkaid cost of every weight matrix: the DA cores differ in size, which sets the
+            # co-location LUTs and the size the reconfigurable region needs
             da_hard_dc = self._params.get("da_hard_dc", 2)
             output_dict["da_hard_dc"] = da_hard_dc
-            for label, w in (("A", weights_a), ("B", weights_b)):
+            for name, w in zip(names, weights, strict=True):
+                label = name.split("_")[-1]
                 try:
                     cost = da_cost_estimate(w, idt, hard_dc=da_hard_dc)
                 except Exception as e:  # informational only, must not fail the build
@@ -266,15 +278,17 @@ class bench_mvau_multi_dnn(bench):
                     continue
                 output_dict.update({f"{k}_{label}": v for k, v in cost.items()})
 
-        model_a_path = str(Path(self._build_dir) / "model_A.onnx")
-        model_b_path = str(Path(self._build_dir) / "model_B.onnx")
-        model_a.save(model_a_path)
-        model_b.save(model_b_path)
+        model_paths = {}
+        for name, model_i in zip(names, models, strict=True):
+            model_paths[name] = str(Path(self._build_dir) / f"model_{name.split('_')[-1]}.onnx")
+            model_i.save(model_paths[name])
+        if self._params.get("pblock"):
+            output_dict["pblock"] = self._params["pblock"]
 
         with (Path(self._build_dir) / "report" / "dut_info.json").open("w") as f:
             json.dump(output_dict, f, indent=2)
 
-        cfg_dict = self._create_multi_dnn_config_json(scenario, model_a_path, model_b_path, backend)
+        cfg_dict = self._create_multi_dnn_config_json(scenario, model_paths, backend)
         cfg_json_path = str(Path(self._build_dir) / "multi_dnn_config.json")
         with Path(cfg_json_path).open("w") as f:
             json.dump(cfg_dict, f, indent=2)
@@ -282,9 +296,16 @@ class bench_mvau_multi_dnn(bench):
         return cfg_json_path
 
     def _create_multi_dnn_config_json(
-        self, scenario: int, model_a_path: str, model_b_path: str, backend: str
+        self, scenario: int, model_paths: dict[str, str], backend: str
     ) -> dict:
-        """Return a multi-DNN configuration dict for the given scenario."""
+        """Return a multi-DNN configuration dict for the given scenario.
+
+        Args:
+            scenario: 0 (co-location), 3 (selectable weights) or 4 (partial reconfiguration).
+            model_paths: ONNX path of every submodel, by name; the first one is the reference.
+            backend: MVAU backend ("hls" or "rtl").
+        """
+        names = list(model_paths)
         post_collapse_steps = [
             {"step_minimize_bit_width": "Collapsed_Model"},
             {"step_generate_estimate_reports": "Collapsed_Model"},
@@ -325,32 +346,27 @@ class bench_mvau_multi_dnn(bench):
         elif scenario == 3:
             generation = {
                 "mode": "SelectableWeights",
-                "kwargs": {"models": ["mvau_A", "mvau_B"]},
+                "kwargs": {"models": names},
             }
         elif scenario == 4:
             mvau_node_name = f"MVAU_{backend}_0"
-            # pblock = self._params.get("pblock", "CLOCKREGION_X1Y1:CLOCKREGION_X3Y5")
+            region: dict[str, list[str] | str] = {name: [mvau_node_name] for name in names}
+            # optional manual placement of the reconfigurable region, e.g.
+            # "SLICE_X38Y0:SLICE_X60Y59 DSP48E2_X7Y0:DSP48E2_X10Y23 RAMB36_X4Y0:RAMB36_X5Y11"
+            if self._params.get("pblock"):
+                region["pblock"] = self._params["pblock"]
             generation = {
                 "mode": "PartialReconfiguration",
                 "kwargs": {
-                    "reference_model_name": "mvau_A",
-                    "pr_regions": {
-                        "pr_mvau_0": {
-                            "mvau_A": [mvau_node_name],
-                            "mvau_B": [mvau_node_name],
-                            # "pblock": pblock,
-                        }
-                    },
+                    "reference_model_name": names[0],
+                    "pr_regions": {"pr_mvau_0": region},
                 },
             }
         else:
             raise FINNUserError(f"Unsupported multi_dnn scenario: {scenario} (supported: 0, 3, 4)")
 
         return {
-            "Submodels": {
-                "mvau_A": {"model_path": model_a_path},
-                "mvau_B": {"model_path": model_b_path},
-            },
+            "Submodels": {name: {"model_path": path} for name, path in model_paths.items()},
             "Steps": steps,
             "Generation": generation,
         }
