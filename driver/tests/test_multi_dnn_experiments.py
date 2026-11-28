@@ -695,3 +695,83 @@ def test_power_is_added_to_every_point(drv, clock, tmp_path):
     # calibration points carry a window as well
     for point in report["checksum_calibration"]["points"].values():
         assert point["avg_power_w"] == pytest.approx(8.0)
+
+
+# -- variant selection on the DMA path
+
+
+class FakeDFX:
+    """DFX Controller stand-in that tracks the RM loaded by the software trigger."""
+
+    max_num_rm = 2
+
+    def __init__(self, *args, **kwargs):
+        self.loaded = 0
+        self.loads = []
+
+    def load_rm(self, rm_id, vsm):
+        changed = rm_id != self.loaded
+        self.loaded = rm_id
+        self.loads.append((rm_id, vsm))
+        return changed
+
+
+def test_validate_variants_loads_each_rm(drv, clock, tmp_path, monkeypatch):
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path, multidnn_mode="PartialReconfiguration")
+    dfx = FakeDFX()
+    monkeypatch.setattr(
+        type(ov), "_setup_reconfiguration", lambda self, folder, prefix: (["sock_1"], dfx)
+    )
+    seen = []
+
+    def fake_validate(self, *args, **kwargs):
+        # the DMA path must be selected and the RM of the variant loaded
+        seen.append((self.get_current_mode(), dfx.loaded, kwargs.get("validation_dataset")))
+        report = {"top-1_accuracy": 50.0 + 10 * dfx.loaded}
+        (tmp_path / kwargs["report_dir"] / "report_dma_validate.json").write_text(
+            json.dumps(report)
+        )
+
+    monkeypatch.setattr(drv.FINNDMAOverlay, "validate", fake_validate)
+    ov.axi_gpio_0.mode = 1  # left in instrumentation mode by an experiment
+    ov.validate_variants(report_dir=str(tmp_path / "report"), validation_dataset="radioml")
+    report = _read_report(tmp_path, "report_dma_validate_variants.json")
+    assert report["variants"] == {"0": {"top-1_accuracy": 50.0}, "1": {"top-1_accuracy": 60.0}}
+    assert seen == [("dma", 0, "radioml"), ("dma", 1, "radioml")]
+    assert (tmp_path / "report" / "variant_1" / "report_dma_validate.json").is_file()
+    assert dfx.loads == [(0, "sock_1"), (1, "sock_1")]
+    with pytest.raises(ValueError):
+        ov.set_variant(2)
+
+
+def test_selectable_weights_cannot_switch_on_the_dma_path(drv, clock, tmp_path):
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.set_variant(0)
+    with pytest.raises(RuntimeError):
+        ov.set_variant(1)
+
+
+def test_dfx_controller_is_set_up_once(drv, clock, tmp_path, monkeypatch):
+    hw = FakeInstrumentation(clock)
+    ov = make_overlay(drv, hw, tmp_path, multidnn_mode="PartialReconfiguration")
+    folder = tmp_path / "deploy" / "bitfile" / "partial_bitstreams"
+    folder.mkdir()
+    for socket in (3, 1):
+        for rm in (0, 1):
+            (folder / f"partial_StreamingDataflowPartition_{socket}_{rm}_icap.bin").touch()
+    created = []
+
+    class CountingDFX(FakeDFX):
+        def __init__(self, inst, sockets, bitstream_folder):
+            super().__init__()
+            created.append(sockets)
+
+    monkeypatch.setattr(drv.FINNDMAInstrumentationOverlay, "DFXController", CountingDFX)
+    ov.enable_icap = lambda: None
+    ov.dfx_controller_0 = object()
+    first = ov._setup_reconfiguration(str(folder), "StreamingDataflowPartition")
+    again = ov._setup_reconfiguration(str(folder), "StreamingDataflowPartition")
+    assert first == again and first[1] is again[1]
+    assert created == [["StreamingDataflowPartition_1", "StreamingDataflowPartition_3"]]

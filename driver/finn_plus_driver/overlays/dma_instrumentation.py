@@ -516,10 +516,15 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
 
         Returns:
             The socket names in index order and the DFX Controller, or ``([], None)`` for
-            other multi-DNN modes.
+            other multi-DNN modes. The controller is set up once per driver instance: setting
+            it up declares RM 0 loaded, which is only true right after the full bitstream.
         """
         if self.multidnn_mode != "PartialReconfiguration":
             return [], None
+        # instance dict: pynq's Overlay.__getattr__ would look the name up as an IP
+        cached = vars(self).get("_reconfiguration")
+        if cached is not None:
+            return cached
         socket_names = []
         pattern = rf".*_{re.escape(socket_prefix)}_(\d+)_"
         for entry in Path(pr_bitstream_folder).iterdir():
@@ -533,7 +538,89 @@ class FINNDMAInstrumentationOverlay(FINNDMAOverlay, FINNInstrumentationOverlay):
         dfx = self.DFXController(
             self.dfx_controller_0, sockets=socket_names, bitstream_folder=pr_bitstream_folder
         )
+        self._reconfiguration = (socket_names, dfx)
         return socket_names, dfx
+
+    def set_variant(self, variant: int, **kwargs: Any) -> None:
+        """Select the variant that the DMA path (execute, validate, throughput_test) runs.
+
+        DMA frames carry no tUSER, every wrapper sees variant 0. For partial reconfiguration,
+        RM ``variant`` is loaded into every socket with the software trigger of the DFX
+        Controller and the accelerator is reset: the DFX wrappers then take the loaded RM
+        for their current one and never reconfigure on the DMA path. Selectable weights
+        choose the weight set from the tUSER of every frame and cannot be switched from
+        the host.
+
+        Args:
+            variant: Variant (RM index) to run.
+            **kwargs: May hold ``pr_bitstream_prefix``.
+
+        Raises:
+            ValueError: If the variant does not exist.
+            RuntimeError: For a variant other than 0 of selectable weights.
+        """
+        if self.multidnn_mode == "PartialReconfiguration":
+            socket_names, dfx = self._setup_reconfiguration(
+                str(Path(self.bitfile_name).parent / "partial_bitstreams"),
+                kwargs.get("pr_bitstream_prefix", "StreamingDataflowPartition"),
+            )
+            if not 0 <= variant < dfx.max_num_rm:
+                raise ValueError(f"Variant {variant} does not exist, {dfx.max_num_rm} RMs")
+            for socket in socket_names:
+                if dfx.load_rm(variant, vsm=socket):
+                    print(f"Loaded RM {variant} into {socket}")
+            # like before every sweep point: reset the freshly configured bodies, which also
+            # returns every DFX wrapper to RM 0 = the tUSER of the DMA path
+            self.reset_accelerator()
+            self.set_current_mode("dma")
+        elif variant != 0:
+            if self.multidnn_mode == "SelectableWeights":
+                raise RuntimeError(
+                    "Selectable weights select the weight set by the tUSER of each frame, which "
+                    "is 0 on the DMA path: only variant 0 can run through the DMA."
+                )
+            raise ValueError(f"Variant {variant} does not exist in a {self.multidnn_mode} design")
+        self.dma_variant = variant
+
+    def validate_variants(self, **kwargs: Any) -> None:
+        """Validate the accuracy of every variant through the DMA path.
+
+        Runs ``validate`` once per variant after ``set_variant`` and collects the reports
+        (the one of variant k stays in ``variant_k/`` of the report directory) in
+        ``report_dma_validate_variants.json``.
+
+        Keyword Args:
+            variants: Variants to validate (default: every RM).
+            report_dir: Directory of the report.
+            pr_bitstream_prefix: Name prefix of the PR sockets.
+            **kwargs: Passed on to ``validate`` (dataset, passes, ...).
+        """
+        from finn_plus_driver.validate.common import REPORT_NAME
+
+        report_dir = Path(kwargs.pop("report_dir"))
+        variants = kwargs.pop("variants", None)
+        if variants is None:
+            if self.multidnn_mode != "PartialReconfiguration":
+                variants = [0]
+            else:
+                _, dfx = self._setup_reconfiguration(
+                    str(Path(self.bitfile_name).parent / "partial_bitstreams"),
+                    kwargs.get("pr_bitstream_prefix", "StreamingDataflowPartition"),
+                )
+                variants = list(range(dfx.max_num_rm))
+        results = {}
+        for variant in variants:
+            self.set_variant(int(variant), **kwargs)
+            variant_dir = report_dir / f"variant_{variant}"
+            variant_dir.mkdir(parents=True, exist_ok=True)
+            self.validate(
+                **{k: v for k, v in kwargs.items() if k != "pr_bitstream_prefix"},
+                report_dir=str(variant_dir),
+            )
+            report = variant_dir / REPORT_NAME
+            results[str(variant)] = json.loads(report.read_text()) if report.is_file() else None
+        with (report_dir / "report_dma_validate_variants.json").open("w") as f:
+            json.dump({"multidnn_mode": self.multidnn_mode, "variants": results}, f, indent=2)
 
     def _run_avg_fps(self, point: dict) -> float:
         """Average throughput of a measured point over its whole run, in frames/s."""
