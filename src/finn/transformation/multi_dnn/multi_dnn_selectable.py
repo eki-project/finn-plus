@@ -1,5 +1,6 @@
 """Transformation to extract selectable weights from multi-DNN models."""
 
+import numpy as np
 from onnx import GraphProto, NodeProto, TensorProto, helper
 from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.custom_op.registry import getCustomOp
@@ -7,21 +8,52 @@ from qonnx.transformation.base import Transformation
 from typing import TYPE_CHECKING, cast
 
 from finn.util.exception import FINNUserError
+from finn.util.logging import log
 
 if TYPE_CHECKING:
     from finn.custom_op.fpgadataflow.dnncontainer import DNNContainer
 
 
-class ExtractSelectableWeights(Transformation):
-    """Merge identical DNN bodies into a single NodeContainer with selectable weights."""
+def _same_parameters(nodes: list[NodeProto], bodies: list[ModelWrapper]) -> bool:
+    """Return True if the parameter initializers of the nodes are equal in all bodies.
 
-    def __init__(self, **kwargs: list[str]) -> None:
-        """Initialize with a 'models' list of submodel names to merge."""
+    The nodes are the same node (by graph position) of each body; their attributes
+    have already been checked to be equal.
+    """
+    ref_node, ref_body = nodes[0], bodies[0]
+    for node, body in zip(nodes[1:], bodies[1:], strict=True):
+        for ref_inp, inp in zip(ref_node.input, node.input, strict=True):
+            ref_init = ref_body.get_initializer(ref_inp) if ref_inp else None
+            init = body.get_initializer(inp) if inp else None
+            if ref_init is None and init is None:
+                continue
+            if ref_init is None or init is None or not np.array_equal(ref_init, init):
+                return False
+    return True
+
+
+class ExtractSelectableWeights(Transformation):
+    """Merge identical DNN bodies into a single NodeContainer with selectable weights.
+
+    Every parameterized node (MVAU, VVAU, Thresholding, Elementwise) becomes a
+    NodeContainer that stores the parameters of all bodies and selects them per frame.
+    A node whose parameters are the same in all bodies (e.g. a shared backbone layer)
+    stays a plain node with one parameter set, unless ``share_identical_weights`` is
+    set to False.
+    """
+
+    def __init__(self, **kwargs: list[str] | bool) -> None:
+        """Initialize with a 'models' list of submodel names to merge.
+
+        Optional kwarg ``share_identical_weights`` (default True): keep nodes whose
+        parameters are equal in all models as plain nodes instead of wrapping them.
+        """
         super().__init__()
         models = kwargs.get("models")  # First model is always the "master model"
-        if models is None:
+        if models is None or isinstance(models, bool):
             raise FINNUserError("ExtractSelectableWeights requires a 'models' kwarg")
         self.models = models
+        self.share_identical_weights = bool(kwargs.get("share_identical_weights", True))
 
     def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
         """Extract selectable weights and restructure model into a NodeContainer."""
@@ -75,6 +107,12 @@ class ExtractSelectableWeights(Transformation):
         for node_idx, fm_node in enumerate(fm.graph.node):
             if fm_node.op_type in ops or fm_node.op_type.startswith("Elementwise"):
                 num_bodies = len(dnn_node_bodies)
+                if self.share_identical_weights and _same_parameters(
+                    [body.graph.node[node_idx] for body in dnn_node_bodies], dnn_node_bodies
+                ):
+                    # all models use the same parameters here: one set suffices
+                    log.info(f"{fm_node.name}: same parameters in all models, kept as a plain node")
+                    continue
 
                 # Build a minimal single-node GraphProto for each body's node at this index
                 def _make_single_node_graph(
