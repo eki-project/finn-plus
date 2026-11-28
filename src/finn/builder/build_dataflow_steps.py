@@ -783,6 +783,7 @@ def step_set_fifo_depths(
                     cfg._resolve_hls_clk_period(),
                     cfg.functional_simulation,
                     performance_sim=False,
+                    node_name_prefix=parent_node,
                 )
             )
             model = model.transform(
