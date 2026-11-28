@@ -815,3 +815,66 @@ def test_invalid_release_settings_fail_before_measuring(drv, clock, tmp_path, ex
             release_fps=-1 if experiment == "experiment_ma" else None,
         )
     assert hw.starts == 0
+
+
+# -- round-robin schedules, co-location
+
+
+def test_round_robin_schedules(drv, tmp_path):
+    loaded = drv.load_schedules(
+        [{"name": "scan", "round_robin": 3, "release_fps": 100}, [[1, 2]]],
+        [tmp_path],
+        num_variants=4,
+    )
+    assert loaded[0] == ("scan", [(0, 3), (1, 3), (2, 3), (3, 3)], {"release_fps": 100})
+    assert loaded[1][1] == [(1, 2)]
+    with pytest.raises(ValueError):
+        drv.load_schedules([{"round_robin": 3}], [tmp_path])
+    with pytest.raises(ValueError):
+        drv.load_schedules([{"round_robin": 3, "schedule": [[0, 1]]}], [tmp_path], 2)
+
+
+def test_schedule_experiment_round_robin(drv, clock, tmp_path):
+    hw = FakeInstrumentation(clock, num_variants=4)
+    ov = make_overlay(drv, hw, tmp_path)
+    ov.experiment_schedule(
+        report_dir=str(tmp_path / "report"),
+        schedules=[{"name": "scan", "round_robin": 50}],
+        instr_runtime=1,
+        num_measurements=2,
+    )
+    report = _read_report(tmp_path, "report_selectableweights_schedule.json")
+    assert set(report["checksum_calibration"]["variant_checksums"]) == {"0", "1", "2", "3"}
+    scan = report["test"]["scan"]
+    assert scan["schedule"] == [[0, 50], [1, 50], [2, 50], [3, 50]]
+    assert scan["schedule_applied"] and scan["schedule_switches_per_period"] == 4
+    assert scan["frames_per_variant"] == {"0": 500, "1": 500, "2": 500, "3": 500}
+    # both reads (after 1000 and 2000 frames) see the last variant of a period
+    assert scan["variants_seen"] == [3] and not scan["checksum_mismatch"]
+
+
+def test_schedule_experiment_on_colocation(drv, clock, tmp_path):
+    # co-location: no tUSER selection, no schedule table
+    hw = FakeInstrumentation(clock, num_variants=1, sched_max=0)
+    ov = make_overlay(drv, hw, tmp_path, multidnn_mode="Parallel")
+    ov.experiment_schedule(
+        report_dir=str(tmp_path / "report"),
+        schedules=[
+            {"name": "free", "schedule": [[0, 1]]},
+            {"name": "scan", "round_robin": 20, "release_fps": 500, "deadline_ms": 1},
+            # variant indices of another design do not matter here
+            {"name": "explicit", "schedule": [[0, 5], [3, 5]]},
+        ],
+        instr_runtime=1,
+        num_measurements=2,
+    )
+    report = _read_report(tmp_path, "report_parallel_schedule.json")
+    assert "skipped" in report["checksum_calibration"]
+    free, scan, explicit = (report["test"][k] for k in ("free", "scan", "explicit"))
+    assert hw.regs["sched_len"] == 0 and hw.written_words == []
+    for point in (free, scan, explicit):
+        assert not point["schedule_applied"] and point["switches"] == 0
+        assert not point["error"]
+    assert free["run_frames"] == 2000 and free["release_period_cycles"] == 0
+    assert scan["run_frames"] == 1000 and scan["release_fps"] == 500
+    assert scan["deadline_misses"] == 0 and scan["schedule"] == [[0, 20]]
