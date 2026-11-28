@@ -1,0 +1,67 @@
+# Cost of one partial reconfiguration (plan E1): t_sw = partial bitstream size / 800 MB/s
+# (32-bit ICAP at 200 MHz). The bitstream size depends on where the region sits and on
+# compression, not on its content: the same design in regions of similar size at
+# SLICE_X22.. and SLICE_X38.. gave 4.08 MB and 1.60 MB (pipelines 165637/165639). This sweep
+# places the region by hand ("" = automatic floorplanning) and compresses the partial
+# bitstreams or not. The region strings are the ones the automatic floorplanner chose in
+# those pipelines, so they are known to be legal.
+# Launch: MANUAL_CFG_PATH=multi_dnn_switch_cost, TEST_SUITE=none (16 + 12 = 28 runs).
+[
+    # A: HLS MVAU 32x32 at full parallelism (region LUTs 8.3 k dense, 5.0 k at 50 % zeros)
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+
+        "idt": ["INT4"],
+        "wdt": ["INT4"],
+        "sparsity_amount": [0, 0.5],
+        "nhw": [[1,32,32]],
+        "mw": [32],
+        "mh": [32],
+        "pe_simd": [[32, 32]],
+        "m": [1],
+        "scenario_mem_mode": [[4, "internal_embedded"]],
+        "ram_style": ["distributed"],
+        "ram_style_thr": ["distributed"],
+        "backend": ["hls"],
+
+        "pblock": ["",
+                   "SLICE_X38Y0:SLICE_X60Y59 DSP48E2_X7Y0:DSP48E2_X10Y23 RAMB36_X4Y0:RAMB36_X5Y11",
+                   "SLICE_X22Y0:SLICE_X60Y59 DSP48E2_X2Y0:DSP48E2_X10Y23 RAMB36_X2Y0:RAMB36_X5Y11",
+                   "SLICE_X38Y0:SLICE_X80Y59 DSP48E2_X7Y0:DSP48E2_X14Y23 RAMB36_X4Y0:RAMB36_X7Y11"],
+        "pr_bitstream_compression": [false, true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # B: DA MVAU 64x64 fully unrolled (region LUTs 18.4 k dense, 12.2 k at 50 % zeros)
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+
+        "idt": ["INT4"],
+        "wdt": ["INT4"],
+        "sparsity_amount": [0, 0.5],
+        "nhw": [[1,32,32]],
+        "mw_mh": [[64, 64]],
+        "pe_simd_div": [[1, 1]],
+        "m": [1],
+        "scenario_mem_mode": [[4, "internal_embedded"]],
+        "ram_style": ["distributed"],
+        "ram_style_thr": ["distributed"],
+        "backend": ["rtl"],
+        "da_hard_dc": [2],
+
+        "pblock": ["",
+                   "SLICE_X38Y0:SLICE_X80Y59 DSP48E2_X7Y0:DSP48E2_X14Y23 RAMB36_X4Y0:RAMB36_X7Y11",
+                   "SLICE_X22Y0:SLICE_X80Y59 DSP48E2_X2Y0:DSP48E2_X14Y23 RAMB36_X2Y0:RAMB36_X7Y11"],
+        "pr_bitstream_compression": [false, true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]

@@ -1,0 +1,69 @@
+# Number of time-multiplexed variants N (plan E3). Co-location grows linearly with N,
+# weight switching needs a weight set per variant on top of one MAC array (and is
+# impossible for DA cores with their constant weights), partial reconfiguration keeps one
+# region and the N partial bitstreams in DRAM. All at full parallelism (one vector per
+# cycle) except HLS weight switching at 64x64, whose weight stream would exceed
+# AP_INT_MAX_W.
+# Launch: MANUAL_CFG_PATH=multi_dnn_num_variants, TEST_SUITE=none (9 + 12 + 6 + 3 = 30 runs).
+[
+    # A: HLS MVAU 32x32, all three modes
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "idt": ["INT4"], "wdt": ["INT4"], "sparsity_amount": [0],
+        "nhw": [[1,32,32]], "mw": [32], "mh": [32], "pe_simd": [[32, 32]], "m": [1],
+        "num_dnns": [2, 4, 8],
+        "scenario_mem_mode": [[0, "internal_embedded"], [3, "internal_decoupled"], [4, "internal_embedded"]],
+        "ram_style": ["distributed"], "ram_style_thr": ["distributed"],
+        "backend": ["hls"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # B: DA MVAU 32x32 and 64x64, co-location and partial reconfiguration
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "idt": ["INT4"], "wdt": ["INT4"], "sparsity_amount": [0],
+        "nhw": [[1,32,32]], "mw_mh": [[32, 32], [64, 64]], "pe_simd_div": [[1, 1]], "m": [1],
+        "num_dnns": [2, 4, 8],
+        "scenario_mem_mode": [[0, "internal_embedded"], [4, "internal_embedded"]],
+        "ram_style": ["distributed"], "ram_style_thr": ["distributed"],
+        "backend": ["rtl"], "da_hard_dc": [2],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # C: HLS MVAU 64x64, co-location and partial reconfiguration at full parallelism
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "idt": ["INT4"], "wdt": ["INT4"], "sparsity_amount": [0],
+        "nhw": [[1,32,32]], "mw_mh": [[64, 64]], "pe_simd_div": [[1, 1]], "m": [1],
+        "num_dnns": [2, 4, 8],
+        "scenario_mem_mode": [[0, "internal_embedded"], [4, "internal_embedded"]],
+        "ram_style": ["distributed"], "ram_style_thr": ["distributed"],
+        "backend": ["hls"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # D: HLS weight switching at 64x64 runs at PE = MH/4 (4096-bit weight stream)
+    {
+        "dut": ["mvau_multi_dnn"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "idt": ["INT4"], "wdt": ["INT4"], "sparsity_amount": [0],
+        "nhw": [[1,32,32]], "mw_mh": [[64, 64]], "pe_simd_div": [[4, 1]], "m": [1],
+        "num_dnns": [2, 4, 8],
+        "scenario_mem_mode": [[3, "internal_decoupled"]],
+        "ram_style": ["distributed"], "ram_style_thr": ["distributed"],
+        "backend": ["hls"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]
