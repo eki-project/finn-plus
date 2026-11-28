@@ -817,7 +817,7 @@ def test_invalid_release_settings_fail_before_measuring(drv, clock, tmp_path, ex
     assert hw.starts == 0
 
 
-# -- round-robin schedules, co-location
+# -- round-robin schedules, co-location, the band-scanning experiment config
 
 
 def test_round_robin_schedules(drv, tmp_path):
@@ -878,3 +878,50 @@ def test_schedule_experiment_on_colocation(drv, clock, tmp_path):
     assert free["run_frames"] == 2000 and free["release_period_cycles"] == 0
     assert scan["run_frames"] == 1000 and scan["release_fps"] == 500
     assert scan["deadline_misses"] == 0 and scan["schedule"] == [[0, 20]]
+
+
+@pytest.mark.parametrize(
+    ("multidnn_mode", "num_variants"),
+    [
+        ("SelectableWeights", 4),
+        ("SelectableWeights", 8),
+        ("PartialReconfiguration", 8),
+        ("Parallel", 1),
+    ],
+)
+def test_bandscan_experiment_config(drv, clock, tmp_path, monkeypatch, multidnn_mode, num_variants):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "ci" / "experiments" / "multi_dnn_bandscan.json"
+    if not path.is_file():
+        pytest.skip("not in a finn-plus checkout")
+    config = json.loads(path.read_text())
+    hw = FakeInstrumentation(
+        clock, num_variants=num_variants, sched_max=0 if num_variants == 1 else 64
+    )
+    hw.fps = 48828.0
+    ov = make_overlay(drv, hw, tmp_path, multidnn_mode=multidnn_mode)
+    if multidnn_mode == "PartialReconfiguration":
+        dfx = FakeDFX()
+        dfx.max_num_rm = num_variants
+        monkeypatch.setattr(
+            type(ov), "_setup_reconfiguration", lambda self, folder, prefix: (["sock_1"], dfx)
+        )
+    (function,) = config["experiments"][0]["functions"]
+    assert function["function_name"] == "experiment_schedule"
+    getattr(ov, function["function_name"])(**function["kwargs"], report_dir=str(tmp_path / "r"))
+    tag = {"SelectableWeights": "selectableweights", "PartialReconfiguration": "pr"}
+    report_name = f"report_{tag.get(multidnn_mode, 'parallel')}_schedule.json"
+    report = json.loads((tmp_path / "r" / report_name).read_text())
+    points = report["test"]
+    assert "idle" in report and len(points) == 9
+    for name, point in points.items():
+        assert not point["error"], name
+        if name.startswith("scan_dwell_"):
+            dwell_ms = int(name[len("scan_dwell_") : -2])
+            assert point["release_fps"] == 2000
+            assert point["deadline_ms"] == 2 * dwell_ms + 10
+            if num_variants > 1:
+                assert point["schedule"] == [[v, 2 * dwell_ms] for v in range(num_variants)]
+    assert points["free_fixed_0"]["release_period_cycles"] == 0
+    assert points["free_scan_20"]["release_period_cycles"] == 0

@@ -1,0 +1,69 @@
+{
+    "description": [
+      "Band scanning (ci/cfg/multi_dnn_bandscan.yml): a receiver dwells T ms on each of K bands",
+      "in turn, every band with its own classifier (variant k = band k). Frames of 1024 IQ",
+      "samples arrive in real time at f = 2048 kS/s / 1024 = 2000 frames/s, so a dwell of T ms",
+      "is n = T * f frames per band: round_robin n replays the K-band scan on any K. The PR",
+      "design keeps up while u = f / fps0 + t_sw / T < 1, i.e. T > T_min = t_sw / (1 - f / fps0).",
+      "Deadline 2 T + 10 ms: with u < 1 the backlog of a switch drains before the next one, so",
+      "the worst frame waits t_sw plus the drain (both within T_min < T) plus the pipeline",
+      "latency (well below 10 ms), and no frame misses; with u > 1 the backlog and the latency",
+      "grow by (u - 1) T per dwell and cross the deadline within a few dwells of the 10 s run.",
+      "So zero deadline misses means real-time capable, and the margin of T + 10 ms absorbs the",
+      "flush of the old module and DFX controller jitter. Free-running points: fps0 (free_fixed_0)",
+      "and the switch time t_sw (free_scan_20: estimated_time_per_switch_ms); rt_fixed_0 is the",
+      "release-mode latency without switching. Co-location runs every classifier on every",
+      "frame: its points differ only in the release settings (schedule_applied false)."
+    ],
+    "global": {
+      "bitfile_name": "bitfile/finn-accel.bit",
+      "report_path": "report",
+
+      "PAF": {
+        "rails": [
+          "0V85",
+          "3V3"
+        ],
+        "sensors": []
+      }
+    },
+    "experiments": [
+      {
+        "name": "multi_dnn_bandscan",
+        "warmup": 1,
+        "num_runs": 1,
+        "functions": [
+          {
+            "function_name": "experiment_schedule",
+            "kwargs" : {
+                "instr_runtime": 1,
+                "avg_window_size": 64,
+                "num_measurements": 10,
+                "idle_power_runtime": 5,
+                "schedules": [
+                    {"name": "free_fixed_0", "schedule": [[0, 1]],
+                     "comment": "variant 0 alone, free-running: fps0"},
+                    {"name": "free_scan_20", "round_robin": 20,
+                     "comment": "K-band scan with 20 frames per band, free-running: t_sw"},
+                    {"name": "rt_fixed_0", "schedule": [[0, 1]],
+                     "release_fps": 2000, "deadline_ms": 10,
+                     "comment": "variant 0 alone at f: latency without switching"},
+                    {"name": "scan_dwell_2ms", "round_robin": 4,
+                     "release_fps": 2000, "deadline_ms": 14},
+                    {"name": "scan_dwell_5ms", "round_robin": 10,
+                     "release_fps": 2000, "deadline_ms": 20},
+                    {"name": "scan_dwell_10ms", "round_robin": 20,
+                     "release_fps": 2000, "deadline_ms": 30},
+                    {"name": "scan_dwell_20ms", "round_robin": 40,
+                     "release_fps": 2000, "deadline_ms": 50},
+                    {"name": "scan_dwell_50ms", "round_robin": 100,
+                     "release_fps": 2000, "deadline_ms": 110},
+                    {"name": "scan_dwell_100ms", "round_robin": 200,
+                     "release_fps": 2000, "deadline_ms": 210}
+                ]
+            }
+          }
+        ]
+      }
+    ]
+  }
