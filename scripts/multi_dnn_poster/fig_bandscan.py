@@ -43,8 +43,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bandscan_model
 import style
 
-#: Text scale of the two poster figures (LUT-only cost and peak rate)
+#: Text scale and height/width ratio of the two poster figures (LUT-only cost, peak rate)
 POSTER_TEXT_SCALE = 1.2
+POSTER_ASPECT = 0.53
 #: LUTs of the RFSoC 4x2 device (xczu48dr)
 DEVICE_LUTS = 425_280
 MODE_ORDER = ("colocation", "weight_switching", "partial_reconfiguration")
@@ -98,7 +99,7 @@ def cost(runs: list[dict], out: Path, power: bool = True) -> None:
     if power:
         fig, (ax_l, ax_p) = style.figure(aspect=0.5, ncols=2, gridspec_kw={"width_ratios": [3, 2]})
     else:
-        fig, ax_l = style.figure(aspect=0.62)
+        fig, ax_l = style.figure(aspect=POSTER_ASPECT)
     width = 0.26
     ks_meas, k_ext = (4, 8), 16
     xs = {4: 0, 8: 1, 16: 2}
@@ -546,7 +547,7 @@ def peak(runs: list[dict], out: Path) -> None:
     scans with 20 frames per band (frames always waiting) lie on these lines. Weight
     switching and co-location classify every frame: one line in both colours.
     """
-    fig, ax = style.figure(aspect=0.62)
+    fig, ax = style.figure(aspect=POSTER_ASPECT)
     dense = np.geomspace(2, 200, 300)
     marks = (20, 100)
     for folding, placement, color, marker, ls, _size, label in DWELL_SERIES[:2]:
