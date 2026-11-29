@@ -2344,6 +2344,7 @@ def step_synthesize_bitfile(model: ModelWrapper, cfg: DataflowBuildConfig) -> Mo
                 reset_pipeline_stages=cfg.reset_pipeline_stages,
                 stream_register_slices=cfg.stream_register_slices,
                 pr_bitstream_compression=cfg.pr_bitstream_compression,
+                pr_floorplan_margin=cfg.pr_floorplan_margin,
             )
         )
     elif cfg.shell_flow_type == ShellFlowType.VITIS_ALVEO:

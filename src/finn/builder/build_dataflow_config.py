@@ -901,6 +901,13 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     #: shortens every switch, the more so the emptier the reconfigurable region is.
     pr_bitstream_compression: bool = False
 
+    #: Headroom of the automatic floorplan of a multi-DNN partial-reconfiguration build:
+    #: each reconfigurable region's pblock is sized for this many times the LUTs, FFs,
+    #: CARRY8s, BRAMs and DSPs its synthesized netlist uses. Raise it when a dense region
+    #: (e.g. a fully unrolled DA core) fails to route; a larger region also gives a larger
+    #: partial bitstream and a longer switch. No effect on regions with a manual pblock.
+    pr_floorplan_margin: float = 1.1
+
     #: Put Vivado's auto-pipelined AXI-stream register slice in front of every dataflow
     #: node input another node drives (FIFOs excepted: their input ready is a register
     #: already). A node's ready is usually combinational in its valid, so each stream

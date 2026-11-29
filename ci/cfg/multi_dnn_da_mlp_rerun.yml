@@ -1,0 +1,71 @@
+# Rerun of the runs of multi_dnn_da_mlp.yml (pipeline 165811) that failed for two reasons
+# since fixed or worked around; see that file for the experiment.
+#   - TFC co-location (runs 4, 5, 8, 9): the DuplicateStreams fork carries the fully
+#     parallel 784 x 8-bit input, and Vitis HLS refuses to aggregate an hls::vector
+#     stream wider than 4096 bits (HLS 214-256). DuplicateStreams_hls now uses a packed
+#     ap_uint top interface above that width.
+#   - TFC-w1a2 PR with DA cores (run 7): the automatic floorplan (pblock for 1.1 x the
+#     synthesized resources) did not route (global congestion level 6). Rebuilt with
+#     pr_floorplan_margin 1.5 and 2.0; the larger region costs a larger partial bitstream.
+# Launch: MANUAL_CFG_PATH=multi_dnn_da_mlp_rerun, TEST_SUITE=none (6 runs).
+[
+    # TFC-w1a2 co-location, HLS and DA
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["tfc-w1a2"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "submodel_folding_config": ["models/bnn-pynq/tfc-w1a2_unrolled_hls_embedded_folding_config.json"],
+
+        "mode": ["colocation"],
+        "shared_input": [true],
+        "enable_da_mvau": [false, true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # TFC-w1a2 PR with DA cores, larger automatic floorplan
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["tfc-w1a2"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "submodel_folding_config": ["models/bnn-pynq/tfc-w1a2_unrolled_hls_embedded_folding_config.json"],
+
+        "mode": ["pr"],
+        "shared_input": [true],
+        "enable_da_mvau": [true],
+        "pr_floorplan_margin": [1.5, 2.0],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # TFC-w1a1 and TFC-w2a2 co-location, HLS and DA
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["tfc-w1a1"],
+        "network_b": ["tfc-w2a2"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "submodel_folding_config": ["models/bnn-pynq/tfc-w1a2_unrolled_hls_embedded_folding_config.json"],
+
+        "mode": ["colocation"],
+        "shared_input": [true],
+        "enable_da_mvau": [false, true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]

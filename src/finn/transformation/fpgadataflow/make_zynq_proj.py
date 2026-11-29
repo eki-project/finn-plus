@@ -258,6 +258,7 @@ class MakeZYNQProject(Transformation):
         live_fifo_sizing: bool = False,
         reset_pipeline_stages: int = 0,
         pr_bitstream_compression: bool = False,
+        pr_floorplan_margin: float = 1.1,
     ) -> None:
         """Initialize MakeZYNQProject with the target platform and clock period.
 
@@ -272,12 +273,15 @@ class MakeZYNQProject(Transformation):
                 after every partial reconfiguration.
             pr_bitstream_compression: Compress the partial bitstreams
                 (BITSTREAM.GENERAL.COMPRESS).
+            pr_floorplan_margin: Resource headroom of the automatically sized PR pblocks
+                (`DataflowBuildConfig.pr_floorplan_margin`).
         """
         super().__init__()
         self.platform = platform
         self.period_ns = period_ns
         self.reset_pipeline_stages = reset_pipeline_stages
         self.pr_bitstream_compression = pr_bitstream_compression
+        self.pr_floorplan_margin = pr_floorplan_margin
         self.enable_finn_switch = enable_finn_switch
         self.live_fifo_sizing = live_fifo_sizing
         self.enable_debug = 1 if enable_debug else 0
@@ -1708,9 +1712,11 @@ class MakeZYNQProject(Transformation):
             cell_names = [f"top_i/Hier_{sdp_name}" for sdp_name, _ in pr_sdp_pblock_info]
             pblock_names = [f"pblock_Hier_{sdp_name}" for sdp_name, _ in pr_sdp_pblock_info]
 
+            # the same margin for LUTs, BRAMs, DSPs, CARRY8s and FFs
+            margins = " ".join([str(self.pr_floorplan_margin)] * 5)
             pr_config.append(
                 "auto_floorplan_from_synthesis "
-                f"{{{' '.join(cell_names)}}} {{{' '.join(pblock_names)}}}"
+                f"{{{' '.join(cell_names)}}} {{{' '.join(pblock_names)}}} {margins}"
             )
         else:
             # ----------------------------------------------------------------
@@ -1826,6 +1832,7 @@ class ZynqBuild(Transformation):
         reset_pipeline_stages: int = 0,
         stream_register_slices: bool = False,
         pr_bitstream_compression: bool = False,
+        pr_floorplan_margin: float = 1.1,
     ) -> None:
         """Initialize ZynqBuild with platform and build settings.
 
@@ -1844,6 +1851,8 @@ class ZynqBuild(Transformation):
                 node drives (`DataflowBuildConfig.stream_register_slices`).
             pr_bitstream_compression: Compress the partial bitstreams of a partial-
                 reconfiguration build (`DataflowBuildConfig.pr_bitstream_compression`).
+            pr_floorplan_margin: Resource headroom of the automatically sized PR pblocks
+                (`DataflowBuildConfig.pr_floorplan_margin`).
         """
         super().__init__()
         self.fpga_part = pynq_part_map[platform]
@@ -1858,6 +1867,7 @@ class ZynqBuild(Transformation):
         self.reset_pipeline_stages = reset_pipeline_stages
         self.stream_register_slices = stream_register_slices
         self.pr_bitstream_compression = pr_bitstream_compression
+        self.pr_floorplan_margin = pr_floorplan_margin
         self.partition_model_dir = (
             str(partition_model_dir) if partition_model_dir is not None else None
         )
@@ -1939,6 +1949,7 @@ class ZynqBuild(Transformation):
                 live_fifo_sizing=self.live_fifo_sizing,
                 reset_pipeline_stages=self.reset_pipeline_stages,
                 pr_bitstream_compression=self.pr_bitstream_compression,
+                pr_floorplan_margin=self.pr_floorplan_margin,
             )
         )
 
