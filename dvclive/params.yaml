@@ -1,0 +1,311 @@
+params:
+  dut: multi_dnn_variants
+  network: vgg10
+  board: RFSoC4x2
+  synth_clk_period_ns: 5
+  instrumentation_avg_n: 64
+  experiments_config: /dev/shm/ci/cfg/../experiments/multi_dnn_bandscan.json
+  auto_fifo_depths: true
+  auto_fifo_strategy: force_minimal_fifos
+  standalone_thresholds: true
+  minimize_bit_width: false
+  submodel_folding_config: models/multi_dnn/vgg10/variants/vgg10_fc_half_embedded.json
+  mode: pr
+  pr_layout: contiguous
+  k: all
+  num_variants: 4
+  generate_outputs:
+  - estimate_reports
+  - bitfile
+  - pynq_driver
+  - deployment_package
+  shell_flow_type: vivado_zynq
+metadata:
+  tool_version: '2024.2'
+dut_info:
+  network: vgg10
+  num_stages: 10
+  variant_b: hybrid
+  variant_seeds:
+  - 2
+  - 3
+  variant_sources:
+  - A
+  - hybrid
+  - permuted (seed 2)
+  - permuted (seed 3)
+  direction: front
+  k: 10
+  differing_stages:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  stages:
+  - - MVAU_hls_0
+    - Thresholding_rtl_0
+  - - MVAU_hls_1
+    - Thresholding_hls_0
+  - - MVAU_hls_2
+    - Thresholding_hls_1
+  - - MVAU_hls_3
+    - Thresholding_hls_2
+  - - MVAU_hls_4
+    - Thresholding_hls_3
+  - - MVAU_hls_5
+    - Thresholding_hls_4
+  - - MVAU_hls_6
+    - Thresholding_hls_5
+  - - MVAU_hls_7
+    - Thresholding_hls_6
+  - - MVAU_hls_8
+    - Thresholding_hls_7
+  - - MVAU_hls_9
+    - ElementwiseAdd_hls_0
+  stage_weight_bits:
+  - 768
+  - 12288
+  - 12288
+  - 12288
+  - 12288
+  - 12288
+  - 12288
+  - 131072
+  - 65536
+  - 12288
+  num_variants: 4
+  variant_names:
+  - variant_A
+  - variant_B
+  - variant_C
+  - variant_D
+  instrumentation_seed: 1
+  instrumentation_outputs:
+  - - 12
+  - - 17
+  - - 7
+  - - 13
+  expected_variant_checksums:
+  - 12
+  - 17
+  - 7
+  - 13
+  expected_variant_checksums_hex:
+  - '0x00000c'
+  - '0x000011'
+  - '0x000007'
+  - '0x00000d'
+  instrumentation_outputs_distinct: true
+  submodel_folding_config: models/multi_dnn/vgg10/variants/vgg10_fc_half_embedded.json
+  mode: pr
+  common_prefix_nodes: 2
+  common_suffix_nodes: 1
+  nodes_A: 49
+  nodes_B: 49
+  weight_bits_A: 283392
+  weight_bits_B: 283392
+  weight_bits_per_variant:
+  - 283392
+  - 283392
+  - 283392
+  - 283392
+  on_chip_weight_bits: 283392
+  max_weight_stream_bits: 3072
+  pr_layout: contiguous
+  pr_regions:
+    pr_region_0:
+      variant_A:
+      - MVAU_hls_0
+      - Thresholding_rtl_0
+      - ConvolutionInputGenerator_rtl_1
+      - Pool_hls_0
+      - FMPadding_rtl_1
+      - ConvolutionInputGenerator_rtl_2
+      - MVAU_hls_1
+      - Thresholding_hls_0
+      - ConvolutionInputGenerator_rtl_3
+      - Pool_hls_1
+      - FMPadding_rtl_2
+      - ConvolutionInputGenerator_rtl_4
+      - MVAU_hls_2
+      - Thresholding_hls_1
+      - ConvolutionInputGenerator_rtl_5
+      - Pool_hls_2
+      - FMPadding_rtl_3
+      - ConvolutionInputGenerator_rtl_6
+      - MVAU_hls_3
+      - Thresholding_hls_2
+      - ConvolutionInputGenerator_rtl_7
+      - Pool_hls_3
+      - FMPadding_rtl_4
+      - ConvolutionInputGenerator_rtl_8
+      - MVAU_hls_4
+      - Thresholding_hls_3
+      - ConvolutionInputGenerator_rtl_9
+      - Pool_hls_4
+      - FMPadding_rtl_5
+      - ConvolutionInputGenerator_rtl_10
+      - MVAU_hls_5
+      - Thresholding_hls_4
+      - ConvolutionInputGenerator_rtl_11
+      - Pool_hls_5
+      - FMPadding_rtl_6
+      - ConvolutionInputGenerator_rtl_12
+      - MVAU_hls_6
+      - Thresholding_hls_5
+      - ConvolutionInputGenerator_rtl_13
+      - Pool_hls_6
+      - MVAU_hls_7
+      - Thresholding_hls_6
+      - MVAU_hls_8
+      - Thresholding_hls_7
+      - MVAU_hls_9
+      - ElementwiseAdd_hls_0
+      variant_B:
+      - MVAU_hls_0
+      - Thresholding_rtl_0
+      - ConvolutionInputGenerator_rtl_1
+      - Pool_hls_0
+      - FMPadding_rtl_1
+      - ConvolutionInputGenerator_rtl_2
+      - MVAU_hls_1
+      - Thresholding_hls_0
+      - ConvolutionInputGenerator_rtl_3
+      - Pool_hls_1
+      - FMPadding_rtl_2
+      - ConvolutionInputGenerator_rtl_4
+      - MVAU_hls_2
+      - Thresholding_hls_1
+      - ConvolutionInputGenerator_rtl_5
+      - Pool_hls_2
+      - FMPadding_rtl_3
+      - ConvolutionInputGenerator_rtl_6
+      - MVAU_hls_3
+      - Thresholding_hls_2
+      - ConvolutionInputGenerator_rtl_7
+      - Pool_hls_3
+      - FMPadding_rtl_4
+      - ConvolutionInputGenerator_rtl_8
+      - MVAU_hls_4
+      - Thresholding_hls_3
+      - ConvolutionInputGenerator_rtl_9
+      - Pool_hls_4
+      - FMPadding_rtl_5
+      - ConvolutionInputGenerator_rtl_10
+      - MVAU_hls_5
+      - Thresholding_hls_4
+      - ConvolutionInputGenerator_rtl_11
+      - Pool_hls_5
+      - FMPadding_rtl_6
+      - ConvolutionInputGenerator_rtl_12
+      - MVAU_hls_6
+      - Thresholding_hls_5
+      - ConvolutionInputGenerator_rtl_13
+      - Pool_hls_6
+      - MVAU_hls_7
+      - Thresholding_hls_6
+      - MVAU_hls_8
+      - Thresholding_hls_7
+      - MVAU_hls_9
+      - ElementwiseAdd_hls_0
+      variant_C:
+      - MVAU_hls_0
+      - Thresholding_rtl_0
+      - ConvolutionInputGenerator_rtl_1
+      - Pool_hls_0
+      - FMPadding_rtl_1
+      - ConvolutionInputGenerator_rtl_2
+      - MVAU_hls_1
+      - Thresholding_hls_0
+      - ConvolutionInputGenerator_rtl_3
+      - Pool_hls_1
+      - FMPadding_rtl_2
+      - ConvolutionInputGenerator_rtl_4
+      - MVAU_hls_2
+      - Thresholding_hls_1
+      - ConvolutionInputGenerator_rtl_5
+      - Pool_hls_2
+      - FMPadding_rtl_3
+      - ConvolutionInputGenerator_rtl_6
+      - MVAU_hls_3
+      - Thresholding_hls_2
+      - ConvolutionInputGenerator_rtl_7
+      - Pool_hls_3
+      - FMPadding_rtl_4
+      - ConvolutionInputGenerator_rtl_8
+      - MVAU_hls_4
+      - Thresholding_hls_3
+      - ConvolutionInputGenerator_rtl_9
+      - Pool_hls_4
+      - FMPadding_rtl_5
+      - ConvolutionInputGenerator_rtl_10
+      - MVAU_hls_5
+      - Thresholding_hls_4
+      - ConvolutionInputGenerator_rtl_11
+      - Pool_hls_5
+      - FMPadding_rtl_6
+      - ConvolutionInputGenerator_rtl_12
+      - MVAU_hls_6
+      - Thresholding_hls_5
+      - ConvolutionInputGenerator_rtl_13
+      - Pool_hls_6
+      - MVAU_hls_7
+      - Thresholding_hls_6
+      - MVAU_hls_8
+      - Thresholding_hls_7
+      - MVAU_hls_9
+      - ElementwiseAdd_hls_0
+      variant_D:
+      - MVAU_hls_0
+      - Thresholding_rtl_0
+      - ConvolutionInputGenerator_rtl_1
+      - Pool_hls_0
+      - FMPadding_rtl_1
+      - ConvolutionInputGenerator_rtl_2
+      - MVAU_hls_1
+      - Thresholding_hls_0
+      - ConvolutionInputGenerator_rtl_3
+      - Pool_hls_1
+      - FMPadding_rtl_2
+      - ConvolutionInputGenerator_rtl_4
+      - MVAU_hls_2
+      - Thresholding_hls_1
+      - ConvolutionInputGenerator_rtl_5
+      - Pool_hls_2
+      - FMPadding_rtl_3
+      - ConvolutionInputGenerator_rtl_6
+      - MVAU_hls_3
+      - Thresholding_hls_2
+      - ConvolutionInputGenerator_rtl_7
+      - Pool_hls_3
+      - FMPadding_rtl_4
+      - ConvolutionInputGenerator_rtl_8
+      - MVAU_hls_4
+      - Thresholding_hls_3
+      - ConvolutionInputGenerator_rtl_9
+      - Pool_hls_4
+      - FMPadding_rtl_5
+      - ConvolutionInputGenerator_rtl_10
+      - MVAU_hls_5
+      - Thresholding_hls_4
+      - ConvolutionInputGenerator_rtl_11
+      - Pool_hls_5
+      - FMPadding_rtl_6
+      - ConvolutionInputGenerator_rtl_12
+      - MVAU_hls_6
+      - Thresholding_hls_5
+      - ConvolutionInputGenerator_rtl_13
+      - Pool_hls_6
+      - MVAU_hls_7
+      - Thresholding_hls_6
+      - MVAU_hls_8
+      - Thresholding_hls_7
+      - MVAU_hls_9
+      - ElementwiseAdd_hls_0
+  num_pr_regions: 1
