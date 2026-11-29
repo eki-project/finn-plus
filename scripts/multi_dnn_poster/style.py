@@ -9,6 +9,7 @@ from pathlib import Path
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.text import Text
 
 #: Okabe-Ito palette
 BLACK = "#000000"
@@ -70,6 +71,12 @@ def figure(width: float = COLUMN_WIDTH, aspect: float = ASPECT, **kwargs: object
     """Return (fig, ax) of a poster-column-sized figure."""
     apply()
     return plt.subplots(figsize=(width, width * aspect), **kwargs)
+
+
+def scale_text(fig: plt.Figure, factor: float) -> None:
+    """Scale every text of the figure (ticks, labels, legend, annotations) by `factor`."""
+    for text in fig.findobj(Text):
+        text.set_fontsize(text.get_fontsize() * factor)
 
 
 def save(fig: plt.Figure, path: Path) -> None:

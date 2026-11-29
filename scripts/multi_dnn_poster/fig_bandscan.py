@@ -43,6 +43,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bandscan_model
 import style
 
+#: Text scale of the two poster figures (LUT-only cost and peak rate)
+POSTER_TEXT_SCALE = 1.2
 #: LUTs of the RFSoC 4x2 device (xczu48dr)
 DEVICE_LUTS = 425_280
 MODE_ORDER = ("colocation", "weight_switching", "partial_reconfiguration")
@@ -247,6 +249,8 @@ def cost(runs: list[dict], out: Path, power: bool = True) -> None:
     fig.legend(
         handles=handles, loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.98), frameon=False
     )
+    if not power:
+        style.scale_text(fig, POSTER_TEXT_SCALE)
     fig.tight_layout()
     style.save(fig, out)
 
@@ -567,10 +571,12 @@ def peak(runs: list[dict], out: Path) -> None:
         shares = [(1 - t_sw / (t * 1e-3)) * 100 for t in marks]
         ax.plot(marks, shares, marker, color=color, ms=8, mec="white", mew=1, zorder=4)
         for t, share in zip(marks, shares, strict=True):
+            # the pinned label goes above its line, but close to it below the 100 % line
+            above = (-12, 1) if share > 90 else (-8, 8)
             ax.annotate(
                 f"{share:.0f} %",
                 (t, share),
-                xytext=(8, -12) if placement == "auto" else (-8, 8),
+                xytext=(8, -12) if placement == "auto" else above,
                 textcoords="offset points",
                 ha="left" if placement == "auto" else "right",
                 va="top" if placement == "auto" else "bottom",
@@ -622,6 +628,7 @@ def peak(runs: list[dict], out: Path) -> None:
         fontsize=12,
         framealpha=0.95,
     )
+    style.scale_text(fig, POSTER_TEXT_SCALE)
     style.save(fig, out)
 
 
