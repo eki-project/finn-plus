@@ -1,0 +1,102 @@
+# SNR-adaptive RadioML (see multi_dnn_snr.yml) with a shorter PR switch. The quarter
+# design of pipeline 165841 loads its region in t_sw = 10.5 ms and misses the 20 ms
+# deadline on the vehicle and interference traces (56-82 switches/s). Two ways to shorten
+# the switch, both with compressed partial bitstreams:
+#   fortyeighth  1/48 of full parallelism (49152 cycles per frame, 4.1 k fps; the 977
+#                frames/s at 1 MS/s are a load of 0.24), region pinned to the clock-region
+#                columns X38-X80 of the bottom row (about 1.6 MB uncompressed)
+#   quarter      the quarter design, region pinned to X38-X118 of the two bottom rows
+#                instead of the automatic X22-X96
+# At 1/48 co-location and weight switching (weights streamed from BRAM) are cheap too, so
+# both are rebuilt there for the area comparison (multi_dnn_bandscan_rightsized.yml has the
+# same trade-off for K = 8). Same experiment as the quarter config.
+# Launch: MANUAL_CFG_PATH=multi_dnn_snr_rightsized, TEST_SUITE=none (4 runs).
+[
+    # Co-location of the three specialists with one shared input, 1/48
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_snr.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_fortyeighth_embedded.json"],
+
+        "mode": ["colocation"],
+        "shared_input": [true],
+        "k": ["all"],
+        "variant_models": [["models/multi_dnn/vgg10/snr/spec_k3_low.onnx", "models/multi_dnn/vgg10/snr/spec_k3_mid.onnx", "models/multi_dnn/vgg10/snr/spec_k3_high.onnx"]],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Weight switching: one array, three weight sets streamed from BRAM, 1/48
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_snr.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/type3/vgg10_fc_fortyeighth_type3_decoupled_block.json"],
+
+        "mode": ["weight_switching"],
+        "k": ["all"],
+        "variant_models": [["models/multi_dnn/vgg10/snr/spec_k3_low.onnx", "models/multi_dnn/vgg10/snr/spec_k3_mid.onnx", "models/multi_dnn/vgg10/snr/spec_k3_high.onnx"]],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR, 1/48, pinned to X38-X80 of the bottom row
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_snr.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_fortyeighth_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "variant_models": [["models/multi_dnn/vgg10/snr/spec_k3_low.onnx", "models/multi_dnn/vgg10/snr/spec_k3_mid.onnx", "models/multi_dnn/vgg10/snr/spec_k3_high.onnx"]],
+        "pr_bitstream_compression": [true],
+        "pblock": ["SLICE_X38Y0:SLICE_X80Y59 DSP48E2_X7Y0:DSP48E2_X14Y23 RAMB36_X4Y0:RAMB36_X7Y11"],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR, quarter, pinned to X38-X118 of the two bottom rows
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_snr.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_quarter_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "variant_models": [["models/multi_dnn/vgg10/snr/spec_k3_low.onnx", "models/multi_dnn/vgg10/snr/spec_k3_mid.onnx", "models/multi_dnn/vgg10/snr/spec_k3_high.onnx"]],
+        "pr_bitstream_compression": [true],
+        "pblock": ["SLICE_X38Y0:SLICE_X118Y119 DSP48E2_X7Y0:DSP48E2_X22Y47 RAMB36_X4Y0:RAMB36_X11Y23"],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]
