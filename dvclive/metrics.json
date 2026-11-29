@@ -1,0 +1,80 @@
+{
+    "status": "ok",
+    "estimate": {
+        "resources": {
+            "LUT": 197825.0,
+            "DSP": 0.0,
+            "BRAM_18K": 13.0,
+            "URAM": 7.0
+        },
+        "performance": {
+            "critical_path_cycles": 16994,
+            "max_cycles": 1028,
+            "max_cycles_node_name": "ConvolutionInputGenerator_rtl_0",
+            "estimated_throughput_fps": 194552.52918287937,
+            "estimated_latency_ns": 84970.0
+        }
+    },
+    "hls_estimate": {
+        "resources": {
+            "LUT": 43957.0,
+            "FF": 24262.0,
+            "DSP": 1080.0,
+            "DSP48E": 0.0,
+            "BRAM_18K": 101.0,
+            "URAM": 0.0
+        }
+    },
+    "empirical_estimate": {
+        "resources": {
+            "LUT": 168534.0,
+            "DSP": 0.0,
+            "BRAM_18K": 13.0,
+            "URAM": 7.0
+        },
+        "power": {
+            "power": 2399.0289691396706
+        }
+    },
+    "synth": {
+        "resources": {
+            "LUT": 113342,
+            "FF": 125318,
+            "SRL": 6001,
+            "DSP": 0,
+            "BRAM_18K": 4,
+            "BRAM_36K": 19,
+            "URAM": 0
+        }
+    },
+    "measurement": {
+        "power": {
+            "avg_0V85_power": 8.598768155339805,
+            "avg_3V3_power": 2.7711312621359223,
+            "avg_total_power": 11.369899417475708,
+            "min_0V85_power": 8.598768155339805,
+            "min_3V3_power": 2.7711312621359223,
+            "min_total_power": 11.369899417475708,
+            "max_0V85_power": 8.598768155339805,
+            "max_3V3_power": 2.7711312621359223,
+            "max_total_power": 11.369899417475708
+        }
+    },
+    "time": {
+        "step_apply_folding_config": 0,
+        "step_apply_multi_dnn": 0,
+        "step_collapse_multi_dnn": 0,
+        "step_minimize_bit_width": 0,
+        "step_generate_estimate_reports": 0,
+        "step_prepare_nodecontainer": 327,
+        "step_set_fifo_depths": 88,
+        "step_hw_codegen": 0,
+        "step_hw_ipgen": 3,
+        "step_create_stitched_ip": 0,
+        "step_out_of_context_synthesis": 0,
+        "step_synthesize_bitfile": 2411,
+        "step_make_driver": 0,
+        "step_deployment_package": 0,
+        "total_build_time": 2829
+    }
+}
