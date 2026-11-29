@@ -367,6 +367,20 @@ def dwell(
         color="#333333",
     )
 
+    # the input rate of every point and model line (the peak throughput only sets how
+    # fast a backlog drains)
+    rate = next(p["release_fps"] for p in points if p["mode"] == "partial_reconfiguration")
+    peak = next(r["fps0"] for r in runs if r["mode"] == "partial_reconfiguration")
+    ax.text(
+        0.98,
+        0.62,
+        f"input: {rate:.0f} frames/s\n({rate / peak * 100:.0f} % of the {peak / 1e3:.1f} k/s peak)",
+        transform=ax.transAxes,
+        ha="right",
+        va="center",
+        fontsize=13,
+        color="#333333",
+    )
     ax.annotate(
         "below $T_{min}$ the backlog\ngrows without bound",
         (1.7, 40),
