@@ -1,0 +1,134 @@
+# Band scanning (see multi_dnn_bandscan.yml) at lower parallelism. The quarter folding gives
+# 48.8 k frames/s for a need of 2000, and its PR region (46.6 k LUTs over clock-region
+# columns X22-X96, two rows) takes t_sw = 10.5 ms to load (8.4 MB at 800 MB/s), so PR
+# misses dwells of 10 ms and less. Smaller foldings shrink the region and with it t_sw,
+# but they also make weight switching cheap (narrow weight streams fit BRAM, which holds the
+# K weight sets far more densely than the LUTRAM the quarter design needs) and co-location
+# small. This config measures that trade-off at K = 8 for all three modes:
+#   sixteenth    1/16 of full parallelism, 16384 cycles per frame (12.2 k fps, load 0.16)
+#   fortyeighth  1/48, 49152 cycles per frame (4.1 k fps, load 0.49)
+# (scripts/multi_dnn_bandscan/derive_vgg10_foldings.py derives both from the quarter configs;
+# weight switching streams its weights from BRAM.) PR compresses its partial bitstreams, and
+# at 1/48 is built twice: automatic floorplan, and pinned to the clock-region columns
+# X38-X80 of the bottom row, whose configuration frames are several times smaller than
+# those of X22-X37 (multi_dnn_switch_cost.yml: 1.6 MB for that region).
+# Same experiment as the quarter config (ci/experiments/multi_dnn_bandscan.json), so the
+# quarter runs of pipeline 165819 complete the curves.
+# A last run keeps the quarter folding and only moves its region to the cheap columns.
+# Launch: MANUAL_CFG_PATH=multi_dnn_bandscan_rightsized, TEST_SUITE=none (8 runs).
+[
+    # Co-location of K = 8 classifiers with one shared input
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_sixteenth_embedded.json",
+                                    "models/multi_dnn/vgg10/variants/vgg10_fc_fortyeighth_embedded.json"],
+
+        "mode": ["colocation"],
+        "shared_input": [true],
+        "k": ["all"],
+        "num_variants": [8],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Weight switching: one array, K = 8 weight sets streamed from BRAM
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/type3/vgg10_fc_sixteenth_type3_decoupled_block.json",
+                                    "models/multi_dnn/vgg10/type3/vgg10_fc_fortyeighth_type3_decoupled_block.json"],
+
+        "mode": ["weight_switching"],
+        "k": ["all"],
+        "num_variants": [8],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR: one region with K = 8 bodies, automatic floorplan, compressed partial bitstreams
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_sixteenth_embedded.json",
+                                    "models/multi_dnn/vgg10/variants/vgg10_fc_fortyeighth_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "num_variants": [8],
+        "pr_bitstream_compression": [true],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR at 1/48 pinned to the cheap columns X38-X80 of the bottom clock-region row
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_fortyeighth_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "num_variants": [8],
+        "pr_bitstream_compression": [true],
+        "pblock": ["SLICE_X38Y0:SLICE_X80Y59 DSP48E2_X7Y0:DSP48E2_X14Y23 RAMB36_X4Y0:RAMB36_X7Y11"],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # The other way to a shorter switch, keeping the quarter parallelism: the quarter region
+    # (46.6 k LUTs) pinned to X38-X118 of the two bottom rows (77.8 k LUTs) instead of the
+    # automatic X22-X96, with compressed partial bitstreams
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_bandscan.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_quarter_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "num_variants": [8],
+        "pr_bitstream_compression": [true],
+        "pblock": ["SLICE_X38Y0:SLICE_X118Y119 DSP48E2_X7Y0:DSP48E2_X22Y47 RAMB36_X4Y0:RAMB36_X11Y23"],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]

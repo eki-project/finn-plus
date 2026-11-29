@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Poster figures of the band-scanning use case (ci/cfg/multi_dnn_bandscan.yml).
+
+A monitoring receiver scans K bands, dwelling T on each; every band has its own VGG-10
+classifier, frames arrive in real time (2000 frames/s). Three implementations: all K
+classifiers co-located, one classifier with K switchable weight sets (weight switching),
+one partial-reconfiguration (PR) region reloaded at every band change.
+
+Inputs (written from the CI reports by the collection script):
+- ``bandscan_runs.csv``: one row per build (mode, K, folding, LUTs without the measurement
+  shell, PR region capacity, fps0, switch time, power at the real-time rate).
+- ``bandscan_points.csv``: one row per build and dwell time (throughput, worst-case
+  latency, release backlog, deadline misses, power).
+
+Outputs:
+- ``<out>_cost``: LUTs and board power over K (two panels). PR is drawn as synthesized
+  LUTs plus the rest of its reserved region (hatched), which no other logic can use.
+  K = 16 is a linear extrapolation of the measured K = 4 and 8 (outline only).
+- ``<out>_dwell``: worst-case latency over the dwell time, measured points against the
+  queueing model of ``bandscan_model.py`` (no free parameters: fps0, L0 and t_sw are
+  measured separately).
+
+Usage: fig_bandscan.py <data dir> <output path prefix>
+"""
+
+import csv
+import numpy as np
+import sys
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bandscan_model
+import style
+
+#: LUTs of the RFSoC 4x2 device (xczu48dr)
+DEVICE_LUTS = 425_280
+MODE_ORDER = ("colocation", "weight_switching", "partial_reconfiguration")
+LABELS = {
+    "colocation": "Co-location (K classifiers)",
+    "weight_switching": "Weight switching (K weight sets)",
+    "partial_reconfiguration": "Partial reconfiguration (1 region)",
+}
+
+
+def read(path: Path) -> list[dict]:
+    """Return the rows of a CSV with numeric fields converted."""
+    rows = []
+    with path.open() as fh:
+        for r in csv.DictReader(fh):
+            for k, v in r.items():
+                try:
+                    r[k] = float(v)
+                except (TypeError, ValueError):
+                    pass
+            rows.append(r)
+    return rows
+
+
+def kluts(value: float) -> str:
+    """Return a LUT count rounded to thousands: 49 K."""
+    return f"{value / 1e3:.0f} K"
+
+
+def ms(value: float, _pos: int | None = None) -> str:
+    """Axis formatter for times given in ms: 0.1 ms, 10 ms, 1 s."""
+    if value >= 1000:
+        return f"{value / 1000:g} s"
+    return f"{value:g} ms"
+
+
+def cost(runs: list[dict], out: Path) -> None:
+    """Draw LUTs and power at the real-time rate over K."""
+    quarter = [r for r in runs if r["folding"] == "quarter"]
+    by = {(r["mode"], int(r["K"])): r for r in quarter}
+    fig, (ax_l, ax_p) = style.figure(aspect=0.5, ncols=2, gridspec_kw={"width_ratios": [3, 2]})
+    width = 0.26
+    ks_meas, k_ext = (4, 8), 16
+    xs = {4: 0, 8: 1, 16: 2}
+
+    # LUTs: measured K = 4, 8 and the extrapolation to K = 16
+    for i, mode in enumerate(MODE_ORDER):
+        color = style.MODES[mode]["color"]
+        lut = {k: by[(mode, k)]["lut"] for k in ks_meas}
+        slope = (lut[8] - lut[4]) / 4
+        if mode == "partial_reconfiguration":
+            slope = 0.0  # one region for any K
+        lut[k_ext] = lut[8] + slope * (k_ext - 8)
+        for k in (*ks_meas, k_ext):
+            x = xs[k] + (i - 1) * width
+            extrapolated = k == k_ext
+            ax_l.bar(
+                x,
+                min(lut[k], 500e3),
+                width * 0.92,
+                color="none" if extrapolated else color,
+                edgecolor=color,
+                lw=2 if extrapolated else 0,
+                ls="--" if extrapolated else "-",
+            )
+            if mode == "partial_reconfiguration":
+                r = by[(mode, 8)]
+                reserved = r["lut"] - r["region_lut_impl"] + r["region_lut_capacity"]
+                ax_l.bar(
+                    x,
+                    reserved - lut[k],
+                    width * 0.92,
+                    bottom=lut[k],
+                    color="none",
+                    edgecolor=color,
+                    hatch="///",
+                    lw=0,
+                )
+            if k == 8 or (extrapolated and mode != "colocation"):
+                ax_l.annotate(
+                    kluts(lut[k]),
+                    (x, lut[k]),
+                    xytext=(0, 26 if mode == "partial_reconfiguration" else 4),
+                    textcoords="offset points",
+                    ha="center",
+                    va="bottom",
+                    fontsize=12,
+                )
+            if extrapolated and mode == "colocation":
+                ax_l.annotate(
+                    f"{kluts(lut[k])}:\ndoes\nnot fit",
+                    (x, 300e3),
+                    ha="center",
+                    va="center",
+                    fontsize=12,
+                    bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": "none"},
+                )
+                ax_l.annotate(
+                    "",
+                    (x, 498e3),
+                    xytext=(x, 440e3),
+                    arrowprops={"arrowstyle": "->", "lw": 2, "color": color},
+                )
+    ax_l.axhline(DEVICE_LUTS, color=style.VERMILLION, lw=2, ls=":")
+    ax_l.annotate(
+        f"device: {kluts(DEVICE_LUTS)} LUTs",
+        (xs[4] - 1.5 * width, DEVICE_LUTS),
+        xytext=(0, 4),
+        textcoords="offset points",
+        color=style.VERMILLION,
+        fontsize=13,
+    )
+    ax_l.set_ylim(0, 500e3)
+    ax_l.set_xticks([0, 1, 2], ["K = 4", "K = 8", "K = 16\n(extrapolated)"])
+    ax_l.yaxis.set_major_formatter(FuncFormatter(style.si))
+    ax_l.set_ylabel("LUTs")
+    ax_l.grid(axis="x", visible=False)
+
+    # power at the real-time rate (measured K only)
+    for i, mode in enumerate(MODE_ORDER):
+        color = style.MODES[mode]["color"]
+        for k in ks_meas:
+            x = xs[k] + (i - 1) * width
+            ax_p.bar(x, by[(mode, k)]["p_rt_w"], width * 0.92, color=color)
+    p_co, p_pr = by[("colocation", 8)]["p_rt_w"], by[("partial_reconfiguration", 8)]["p_rt_w"]
+    ax_p.annotate(
+        f"\N{MINUS SIGN}{(1 - p_pr / p_co) * 100:.0f} %",
+        (xs[8] + width, p_pr),
+        xytext=(0, 4),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=12,
+        fontweight="bold",
+        linespacing=0.95,
+    )
+    ax_p.set_xticks([0, 1], ["K = 4", "K = 8"])
+    ax_p.set_ylabel("Board power at 2000 frames/s (W)")
+    ax_p.set_ylim(0, 14)
+    ax_p.grid(axis="x", visible=False)
+
+    handles = [Patch(color=style.MODES[m]["color"], label=LABELS[m]) for m in MODE_ORDER]
+    handles.append(
+        Patch(
+            facecolor="none",
+            edgecolor=style.MODES["partial_reconfiguration"]["color"],
+            hatch="///",
+            label="PR region reserved, unused",
+        )
+    )
+    fig.legend(
+        handles=handles, loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.98), frameon=False
+    )
+    fig.tight_layout()
+    style.save(fig, out)
+
+
+def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
+    """Draw the worst-case latency over the dwell time, measured and modelled."""
+    fig, ax = style.figure(aspect=0.62)
+    c_pr = style.MODES["partial_reconfiguration"]["color"]
+    c_ws = style.MODES["weight_switching"]["color"]
+    c_co = style.MODES["colocation"]["color"]
+    dense = np.geomspace(1.5, 150, 70)
+
+    # PR: K = 4 and 8 give identical points (same region, same bitstream size); draw K = 8
+    series = (
+        ("quarter", 8, c_pr, "D", "-", "PR, quarter parallelism (8.4 MB)"),
+        ("half", 4, style.VERMILLION, "o", "--", "PR, half parallelism (10.5 MB)"),
+    )
+    t_min_quarter = None
+    for folding, k, color, marker, ls, label in series:
+        run = next(
+            r
+            for r in runs
+            if r["mode"] == "partial_reconfiguration" and r["folding"] == folding and r["K"] == k
+        )
+        pts = sorted((p for p in points if p["run"] == run["run"]), key=lambda p: p["dwell_ms"])
+        f = pts[0]["release_fps"]
+        l0 = run["latency0_ms"] * 1e-3
+        t_sw = bandscan_model.reconfiguration_from_free_running(
+            run["t_sw_ms"] * 1e-3, run["fps0"], l0
+        )
+        model = [
+            bandscan_model.simulate(run["fps0"], f, t_sw, t * 1e-3, int(k), l0)["max_latency_s"]
+            for t in dense
+        ]
+        ax.plot(dense, np.array(model) * 1e3, ls, color=color, lw=2, alpha=0.8)
+        ax.plot(
+            [p["dwell_ms"] for p in pts],
+            [p["max_latency_ms"] for p in pts],
+            marker,
+            color=color,
+            ms=14 if folding == "quarter" else 9,
+            mec="white",
+            mew=1.5,
+            label=label,
+            zorder=4 if folding == "quarter" else 5,
+        )
+        if folding == "quarter":
+            t_min_quarter = bandscan_model.min_dwell(run["fps0"], f, t_sw) * 1e3
+            ax.annotate(
+                rf"$t_{{sw}}$ + one frame = {run['latency0_ms'] + t_sw * 1e3:.1f} ms",
+                (60, (run["latency0_ms"] + t_sw * 1e3)),
+                xytext=(0, -8),
+                textcoords="offset points",
+                ha="center",
+                va="top",
+                fontsize=13,
+                color="#333333",
+            )
+
+    # weight switching and co-location: no stall, latency of one frame at every dwell time
+    # (identical points; co-location drawn hollow on top of weight switching)
+    for mode, color, marker, fill in (
+        ("weight_switching", c_ws, "s", c_ws),
+        ("colocation", c_co, "o", "none"),
+    ):
+        run = next(r for r in runs if r["mode"] == mode and r["K"] == 8)
+        pts = sorted((p for p in points if p["run"] == run["run"]), key=lambda p: p["dwell_ms"])
+        ax.plot(
+            [p["dwell_ms"] for p in pts],
+            [p["max_latency_ms"] for p in pts],
+            "-" if mode == "weight_switching" else "none",
+            marker=marker,
+            color=color,
+            mfc=fill,
+            ms=12 if mode == "colocation" else 8,
+            mew=1.8,
+            lw=1.6,
+            label=f"{style.MODES[mode]['label']} (no stall)",
+        )
+    ax.annotate(
+        f"one frame = {pts[0]['max_latency_ms']:.2f} ms",
+        (60, pts[0]["max_latency_ms"]),
+        xytext=(0, 8),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=13,
+        color="#333333",
+    )
+
+    ax.axvspan(1.5, t_min_quarter, color=style.GREY, alpha=0.15, lw=0)
+    ax.annotate(
+        "backlog grows\nwithout bound",
+        (np.sqrt(1.5 * t_min_quarter), 2e3),
+        ha="center",
+        va="center",
+        fontsize=13,
+        color="#444444",
+    )
+    ax.annotate(
+        rf"$T_{{min}}$ = {t_min_quarter:.0f} ms",
+        (t_min_quarter, 0.2),
+        xytext=(5, 0),
+        textcoords="offset points",
+        fontsize=13,
+        color="#444444",
+    )
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(1.5, 150)
+    ax.set_ylim(0.02, 3e4)
+    ax.xaxis.set_major_locator(FixedLocator([2, 5, 10, 20, 50, 100]))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.xaxis.set_major_formatter(FuncFormatter(ms))
+    ax.yaxis.set_major_formatter(FuncFormatter(ms))
+    ax.set_xlabel("Dwell time per band T")
+    ax.set_ylabel("Worst-case latency")
+
+    def inverse(v: np.ndarray) -> np.ndarray:
+        """Convert between ms and Hz (1000 / v), safe at 0."""
+        return 1e3 / np.maximum(np.asarray(v, dtype=float), 1e-9)
+
+    top = ax.secondary_xaxis("top", functions=(inverse, inverse))
+    top.xaxis.set_major_locator(FixedLocator([10, 20, 50, 100, 200, 500]))
+    top.xaxis.set_minor_locator(NullLocator())
+    top.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+    top.set_xlabel("Band switches per second")
+    handles, labels = ax.get_legend_handles_labels()
+    handles.append(
+        Line2D([], [], color=style.GREY, lw=2, label="Lines: model, no fitted parameters")
+    )
+    ax.legend(handles=handles, loc="upper right", framealpha=0.95, fontsize=12)
+    style.save(fig, out)
+
+
+def main(data: Path, out: Path) -> None:
+    """Draw both figures."""
+    runs = read(data / "bandscan_runs.csv")
+    points = read(data / "bandscan_points.csv")
+    cost(runs, out.with_name(out.name + "_cost"))
+    dwell(runs, points, out.with_name(out.name + "_dwell"))
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]), Path(sys.argv[2]))
