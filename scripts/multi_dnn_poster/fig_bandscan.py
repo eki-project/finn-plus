@@ -254,8 +254,24 @@ DWELL_SERIES = (
 )
 
 
-def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL_SERIES) -> None:
-    """Draw the worst-case latency over the dwell time, measured and modelled."""
+#: Frames over which the instrumentation averages the latency it reports (avg_latency)
+AVG_WINDOW_FRAMES = 64
+
+
+def dwell(
+    runs: list[dict],
+    points: list[dict],
+    out: Path,
+    series: tuple = DWELL_SERIES,
+    mean: bool = False,
+) -> None:
+    """Draw the worst-case latency over the dwell time, measured and modelled.
+
+    With ``mean``, also the mean latency per frame: modelled, and measured where the
+    instrumentation's moving average over the last AVG_WINDOW_FRAMES frames (read a few
+    times per point) spans at least one dwell; at longer dwells the window holds part of
+    a dwell only and the reads land at the same phase of the scan, so it is biased.
+    """
     fig, ax = style.figure(aspect=0.78)
     c_ws = style.MODES["weight_switching"]["color"]
     c_co = style.MODES["colocation"]["color"]
@@ -285,6 +301,24 @@ def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL
             for t in dense
         ]
         ax.plot(dense, np.array(model) * 1e3, ls, color=color, lw=2, alpha=0.8)
+        if mean:
+            model_mean = [
+                bandscan_model.simulate(run["fps0"], f, t_sw, t * 1e-3, 8, l0)["mean_latency_s"]
+                for t in dense
+            ]
+            ax.plot(dense, np.array(model_mean) * 1e3, ":", color=color, lw=1.6, alpha=0.9)
+            window_ms = AVG_WINDOW_FRAMES / f * 1e3
+            valid = [p for p in pts if p["dwell_ms"] <= window_ms]
+            ax.plot(
+                [p["dwell_ms"] for p in valid],
+                [p["avg_latency_ms"] for p in valid],
+                marker,
+                color=color,
+                mfc="white",
+                mew=2,
+                ms=size - 3,
+                zorder=4,
+            )
         ax.plot(
             [p["dwell_ms"] for p in pts],
             [p["max_latency_ms"] for p in pts],
@@ -350,7 +384,7 @@ def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL
     ax.xaxis.set_major_formatter(FuncFormatter(ms))
     ax.yaxis.set_major_formatter(FuncFormatter(ms))
     ax.set_xlabel("Dwell time per band T")
-    ax.set_ylabel("Worst-case latency")
+    ax.set_ylabel("Latency: worst case and mean" if mean else "Worst-case latency")
 
     def inverse(v: np.ndarray) -> np.ndarray:
         """Convert between ms and Hz (1000 / v), safe at 0."""
@@ -365,6 +399,24 @@ def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL
     handles.append(
         Line2D([], [], color=style.GREY, lw=2, label="Lines: model, no fitted parameters")
     )
+    if mean:
+        handles += [
+            Line2D(
+                [], [], color=style.GREY, marker="o", ms=10, lw=2, label="filled, solid: worst case"
+            ),
+            Line2D(
+                [],
+                [],
+                color=style.GREY,
+                marker="o",
+                ms=8,
+                mfc="white",
+                mew=2,
+                ls=":",
+                lw=1.6,
+                label="hollow, dotted: mean per frame",
+            ),
+        ]
     fig.legend(
         handles=handles,
         loc="upper center",
@@ -378,6 +430,84 @@ def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL
     style.save(fig, out)
 
 
+def load(runs: list[dict], points: list[dict], out: Path) -> None:
+    """Draw the shortest dwell at which PR keeps up over the input frame rate (model).
+
+    T_min = t_sw / (1 - f / fps0) from the measured t_sw and fps0 of the quarter designs;
+    the bar at the measured rate spans the longest missed and the shortest kept-up dwell.
+    """
+    fig, ax = style.figure(aspect=0.62)
+    fps0 = None
+    # the measured brackets of the two designs sit side by side around the measured rate
+    for (folding, placement, color, marker, ls, _size, label), shift in zip(
+        DWELL_SERIES[:2], (-0.45, 0.45), strict=True
+    ):
+        run = next(
+            r
+            for r in runs
+            if r["mode"] == "partial_reconfiguration"
+            and r["folding"] == folding
+            and r["placement"] == placement
+            and r["K"] == 8
+        )
+        fps0 = run["fps0"]
+        l0 = run["latency0_ms"] * 1e-3
+        t_sw = bandscan_model.reconfiguration_from_free_running(run["t_sw_ms"] * 1e-3, fps0, l0)
+        f = np.linspace(0, 0.998 * fps0, 400)
+        ax.plot(
+            f / 1e3,
+            t_sw / (1 - f / fps0) * 1e3,
+            ls,
+            color=color,
+            lw=2.5,
+            label=rf"{label.replace(' 1/4,', ',')}: $t_{{sw}}$ {t_sw * 1e3:.1f} ms",
+        )
+        pts = sorted((p for p in points if same_build(p, run)), key=lambda p: p["dwell_ms"])
+        rate = pts[0]["release_fps"]
+        missed = max(p["dwell_ms"] for p in pts if p["deadline_miss_rate"] > 0)
+        kept = min(p["dwell_ms"] for p in pts if p["deadline_miss_rate"] == 0)
+        x = rate / 1e3 + shift
+        ax.plot([x] * 2, [missed, kept], "-", color=color, lw=3, alpha=0.6)
+        ax.plot(x, kept, marker, color=color, ms=10, mec="white", mew=1.5, zorder=4)
+        ax.plot(x, missed, marker, color=color, ms=10, mfc="white", mew=2, zorder=4)
+    ax.axvline(fps0 / 1e3, color=style.GREY, ls=":", lw=2)
+    ax.annotate(
+        f"peak rate {fps0 / 1e3:.1f} k/s:\nno dwell is long enough",
+        (fps0 / 1e3, 4.5),
+        xytext=(-8, 0),
+        textcoords="offset points",
+        ha="right",
+        va="center",
+        fontsize=12,
+        color="#333333",
+    )
+    ax.annotate(
+        "measured at 2 k/s:\nhollow missed, filled kept up",
+        (2.5, 5),
+        xytext=(10, -2),
+        textcoords="offset points",
+        ha="left",
+        va="top",
+        fontsize=12,
+        color="#333333",
+    )
+    ax.set_yscale("log")
+    ax.set_xlim(0, fps0 / 1e3 * 1.04)
+    ax.set_ylim(3, 1000)
+    ax.yaxis.set_major_formatter(FuncFormatter(ms))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g} k"))
+    ax.set_xlabel("Input frame rate f (frames/s)")
+    ax.set_ylabel(r"Shortest dwell $T_{min}$ (PR keeps up)")
+    top = ax.secondary_xaxis(
+        "top", functions=(lambda v: v * 1e3 / fps0 * 100, lambda v: v * fps0 / 100 / 1e3)
+    )
+    top.xaxis.set_major_locator(FixedLocator([0, 25, 50, 75, 100]))
+    top.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g} %"))
+    top.set_xlabel("Load f / peak throughput")
+    ax.legend(loc="upper left", fontsize=12, framealpha=0.95)
+    style.save(fig, out)
+
+
 def main(data: Path, out: Path) -> None:
     """Draw both figures."""
     runs = read(data / "bandscan_runs.csv")
@@ -388,6 +518,8 @@ def main(data: Path, out: Path) -> None:
     # runs at 2.7 k instead of 4.1 k frames/s)
     quarter = tuple(s for s in DWELL_SERIES if s[0] == "quarter")
     dwell(runs, points, out.with_name(out.name + "_dwell_quarter"), quarter)
+    dwell(runs, points, out.with_name(out.name + "_dwell_quarter_mean"), quarter, mean=True)
+    load(runs, points, out.with_name(out.name + "_load"))
 
 
 if __name__ == "__main__":
