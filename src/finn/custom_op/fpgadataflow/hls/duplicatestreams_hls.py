@@ -39,6 +39,9 @@ from finn.custom_op.fpgadataflow.hwcustomop import NodeAttrTypes
 if TYPE_CHECKING:
     from onnx import GraphProto, NodeProto
 
+#: Widest aggregated stream (bits) Vitis HLS accepts on a top-level interface (HLS 214-256)
+MAX_AGGREGATE_WIDTH = 4096
+
 
 @register_custom_op
 class DuplicateStreams_hls(DuplicateStreams, HLSBackend):
@@ -97,15 +100,25 @@ class DuplicateStreams_hls(DuplicateStreams, HLSBackend):
         out_stream_names = ", ".join(out_streams)
         self.code_gen_dict["$DOCOMPUTE$"] = [f"StreamingDup(in0_V, {out_stream_names});"]
 
+    def packed_top_interface(self) -> bool:
+        """Return whether the IP top uses packed ap_uint streams instead of hls::vector.
+
+        Vitis HLS refuses to aggregate an hls::vector stream wider than
+        MAX_AGGREGATE_WIDTH bits, e.g. the fully parallel 784 x 8-bit input of an MLP.
+        The node only copies words, so a packed stream of the same width gives the same
+        AXI-Stream interface; cppsim keeps the hls::vector streams.
+        """
+        return self.get_instream_width() > MAX_AGGREGATE_WIDTH
+
     def blackboxfunction(self) -> None:
         """Return blackboxfunction."""
-        input_elem_hls_type = self.get_input_datatype().get_hls_datatype_str()
-        pe = self.pe
-        in_stream = f"hls::stream<hls::vector<{input_elem_hls_type}, {pe}>> &in0_V"
-        out_streams = ", ".join(
-            f"hls::stream<hls::vector<{input_elem_hls_type}, {pe}>> &out{i}_V"
-            for i in range(self.num_output_streams)
-        )
+        if self.packed_top_interface():
+            stream_type = f"hls::stream<ap_uint<{self.get_instream_width()}>>"
+        else:
+            input_elem_hls_type = self.get_input_datatype().get_hls_datatype_str()
+            stream_type = f"hls::stream<hls::vector<{input_elem_hls_type}, {self.pe}>>"
+        in_stream = f"{stream_type} &in0_V"
+        out_streams = ", ".join(f"{stream_type} &out{i}_V" for i in range(self.num_output_streams))
         blackbox_hls = f"void {self.onnx_node.name}({in_stream}, {out_streams})"
         self.code_gen_dict["$BLACKBOXFUNCTION$"] = [blackbox_hls]
 
@@ -118,9 +131,10 @@ class DuplicateStreams_hls(DuplicateStreams, HLSBackend):
         for i in range(self.num_output_streams):
             pragmas.append(f"#pragma HLS INTERFACE axis port=out{i}_V")
         pragmas.append("#pragma HLS INTERFACE ap_ctrl_none port=return")
-        pragmas.append("#pragma HLS aggregate variable=in0_V compact=bit")
-        for i in range(self.num_output_streams):
-            pragmas.append(f"#pragma HLS aggregate variable=out{i}_V compact=bit")
+        if not self.packed_top_interface():
+            pragmas.append("#pragma HLS aggregate variable=in0_V compact=bit")
+            for i in range(self.num_output_streams):
+                pragmas.append(f"#pragma HLS aggregate variable=out{i}_V compact=bit")
         self.code_gen_dict["$PRAGMAS$"] = pragmas
 
     def timeout_condition(self) -> None:

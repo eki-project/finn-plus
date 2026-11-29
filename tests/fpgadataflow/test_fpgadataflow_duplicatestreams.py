@@ -187,6 +187,33 @@ def test_fpgadataflow_duplicatestreams_number_output_values(num_vecs, pe, n_dupl
         assert (output_dict[f"outp{i}"] == x).all()
 
 
+@pytest.mark.parametrize("exec_mode", ["cppsim", "rtlsim"])
+@pytest.mark.fpgadataflow
+@pytest.mark.vivado
+def test_fpgadataflow_duplicatestreams_wide(exec_mode):
+    """A stream wider than Vitis HLS aggregates (784 x 8 bits, the fully parallel input of
+    an MNIST MLP) gets a packed IP top interface and still duplicates every word."""
+    ch, pe, num_vecs, idt, n_dupl = 784, 784, [3], DataType["UINT8"], 2
+    x = gen_finn_dt_tensor(idt, (*num_vecs, ch))
+    model = make_dupstreams_modelwrapper(ch, pe, num_vecs, idt, n_dupl, "hls")
+    model = model.transform(SpecializeLayers("xc7z020clg400-1"))
+    inst = getCustomOp(model.get_nodes_by_op_type("DuplicateStreams_hls")[0])
+    assert inst.packed_top_interface()
+    if exec_mode == "cppsim":
+        model = model.transform(PrepareCppSim())
+        model = model.transform(CompileCppSim())
+        model = model.transform(SetExecMode("cppsim"))
+    else:
+        model = model.transform(SetExecMode("rtlsim"))
+        model = model.transform(GiveUniqueNodeNames())
+        model = model.transform(PrepareIP("xc7z020clg400-1", 5))
+        model = model.transform(HLSSynthIP())
+        model = model.transform(PrepareRTLSim())
+    output_dict = oxe.execute_onnx(model, prepare_inputs(x, idt))
+    for i in range(n_dupl):
+        assert (output_dict[f"outp{i}"] == x).all(), exec_mode + " failed"
+
+
 # Test scenarios with different numbers of successors and global outputs
 # Tuples: (split_source, num_successors, num_global_outputs)
 # split_source: "global_input" or "first_node"
