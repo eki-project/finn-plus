@@ -18,7 +18,14 @@ Outputs:
   K = 16 is a linear extrapolation of the measured K = 4 and 8 (outline only).
 - ``<out>_dwell``: worst-case latency over the dwell time, measured points against the
   queueing model of ``bandscan_model.py`` (no free parameters: fps0, L0 and t_sw are
-  measured separately).
+  measured separately), for three PR designs: the quarter-parallelism region placed by
+  the automatic floorplan (ci/cfg/multi_dnn_bandscan.yml), the same region pinned to the
+  clock-region columns with the smaller configuration frames, and a 1/48-parallelism
+  region pinned there (both compressed, ci/cfg/multi_dnn_bandscan_rightsized.yml).
+
+Both CSVs may hold several pipelines (column ``pipeline``); a build is identified by
+pipeline and run. The cost figure uses the automatically placed, uncompressed quarter
+builds.
 
 Usage: fig_bandscan.py <data dir> <output path prefix>
 """
@@ -71,9 +78,19 @@ def ms(value: float, _pos: int | None = None) -> str:
     return f"{value:g} ms"
 
 
+def same_build(point: dict, run: dict) -> bool:
+    """Return whether a dwell point belongs to the build."""
+    return point["pipeline"] == run["pipeline"] and point["run"] == run["run"]
+
+
+def baseline(run: dict) -> bool:
+    """Return whether a build is one of the automatically placed, uncompressed ones."""
+    return run["placement"] == "auto" and run["compressed"] == "False"
+
+
 def cost(runs: list[dict], out: Path) -> None:
     """Draw LUTs and power at the real-time rate over K."""
-    quarter = [r for r in runs if r["folding"] == "quarter"]
+    quarter = [r for r in runs if r["folding"] == "quarter" and baseline(r)]
     by = {(r["mode"], int(r["K"])): r for r in quarter}
     fig, (ax_l, ax_p) = style.figure(aspect=0.5, ncols=2, gridspec_kw={"width_ratios": [3, 2]})
     width = 0.26
@@ -194,32 +211,36 @@ def cost(runs: list[dict], out: Path) -> None:
 
 def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
     """Draw the worst-case latency over the dwell time, measured and modelled."""
-    fig, ax = style.figure(aspect=0.62)
+    fig, ax = style.figure(aspect=0.78)
     c_pr = style.MODES["partial_reconfiguration"]["color"]
     c_ws = style.MODES["weight_switching"]["color"]
     c_co = style.MODES["colocation"]["color"]
     dense = np.geomspace(1.5, 150, 70)
 
-    # PR: K = 4 and 8 give identical points (same region, same bitstream size); draw K = 8
+    # PR, K = 8 (K = 4 gives identical points: same region, same bitstream size)
     series = (
-        ("quarter", 8, c_pr, "D", "-", "PR, quarter parallelism (8.4 MB)"),
-        ("half", 4, style.VERMILLION, "o", "--", "PR, half parallelism (10.5 MB)"),
+        ("quarter", "auto", c_pr, "D", "-", 14, "PR 1/4, auto floorplan"),
+        ("quarter", "pinned", style.VERMILLION, "o", "--", 11, "PR 1/4, pinned + compr."),
+        ("fortyeighth", "pinned", style.PURPLE, "^", ":", 12, "PR 1/48, pinned + compr."),
     )
-    t_min_quarter = None
-    for folding, k, color, marker, ls, label in series:
+    for folding, placement, color, marker, ls, size, label in series:
         run = next(
             r
             for r in runs
-            if r["mode"] == "partial_reconfiguration" and r["folding"] == folding and r["K"] == k
+            if r["mode"] == "partial_reconfiguration"
+            and r["folding"] == folding
+            and r["placement"] == placement
+            and r["K"] == 8
         )
-        pts = sorted((p for p in points if p["run"] == run["run"]), key=lambda p: p["dwell_ms"])
+        pts = sorted((p for p in points if same_build(p, run)), key=lambda p: p["dwell_ms"])
         f = pts[0]["release_fps"]
         l0 = run["latency0_ms"] * 1e-3
         t_sw = bandscan_model.reconfiguration_from_free_running(
             run["t_sw_ms"] * 1e-3, run["fps0"], l0
         )
+        t_min = bandscan_model.min_dwell(run["fps0"], f, t_sw) * 1e3
         model = [
-            bandscan_model.simulate(run["fps0"], f, t_sw, t * 1e-3, int(k), l0)["max_latency_s"]
+            bandscan_model.simulate(run["fps0"], f, t_sw, t * 1e-3, 8, l0)["max_latency_s"]
             for t in dense
         ]
         ax.plot(dense, np.array(model) * 1e3, ls, color=color, lw=2, alpha=0.8)
@@ -228,24 +249,12 @@ def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
             [p["max_latency_ms"] for p in pts],
             marker,
             color=color,
-            ms=14 if folding == "quarter" else 9,
+            ms=size,
             mec="white",
             mew=1.5,
-            label=label,
-            zorder=4 if folding == "quarter" else 5,
+            label=rf"{label}: $t_{{sw}}$ {t_sw * 1e3:.1f} ms, $T_{{min}}$ {t_min:.0f} ms",
+            zorder=4,
         )
-        if folding == "quarter":
-            t_min_quarter = bandscan_model.min_dwell(run["fps0"], f, t_sw) * 1e3
-            ax.annotate(
-                rf"$t_{{sw}}$ + one frame = {run['latency0_ms'] + t_sw * 1e3:.1f} ms",
-                (60, (run["latency0_ms"] + t_sw * 1e3)),
-                xytext=(0, -8),
-                textcoords="offset points",
-                ha="center",
-                va="top",
-                fontsize=13,
-                color="#333333",
-            )
 
     # weight switching and co-location: no stall, latency of one frame at every dwell time
     # (identical points; co-location drawn hollow on top of weight switching)
@@ -253,8 +262,12 @@ def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
         ("weight_switching", c_ws, "s", c_ws),
         ("colocation", c_co, "o", "none"),
     ):
-        run = next(r for r in runs if r["mode"] == mode and r["K"] == 8)
-        pts = sorted((p for p in points if p["run"] == run["run"]), key=lambda p: p["dwell_ms"])
+        run = next(
+            r
+            for r in runs
+            if r["mode"] == mode and r["K"] == 8 and r["folding"] == "quarter" and baseline(r)
+        )
+        pts = sorted((p for p in points if same_build(p, run)), key=lambda p: p["dwell_ms"])
         ax.plot(
             [p["dwell_ms"] for p in pts],
             [p["max_latency_ms"] for p in pts],
@@ -265,7 +278,7 @@ def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
             ms=12 if mode == "colocation" else 8,
             mew=1.8,
             lw=1.6,
-            label=f"{style.MODES[mode]['label']} (no stall)",
+            label=f"{style.MODES[mode]['label']} 1/4: no stall",
         )
     ax.annotate(
         f"one frame = {pts[0]['max_latency_ms']:.2f} ms",
@@ -278,20 +291,11 @@ def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
         color="#333333",
     )
 
-    ax.axvspan(1.5, t_min_quarter, color=style.GREY, alpha=0.15, lw=0)
     ax.annotate(
-        "backlog grows\nwithout bound",
-        (np.sqrt(1.5 * t_min_quarter), 2e3),
-        ha="center",
+        "below $T_{min}$ the backlog\ngrows without bound",
+        (1.7, 40),
+        ha="left",
         va="center",
-        fontsize=13,
-        color="#444444",
-    )
-    ax.annotate(
-        rf"$T_{{min}}$ = {t_min_quarter:.0f} ms",
-        (t_min_quarter, 0.2),
-        xytext=(5, 0),
-        textcoords="offset points",
         fontsize=13,
         color="#444444",
     )
@@ -319,7 +323,16 @@ def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
     handles.append(
         Line2D([], [], color=style.GREY, lw=2, label="Lines: model, no fitted parameters")
     )
-    ax.legend(handles=handles, loc="upper right", framealpha=0.95, fontsize=12)
+    fig.legend(
+        handles=handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.0),
+        ncol=2,
+        frameon=False,
+        fontsize=12,
+        columnspacing=1.2,
+        handletextpad=0.4,
+    )
     style.save(fig, out)
 
 
