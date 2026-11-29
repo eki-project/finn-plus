@@ -1,0 +1,78 @@
+# SNR-adaptive RadioML use case: K = 3 VGG-10 RadioML specialists (low / mid / high SNR,
+# fine-tuned from a generalist with the identical graph; finn-radioml feature/snr_adaptive,
+# models in models/multi_dnn/vgg10/snr/) selected per frame by an SNR controller. The board
+# replays 64-run excerpts of channel-trace schedules (pedestrian 3.6 / 16.6 Hz, vehicle
+# 82 / 57 Hz, static user with interference 77 / 79 Hz; true / estimated SNR) with frames
+# released in real time at 1 MS/s (1.024 ms per frame), see ci/experiments/multi_dnn_snr.json
+# (written by scripts/multi_dnn_snr/make_snr_experiment.py). Quarter parallelism as in the
+# band-scanning experiment: one frame per 4096 cycles (48.8 k fps), 2 % of it is used at
+# 1 MS/s, so a PR switch of t_sw delays frames but the design catches up while
+# F_mux * t_sw < 1 - 0.02 on average. Accuracy is evaluated offline along the full traces.
+# The low and mid specialists give the same checksum for the instrumentation's input frame
+# (both predict class 17; expected checksums 0x11, 0x11, 0x12 in dut_info.json), so the
+# experiment sets variants_identical_ok.
+# Launch: MANUAL_CFG_PATH=multi_dnn_snr, TEST_SUITE=none (3 runs).
+[
+    # Co-location of the three specialists with one shared input
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_snr.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_quarter_embedded.json"],
+
+        "mode": ["colocation"],
+        "shared_input": [true],
+        "k": ["all"],
+        "variant_models": [["models/multi_dnn/vgg10/snr/spec_k3_low.onnx", "models/multi_dnn/vgg10/snr/spec_k3_mid.onnx", "models/multi_dnn/vgg10/snr/spec_k3_high.onnx"]],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # Weight switching: one array, three weight sets
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_snr.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/type3/vgg10_fc_quarter_type3_decoupled_distributed.json"],
+
+        "mode": ["weight_switching"],
+        "k": ["all"],
+        "variant_models": [["models/multi_dnn/vgg10/snr/spec_k3_low.onnx", "models/multi_dnn/vgg10/snr/spec_k3_mid.onnx", "models/multi_dnn/vgg10/snr/spec_k3_high.onnx"]],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+    # PR: one contiguous region with the three specialists
+    {
+        "dut": ["multi_dnn_variants"],
+        "network": ["vgg10"],
+        "board": ["RFSoC4x2"],
+        "synth_clk_period_ns": [5],
+        "instrumentation_avg_n": [64],
+        "experiments_config": ["../experiments/multi_dnn_snr.json"],
+        "auto_fifo_depths": [true],
+        "auto_fifo_strategy": ["force_minimal_fifos"],
+        "standalone_thresholds": [true],
+        "minimize_bit_width": [false],
+        "submodel_folding_config": ["models/multi_dnn/vgg10/variants/vgg10_fc_quarter_embedded.json"],
+
+        "mode": ["pr"],
+        "pr_layout": ["contiguous"],
+        "k": ["all"],
+        "variant_models": [["models/multi_dnn/vgg10/snr/spec_k3_low.onnx", "models/multi_dnn/vgg10/snr/spec_k3_mid.onnx", "models/multi_dnn/vgg10/snr/spec_k3_high.onnx"]],
+
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]]
+    },
+]

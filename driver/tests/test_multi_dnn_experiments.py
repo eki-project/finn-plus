@@ -925,3 +925,43 @@ def test_bandscan_experiment_config(drv, clock, tmp_path, monkeypatch, multidnn_
                 assert point["schedule"] == [[v, 2 * dwell_ms] for v in range(num_variants)]
     assert points["free_fixed_0"]["release_period_cycles"] == 0
     assert points["free_scan_20"]["release_period_cycles"] == 0
+
+
+@pytest.mark.parametrize(
+    ("multidnn_mode", "num_variants"),
+    [("SelectableWeights", 3), ("PartialReconfiguration", 3), ("Parallel", 1)],
+)
+def test_snr_experiment_config(drv, clock, tmp_path, monkeypatch, multidnn_mode, num_variants):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "ci" / "experiments" / "multi_dnn_snr.json"
+    if not path.is_file():
+        pytest.skip("not in a finn-plus checkout")
+    config = json.loads(path.read_text())
+    hw = FakeInstrumentation(
+        clock, num_variants=num_variants, sched_max=0 if num_variants == 1 else 64
+    )
+    hw.fps = 48828.0
+    ov = make_overlay(drv, hw, tmp_path, multidnn_mode=multidnn_mode)
+    if multidnn_mode == "PartialReconfiguration":
+        dfx = FakeDFX()
+        dfx.max_num_rm = num_variants
+        monkeypatch.setattr(
+            type(ov), "_setup_reconfiguration", lambda self, folder, prefix: (["sock_1"], dfx)
+        )
+    (function,) = config["experiments"][0]["functions"]
+    assert function["function_name"] == "experiment_schedule"
+    getattr(ov, function["function_name"])(**function["kwargs"], report_dir=str(tmp_path / "r"))
+    tag = {"SelectableWeights": "selectableweights", "PartialReconfiguration": "pr"}
+    report_name = f"report_{tag.get(multidnn_mode, 'parallel')}_schedule.json"
+    report = json.loads((tmp_path / "r" / report_name).read_text())
+    points = report["test"]
+    assert "idle" in report and len(points) == 9
+    for name, point in points.items():
+        assert not point["error"], name
+        if name.endswith(("_true", "_est")):
+            assert point["release_period_cycles"] == 204800
+            assert point["deadline_ms"] == 20
+            if num_variants > 1:
+                assert len(point["schedule"]) == 64
+    assert points["free_fixed_0"]["release_period_cycles"] == 0
