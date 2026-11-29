@@ -58,7 +58,13 @@ def points(data: Path) -> list[tuple[float, float, bool]]:
                 out.append((r["bitstream_bytes"], r["t_sw_ms"] * 1e-3, False))
     for r in read(data / "bandscan_runs.csv"):
         if r["bitstream_bytes"]:
-            out.append((r["bitstream_bytes"], r["t_sw_ms"] * 1e-3, False))
+            # free-running, a switch first drains the frames in flight (L0 - 1/fps0, a
+            # third of a millisecond at 1/48 parallelism): subtract it, as
+            # bandscan_model.reconfiguration_from_free_running does
+            drain = max(0.0, r["latency0_ms"] * 1e-3 - 1.0 / r["fps0"])
+            out.append(
+                (r["bitstream_bytes"], r["t_sw_ms"] * 1e-3 - drain, r.get("compressed") == "True")
+            )
     return out
 
 
@@ -77,7 +83,7 @@ def main(data: Path, out: Path) -> None:
     ax_a.plot(x[~comp], y[~comp], "o", color=style.BLACK, ms=8, label="uncompressed")
     ax_a.plot(x[comp], y[comp], "o", mfc="none", mec=style.BLACK, mew=1.8, ms=9, label="compressed")
     ax_a.annotate(
-        f"bytes / 800 MB/s\n{len(pts)} builds, all within {dev.max() * 100:.0f} %",
+        f"bytes / 800 MB/s\n{len(pts)} builds, all within {dev.max() * 100:.1f} %",
         (max(x) * 0.42, max(x) * 0.42 * 1e6 / ICAP * 1e3),
         xytext=(10, -30),
         textcoords="offset points",
