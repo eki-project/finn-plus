@@ -33,6 +33,7 @@ Usage: fig_bandscan.py <data dir> <output path prefix>
 import csv
 import numpy as np
 import sys
+from matplotlib.legend_handler import HandlerTuple
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
@@ -88,11 +89,14 @@ def baseline(run: dict) -> bool:
     return run["placement"] == "auto" and run["compressed"] == "False"
 
 
-def cost(runs: list[dict], out: Path) -> None:
-    """Draw LUTs and power at the real-time rate over K."""
+def cost(runs: list[dict], out: Path, power: bool = True) -> None:
+    """Draw LUTs over K, and with ``power`` the board power at the real-time rate."""
     quarter = [r for r in runs if r["folding"] == "quarter" and baseline(r)]
     by = {(r["mode"], int(r["K"])): r for r in quarter}
-    fig, (ax_l, ax_p) = style.figure(aspect=0.5, ncols=2, gridspec_kw={"width_ratios": [3, 2]})
+    if power:
+        fig, (ax_l, ax_p) = style.figure(aspect=0.5, ncols=2, gridspec_kw={"width_ratios": [3, 2]})
+    else:
+        fig, ax_l = style.figure(aspect=0.62)
     width = 0.26
     ks_meas, k_ext = (4, 8), 16
     xs = {4: 0, 8: 1, 16: 2}
@@ -170,65 +174,66 @@ def cost(runs: list[dict], out: Path) -> None:
     ax_l.set_ylabel("LUTs")
     ax_l.grid(axis="x", visible=False)
 
-    # power at the real-time rate (measured K only). Co-location runs all K classifiers on
-    # every frame (one input fork, no gating), so its power is an upper bound and drawn
-    # as an outline; the PR saving is given against weight switching, which like PR runs
-    # one classifier per frame.
-    for i, mode in enumerate(MODE_ORDER):
-        color = style.MODES[mode]["color"]
-        for k in ks_meas:
-            x = xs[k] + (i - 1) * width
-            if mode == "colocation":
-                ax_p.bar(
-                    x,
-                    by[(mode, k)]["p_rt_w"],
-                    width * 0.92,
-                    facecolor="white",
-                    edgecolor=color,
-                    hatch="..",
-                    lw=1.5,
-                )
-            else:
-                ax_p.bar(x, by[(mode, k)]["p_rt_w"], width * 0.92, color=color)
-    ax_p.annotate(
-        "all K\nbusy",
-        (xs[8] - width, by[("colocation", 8)]["p_rt_w"]),
-        xytext=(0, 4),
-        textcoords="offset points",
-        ha="center",
-        va="bottom",
-        fontsize=11,
-        color="#333333",
-        linespacing=0.95,
-    )
-    for k in ks_meas:
-        p_ws = by[("weight_switching", k)]["p_rt_w"]
-        p_pr = by[("partial_reconfiguration", k)]["p_rt_w"]
+    if power:
+        # power at the real-time rate (measured K only). Co-location runs all K classifiers on
+        # every frame (one input fork, no gating), so its power is an upper bound and drawn
+        # as an outline; the PR saving is given against weight switching, which like PR runs
+        # one classifier per frame.
+        for i, mode in enumerate(MODE_ORDER):
+            color = style.MODES[mode]["color"]
+            for k in ks_meas:
+                x = xs[k] + (i - 1) * width
+                if mode == "colocation":
+                    ax_p.bar(
+                        x,
+                        by[(mode, k)]["p_rt_w"],
+                        width * 0.92,
+                        facecolor="white",
+                        edgecolor=color,
+                        hatch="..",
+                        lw=1.5,
+                    )
+                else:
+                    ax_p.bar(x, by[(mode, k)]["p_rt_w"], width * 0.92, color=color)
         ax_p.annotate(
-            f"\N{MINUS SIGN}{(1 - p_pr / p_ws) * 100:.0f} %",
-            (xs[k] + width, p_pr),
+            "all K\nbusy",
+            (xs[8] - width, by[("colocation", 8)]["p_rt_w"]),
             xytext=(0, 4),
             textcoords="offset points",
             ha="center",
             va="bottom",
-            fontsize=12,
-            fontweight="bold",
+            fontsize=11,
+            color="#333333",
+            linespacing=0.95,
         )
-    ax_p.text(
-        0.02,
-        0.98,
-        "PR vs. weight switching",
-        transform=ax_p.transAxes,
-        ha="left",
-        va="top",
-        fontsize=11,
-        color="#333333",
-    )
-    ax_p.set_xticks([0, 1], ["K = 4", "K = 8"])
-    ax_p.set_ylabel("Board power at 2000 frames/s (W)")
-    ax_p.set_ylim(0, 16)
-    ax_p.set_yticks([0, 2, 4, 6, 8, 10, 12, 14])
-    ax_p.grid(axis="x", visible=False)
+        for k in ks_meas:
+            p_ws = by[("weight_switching", k)]["p_rt_w"]
+            p_pr = by[("partial_reconfiguration", k)]["p_rt_w"]
+            ax_p.annotate(
+                f"\N{MINUS SIGN}{(1 - p_pr / p_ws) * 100:.0f} %",
+                (xs[k] + width, p_pr),
+                xytext=(0, 4),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=12,
+                fontweight="bold",
+            )
+        ax_p.text(
+            0.02,
+            0.98,
+            "PR vs. weight switching",
+            transform=ax_p.transAxes,
+            ha="left",
+            va="top",
+            fontsize=11,
+            color="#333333",
+        )
+        ax_p.set_xticks([0, 1], ["K = 4", "K = 8"])
+        ax_p.set_ylabel("Board power at 2000 frames/s (W)")
+        ax_p.set_ylim(0, 16)
+        ax_p.set_yticks([0, 2, 4, 6, 8, 10, 12, 14])
+        ax_p.grid(axis="x", visible=False)
 
     handles = [Patch(color=style.MODES[m]["color"], label=LABELS[m]) for m in MODE_ORDER]
     handles.append(
@@ -531,15 +536,16 @@ def peak(runs: list[dict], out: Path) -> None:
 
     With frames arriving as fast as the accelerator processes them (fps0) there is no
     spare capacity to work off a backlog, so the frames that arrive while PR reloads the
-    region are dropped: PR classifies 1 - t_sw / T of them, every classified frame waits
-    one frame. The PR lines take t_sw from the partial bitstream size (bytes / 800 MB/s)
-    plus the pipeline drain (L0 - 1/fps0, the region is busy when a band changes), not
-    from a throughput measurement; the markers are measured free-running scans with 20
-    frames per band (frames always waiting), which run at the same peak rate.
+    region are dropped: PR classifies 1 - t_sw / T of them, and every classified frame
+    waits one frame. t_sw comes from the partial bitstream size (bytes / 800 MB/s) plus
+    the pipeline drain (L0 - 1/fps0, the region is busy when a band changes); free-running
+    scans with 20 frames per band (frames always waiting) lie on these lines. Weight
+    switching and co-location classify every frame: one line in both colours.
     """
     fig, ax = style.figure(aspect=0.62)
-    dense = np.geomspace(0.3, 200, 300)
-    for folding, placement, color, marker, ls, size, label in DWELL_SERIES[:2]:
+    dense = np.geomspace(2, 200, 300)
+    marks = (20, 100)
+    for folding, placement, color, marker, ls, _size, label in DWELL_SERIES[:2]:
         run = next(
             r
             for r in runs
@@ -548,77 +554,48 @@ def peak(runs: list[dict], out: Path) -> None:
             and r["placement"] == placement
             and r["K"] == 8
         )
-        fps0 = run["fps0"]
-        drain = max(0.0, run["latency0_ms"] * 1e-3 - 1.0 / fps0)
+        drain = max(0.0, run["latency0_ms"] * 1e-3 - 1.0 / run["fps0"])
         t_sw = run["bitstream_bytes"] / ICAP_BYTES_PER_S + drain
-        share = np.clip(1 - t_sw / (dense * 1e-3), 0, 1) * 100
         ax.plot(
             dense,
-            share,
+            np.clip(1 - t_sw / (dense * 1e-3), 0, 1) * 100,
             ls,
             color=color,
             lw=2.5,
-            label=rf"{label.replace(' 1/4,', ',')}: $t_{{sw}}$ {t_sw * 1e3:.1f} ms "
-            rf"({run['bitstream_bytes'] / 1e6:.1f} MB)",
+            label=rf"{label.replace(' 1/4,', ',')}: $t_{{sw}}$ {t_sw * 1e3:.1f} ms",
         )
-        dwell_ms = 1e3 / run["scan20_switches_per_s"]
-        ax.plot(
-            dwell_ms,
-            run["scan20_fps"] / fps0 * 100,
-            marker,
-            color=color,
-            ms=size,
-            mec="white",
-            mew=1.5,
-            zorder=4,
-        )
-        for t in (20, 100):
+        shares = [(1 - t_sw / (t * 1e-3)) * 100 for t in marks]
+        ax.plot(marks, shares, marker, color=color, ms=8, mec="white", mew=1, zorder=4)
+        for t, share in zip(marks, shares, strict=True):
             ax.annotate(
-                f"{(1 - t_sw / (t * 1e-3)) * 100:.0f} %",
-                (t, (1 - t_sw / (t * 1e-3)) * 100),
-                xytext=(0, -14 if placement == "auto" else 8),
+                f"{share:.0f} %",
+                (t, share),
+                xytext=(8, -12) if placement == "auto" else (-8, 8),
                 textcoords="offset points",
-                ha="center",
+                ha="left" if placement == "auto" else "right",
                 va="top" if placement == "auto" else "bottom",
                 fontsize=12,
                 color="#333333",
             )
-    ws = next(
-        r
-        for r in runs
-        if r["mode"] == "weight_switching" and r["K"] == 8 and r["folding"] == "quarter"
-    )
-    ax.plot(
-        1e3 / ws["scan20_switches_per_s"],
-        ws["scan20_fps"] / ws["fps0"] * 100,
-        "s",
-        color=style.MODES["weight_switching"]["color"],
-        ms=11,
-        zorder=5,
-        label="Weight switching (measured, 20 frames per band)",
-    )
-    ax.axhline(
-        100,
-        color=style.MODES["colocation"]["color"],
-        lw=1.5,
-        zorder=1,
-        label="Co-location (no switching)",
-    )
-    ax.text(
-        0.03,
-        0.55,
-        "input at the peak rate (48.7 k frames/s):\nframes arriving during a switch\n"
-        "are dropped, every classified frame\nwaits one frame (0.05 ms)",
-        transform=ax.transAxes,
+    # weight switching and co-location coincide at 100 %: black line, blue dashes on top
+    c_co = style.MODES["colocation"]["color"]
+    c_ws = style.MODES["weight_switching"]["color"]
+    (co_line,) = ax.plot([2, 200], [100, 100], "-", color=c_co, lw=3, zorder=2)
+    (ws_line,) = ax.plot([2, 200], [100, 100], color=c_ws, lw=3, dashes=(4, 4), zorder=3)
+    ax.annotate(
+        "weight switching and co-location: every frame",
+        (2.2, 100),
+        xytext=(0, -8),
+        textcoords="offset points",
         ha="left",
-        va="center",
+        va="top",
         fontsize=12,
         color="#333333",
     )
     ax.set_xscale("log")
-    ax.set_xlim(0.3, 200)
+    ax.set_xlim(2, 200)
     ax.set_ylim(0, 108)
-    ax.xaxis.set_major_locator(FixedLocator([0.5, 1, 2, 5, 10, 20, 50, 100]))
+    ax.xaxis.set_major_locator(FixedLocator([2, 5, 10, 20, 50, 100, 200]))
     ax.xaxis.set_minor_locator(NullLocator())
     ax.xaxis.set_major_formatter(FuncFormatter(ms))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g} %"))
@@ -630,32 +607,20 @@ def peak(runs: list[dict], out: Path) -> None:
         return 1e3 / np.maximum(np.asarray(v, dtype=float), 1e-9)
 
     top = ax.secondary_xaxis("top", functions=(inverse, inverse))
-    top.xaxis.set_major_locator(FixedLocator([10, 20, 50, 100, 200, 500, 1000, 2000]))
+    top.xaxis.set_major_locator(FixedLocator([5, 10, 20, 50, 100, 200, 500]))
     top.xaxis.set_minor_locator(NullLocator())
     top.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
     top.set_xlabel("Band switches per second")
-    handles, _labels = ax.get_legend_handles_labels()
-    handles.append(
-        Line2D(
-            [],
-            [],
-            color=style.GREY,
-            marker="o",
-            lw=0,
-            ms=10,
-            label="markers: measured free-running scans, 20 frames per band",
-        )
-    )
-    handles.append(Line2D([], [], color=style.GREY, lw=2.5, label="lines: from bitstream size"))
-    fig.legend(
-        handles=handles,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.0),
-        ncol=2,
-        frameon=False,
+    handles, labels = ax.get_legend_handles_labels()
+    handles.append((co_line, ws_line))
+    labels.append("Weight switching and co-location")
+    ax.legend(
+        handles,
+        labels,
+        handler_map={tuple: HandlerTuple(ndivide=1)},
+        loc="lower right",
         fontsize=12,
-        columnspacing=1.2,
-        handletextpad=0.4,
+        framealpha=0.95,
     )
     style.save(fig, out)
 
@@ -664,7 +629,8 @@ def main(data: Path, out: Path) -> None:
     """Draw both figures."""
     runs = read(data / "bandscan_runs.csv")
     points = read(data / "bandscan_points.csv")
-    cost(runs, out.with_name(out.name + "_cost"))
+    cost(runs, out.with_name(out.name + "_cost"), power=False)
+    cost(runs, out.with_name(out.name + "_cost_power"))
     dwell(runs, points, out.with_name(out.name + "_dwell"))
     # only the designs that reach their nominal throughput (the folded 1/48 design
     # runs at 2.7 k instead of 4.1 k frames/s)
