@@ -522,6 +522,144 @@ def load(runs: list[dict], points: list[dict], out: Path) -> None:
     style.save(fig, out)
 
 
+#: ICAP bandwidth (32 bit at 200 MHz) in bytes/s
+ICAP_BYTES_PER_S = 800e6
+
+
+def peak(runs: list[dict], out: Path) -> None:
+    """Draw the share of frames classified over the dwell time with input at the peak rate.
+
+    With frames arriving as fast as the accelerator processes them (fps0) there is no
+    spare capacity to work off a backlog, so the frames that arrive while PR reloads the
+    region are dropped: PR classifies 1 - t_sw / T of them, every classified frame waits
+    one frame. The PR lines take t_sw from the partial bitstream size (bytes / 800 MB/s)
+    plus the pipeline drain (L0 - 1/fps0, the region is busy when a band changes), not
+    from a throughput measurement; the markers are measured free-running scans with 20
+    frames per band (frames always waiting), which run at the same peak rate.
+    """
+    fig, ax = style.figure(aspect=0.62)
+    dense = np.geomspace(0.3, 200, 300)
+    for folding, placement, color, marker, ls, size, label in DWELL_SERIES[:2]:
+        run = next(
+            r
+            for r in runs
+            if r["mode"] == "partial_reconfiguration"
+            and r["folding"] == folding
+            and r["placement"] == placement
+            and r["K"] == 8
+        )
+        fps0 = run["fps0"]
+        drain = max(0.0, run["latency0_ms"] * 1e-3 - 1.0 / fps0)
+        t_sw = run["bitstream_bytes"] / ICAP_BYTES_PER_S + drain
+        share = np.clip(1 - t_sw / (dense * 1e-3), 0, 1) * 100
+        ax.plot(
+            dense,
+            share,
+            ls,
+            color=color,
+            lw=2.5,
+            label=rf"{label.replace(' 1/4,', ',')}: $t_{{sw}}$ {t_sw * 1e3:.1f} ms "
+            rf"({run['bitstream_bytes'] / 1e6:.1f} MB)",
+        )
+        dwell_ms = 1e3 / run["scan20_switches_per_s"]
+        ax.plot(
+            dwell_ms,
+            run["scan20_fps"] / fps0 * 100,
+            marker,
+            color=color,
+            ms=size,
+            mec="white",
+            mew=1.5,
+            zorder=4,
+        )
+        for t in (20, 100):
+            ax.annotate(
+                f"{(1 - t_sw / (t * 1e-3)) * 100:.0f} %",
+                (t, (1 - t_sw / (t * 1e-3)) * 100),
+                xytext=(0, -14 if placement == "auto" else 8),
+                textcoords="offset points",
+                ha="center",
+                va="top" if placement == "auto" else "bottom",
+                fontsize=12,
+                color="#333333",
+            )
+    ws = next(
+        r
+        for r in runs
+        if r["mode"] == "weight_switching" and r["K"] == 8 and r["folding"] == "quarter"
+    )
+    ax.plot(
+        1e3 / ws["scan20_switches_per_s"],
+        ws["scan20_fps"] / ws["fps0"] * 100,
+        "s",
+        color=style.MODES["weight_switching"]["color"],
+        ms=11,
+        zorder=5,
+        label="Weight switching (measured, 20 frames per band)",
+    )
+    ax.axhline(
+        100,
+        color=style.MODES["colocation"]["color"],
+        lw=1.5,
+        zorder=1,
+        label="Co-location (no switching)",
+    )
+    ax.text(
+        0.03,
+        0.55,
+        "input at the peak rate (48.7 k frames/s):\nframes arriving during a switch\n"
+        "are dropped, every classified frame\nwaits one frame (0.05 ms)",
+        transform=ax.transAxes,
+        ha="left",
+        va="center",
+        fontsize=12,
+        color="#333333",
+    )
+    ax.set_xscale("log")
+    ax.set_xlim(0.3, 200)
+    ax.set_ylim(0, 108)
+    ax.xaxis.set_major_locator(FixedLocator([0.5, 1, 2, 5, 10, 20, 50, 100]))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.xaxis.set_major_formatter(FuncFormatter(ms))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g} %"))
+    ax.set_xlabel("Dwell time per band T")
+    ax.set_ylabel("Input frames classified")
+
+    def inverse(v: np.ndarray) -> np.ndarray:
+        """Convert between ms and Hz (1000 / v), safe at 0."""
+        return 1e3 / np.maximum(np.asarray(v, dtype=float), 1e-9)
+
+    top = ax.secondary_xaxis("top", functions=(inverse, inverse))
+    top.xaxis.set_major_locator(FixedLocator([10, 20, 50, 100, 200, 500, 1000, 2000]))
+    top.xaxis.set_minor_locator(NullLocator())
+    top.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+    top.set_xlabel("Band switches per second")
+    handles, _labels = ax.get_legend_handles_labels()
+    handles.append(
+        Line2D(
+            [],
+            [],
+            color=style.GREY,
+            marker="o",
+            lw=0,
+            ms=10,
+            label="markers: measured free-running scans, 20 frames per band",
+        )
+    )
+    handles.append(Line2D([], [], color=style.GREY, lw=2.5, label="lines: from bitstream size"))
+    fig.legend(
+        handles=handles,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.0),
+        ncol=2,
+        frameon=False,
+        fontsize=12,
+        columnspacing=1.2,
+        handletextpad=0.4,
+    )
+    style.save(fig, out)
+
+
 def main(data: Path, out: Path) -> None:
     """Draw both figures."""
     runs = read(data / "bandscan_runs.csv")
@@ -534,6 +672,7 @@ def main(data: Path, out: Path) -> None:
     dwell(runs, points, out.with_name(out.name + "_dwell_quarter"), quarter)
     dwell(runs, points, out.with_name(out.name + "_dwell_quarter_mean"), quarter, mean=True)
     load(runs, points, out.with_name(out.name + "_load"))
+    peak(runs, out.with_name(out.name + "_peak"))
 
 
 if __name__ == "__main__":
