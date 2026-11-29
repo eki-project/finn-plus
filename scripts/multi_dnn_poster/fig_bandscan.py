@@ -257,10 +257,11 @@ DWELL_SERIES = (
 def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL_SERIES) -> None:
     """Draw the worst-case latency over the dwell time, measured and modelled."""
     fig, ax = style.figure(aspect=0.78)
-    c_pr = style.MODES["partial_reconfiguration"]["color"]
     c_ws = style.MODES["weight_switching"]["color"]
     c_co = style.MODES["colocation"]["color"]
     dense = np.geomspace(1.5, 150, 70)
+    # with a single folding the parallelism is the same for every series: leave it out
+    single = len({s[0] for s in series}) == 1
 
     # PR, K = 8 (K = 4 gives identical points: same region, same bitstream size)
     for folding, placement, color, marker, ls, size, label in series:
@@ -292,7 +293,8 @@ def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL
             ms=size,
             mec="white",
             mew=1.5,
-            label=rf"{label}: $t_{{sw}}$ {t_sw * 1e3:.1f} ms, $T_{{min}}$ {t_min:.0f} ms",
+            label=rf"{label.replace(' 1/4,', ',') if single else label}: "
+            rf"$t_{{sw}}$ {t_sw * 1e3:.1f} ms, $T_{{min}}$ {t_min:.0f} ms",
             zorder=4,
         )
 
@@ -318,7 +320,7 @@ def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL
             ms=12 if mode == "colocation" else 8,
             mew=1.8,
             lw=1.6,
-            label=f"{style.MODES[mode]['label']} 1/4: no stall",
+            label=f"{style.MODES[mode]['label']}{'' if single else ' 1/4'}: no stall",
         )
     ax.annotate(
         f"one frame = {pts[0]['max_latency_ms']:.2f} ms",
