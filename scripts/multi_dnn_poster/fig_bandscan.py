@@ -170,27 +170,64 @@ def cost(runs: list[dict], out: Path) -> None:
     ax_l.set_ylabel("LUTs")
     ax_l.grid(axis="x", visible=False)
 
-    # power at the real-time rate (measured K only)
+    # power at the real-time rate (measured K only). Co-location runs all K classifiers on
+    # every frame (one input fork, no gating), so its power is an upper bound and drawn
+    # as an outline; the PR saving is given against weight switching, which like PR runs
+    # one classifier per frame.
     for i, mode in enumerate(MODE_ORDER):
         color = style.MODES[mode]["color"]
         for k in ks_meas:
             x = xs[k] + (i - 1) * width
-            ax_p.bar(x, by[(mode, k)]["p_rt_w"], width * 0.92, color=color)
-    p_co, p_pr = by[("colocation", 8)]["p_rt_w"], by[("partial_reconfiguration", 8)]["p_rt_w"]
+            if mode == "colocation":
+                ax_p.bar(
+                    x,
+                    by[(mode, k)]["p_rt_w"],
+                    width * 0.92,
+                    facecolor="white",
+                    edgecolor=color,
+                    hatch="..",
+                    lw=1.5,
+                )
+            else:
+                ax_p.bar(x, by[(mode, k)]["p_rt_w"], width * 0.92, color=color)
     ax_p.annotate(
-        f"\N{MINUS SIGN}{(1 - p_pr / p_co) * 100:.0f} %",
-        (xs[8] + width, p_pr),
+        "all K\nbusy",
+        (xs[8] - width, by[("colocation", 8)]["p_rt_w"]),
         xytext=(0, 4),
         textcoords="offset points",
         ha="center",
         va="bottom",
-        fontsize=12,
-        fontweight="bold",
+        fontsize=11,
+        color="#333333",
         linespacing=0.95,
+    )
+    for k in ks_meas:
+        p_ws = by[("weight_switching", k)]["p_rt_w"]
+        p_pr = by[("partial_reconfiguration", k)]["p_rt_w"]
+        ax_p.annotate(
+            f"\N{MINUS SIGN}{(1 - p_pr / p_ws) * 100:.0f} %",
+            (xs[k] + width, p_pr),
+            xytext=(0, 4),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=12,
+            fontweight="bold",
+        )
+    ax_p.text(
+        0.02,
+        0.98,
+        "PR vs. weight switching",
+        transform=ax_p.transAxes,
+        ha="left",
+        va="top",
+        fontsize=11,
+        color="#333333",
     )
     ax_p.set_xticks([0, 1], ["K = 4", "K = 8"])
     ax_p.set_ylabel("Board power at 2000 frames/s (W)")
-    ax_p.set_ylim(0, 14)
+    ax_p.set_ylim(0, 16)
+    ax_p.set_yticks([0, 2, 4, 6, 8, 10, 12, 14])
     ax_p.grid(axis="x", visible=False)
 
     handles = [Patch(color=style.MODES[m]["color"], label=LABELS[m]) for m in MODE_ORDER]
@@ -209,7 +246,15 @@ def cost(runs: list[dict], out: Path) -> None:
     style.save(fig, out)
 
 
-def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
+#: PR designs of the dwell figure: folding, placement, colour, marker, line, size, label
+DWELL_SERIES = (
+    ("quarter", "auto", style.ORANGE, "D", "-", 14, "PR 1/4, auto floorplan"),
+    ("quarter", "pinned", style.VERMILLION, "o", "--", 11, "PR 1/4, pinned + compr."),
+    ("fortyeighth", "pinned", style.PURPLE, "^", ":", 12, "PR 1/48, pinned + compr."),
+)
+
+
+def dwell(runs: list[dict], points: list[dict], out: Path, series: tuple = DWELL_SERIES) -> None:
     """Draw the worst-case latency over the dwell time, measured and modelled."""
     fig, ax = style.figure(aspect=0.78)
     c_pr = style.MODES["partial_reconfiguration"]["color"]
@@ -218,11 +263,6 @@ def dwell(runs: list[dict], points: list[dict], out: Path) -> None:
     dense = np.geomspace(1.5, 150, 70)
 
     # PR, K = 8 (K = 4 gives identical points: same region, same bitstream size)
-    series = (
-        ("quarter", "auto", c_pr, "D", "-", 14, "PR 1/4, auto floorplan"),
-        ("quarter", "pinned", style.VERMILLION, "o", "--", 11, "PR 1/4, pinned + compr."),
-        ("fortyeighth", "pinned", style.PURPLE, "^", ":", 12, "PR 1/48, pinned + compr."),
-    )
     for folding, placement, color, marker, ls, size, label in series:
         run = next(
             r
@@ -342,6 +382,10 @@ def main(data: Path, out: Path) -> None:
     points = read(data / "bandscan_points.csv")
     cost(runs, out.with_name(out.name + "_cost"))
     dwell(runs, points, out.with_name(out.name + "_dwell"))
+    # only the designs that reach their nominal throughput (the folded 1/48 design
+    # runs at 2.7 k instead of 4.1 k frames/s)
+    quarter = tuple(s for s in DWELL_SERIES if s[0] == "quarter")
+    dwell(runs, points, out.with_name(out.name + "_dwell_quarter"), quarter)
 
 
 if __name__ == "__main__":
