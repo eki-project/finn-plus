@@ -1,0 +1,42 @@
+params:
+  dut: multi_dnn_variants
+  network: tfc-w1a1
+  network_b: tfc-w2a2
+  board: RFSoC4x2
+  synth_clk_period_ns: 5
+  instrumentation_avg_n: 64
+  experiments_config: /dev/shm/ci/cfg/../experiments/multi_dnn.json
+  auto_fifo_depths: true
+  auto_fifo_strategy: force_minimal_fifos
+  standalone_thresholds: true
+  submodel_folding_config: models/bnn-pynq/tfc-w1a2_unrolled_hls_embedded_folding_config.json
+  mode: colocation
+  shared_input: true
+  enable_da_mvau: false
+  generate_outputs:
+  - estimate_reports
+  - bitfile
+  - pynq_driver
+  - deployment_package
+  shell_flow_type: vivado_zynq
+metadata:
+  tool_version: '2024.2'
+dut_info:
+  network: tfc-w1a1
+  num_stages: 4
+  network_b: tfc-w2a2
+  variant_b: network
+  submodel_folding_config: models/bnn-pynq/tfc-w1a2_unrolled_hls_embedded_folding_config.json
+  mode: colocation
+  common_prefix_nodes: 0
+  common_suffix_nodes: 0
+  nodes_A: 9
+  nodes_B: 9
+  weight_bits_A: 59008
+  weight_bits_B: 118016
+  on_chip_weight_bits: 177024
+  max_weight_stream_bits: 100352
+  fork_pe: 784
+  fork_channels: 784
+  shared_input: true
+  fork_after_nodes: 0
