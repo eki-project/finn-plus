@@ -53,7 +53,7 @@ CI scripts run outside the FINN environment (`ci/qor/*.py` add `src/` to `sys.pa
 
 | Operator (`dut`) | Node types | Microbenchmark DUT | Notes |
 |---|---|---|---|
-| `mvau` | `MVAU_hls`, `MVAU_rtl` | `dut/mvau.py` | folding via `sf`/`nf` (-1 = max), weight sparsity options |
+| `mvau` | `MVAU_hls`, `MVAU_rtl` | `dut/mvau.py` | folding via `sf`/`nf` (-1 = max), weight sparsity options. The distributed-arithmetic core (`MVAU_rtl` with `mem_mode: internal_embedded`, fully unrolled) can be built by grid configs (`ci/cfg/microbenchmark_da*.yml`) but is neither sampled nor in the database, so builds keep its analytical estimate (`uncovered_variant` in the analysis module) |
 | `thresholding` | `Thresholding_hls`, `Thresholding_rtl` | `dut/thresholding.py` | `mem_mode`/`ram_style` hls only, depth triggers rtl only |
 | `swg` | `ConvolutionInputGenerator_rtl` | `dut/swg.py` | default and parallel-window implementation, 1D and 2D |
 | `vvau` | `VVAU_hls`, `VVAU_rtl` | `dut/vvau.py` | RTL variant requires a Versal part (not measurable on the RFSoC CI boards) |
@@ -96,6 +96,10 @@ Versal-only backends or two-stream elementwise operations.
 
 - Every DUT is a `MicrobenchDUT` subclass with a pure `validate(params)` (also used by the
   random sampler), a declarative `param_space()` and `make_model(params, part)`.
+  `validate()` says what can be built; a DUT can additionally narrow what the sampler draws
+  with `sampling_constraint(params)` (the MVAU keeps the weight tile of sampled HLS
+  configurations within the HLS integer width for every memory mode, the bound the database
+  was sampled under, while grid configs may build larger embedded tiles).
 - New operators take the folding directly as `pe`/`simd` (the MVAU keeps `sf`/`nf` for
   compatibility with the existing database).
 - Parameters that do not apply to the selected backend/variant must be `null` (strings) or
@@ -108,7 +112,9 @@ Versal-only backends or two-stream elementwise operations.
   (unexpectedly inserted) nodes under `synth/resources_extra/`.
 - Stream widths are limited to 1024 bits by the instrumentation shell, and the padded output
   word must be a multiple of the number of elements it carries (its checksum slices words
-  into equal subwords), see `output_words_ok`.
+  into equal subwords), see `output_words_ok`. Both only apply to runs that are built into a
+  bitfile (`uses_instrumentation`): a grid run whose `generate_outputs` stops at
+  out-of-context synthesis is not wrapped in the shell.
 - Frames are limited to `MAX_FRAME_CYCLES` (2^22) expected cycles; resources and power do not
   depend on the loop bound.
 - Every external tool call of a microbenchmark build (Vitis HLS, Vivado) is limited to
@@ -143,7 +149,8 @@ Versal-only backends or two-stream elementwise operations.
   job logs at 4 MB, which the full output of 1800 packages exceeds).
 - Microbenchmarks run no RTL simulation and no Vivado power estimation (both simulated whole
   frames for hours per build): the build steps are codegen, IP generation, stitched IP,
-  out-of-context synthesis, bitfile, driver and deployment package.
+  out-of-context synthesis, bitfile, driver and deployment package. A grid run that lists
+  `rtlsim_performance` in `generate_outputs` gets the performance simulation back.
 - All microbenchmarks are synthesized for and run at 200 MHz (`synth_clk_period_ns: 5`, a
   fixed parameter of every sampled run and of the smoke config). The shell's clocking wizard
   follows this value, so the board runs at the synthesized frequency. The clock period is a
@@ -260,7 +267,12 @@ The expansion is deterministic per seed; on the cluster the first SLURM array ta
 its expansion in the exchange directory and the others follow it. `sampling_stats.json`
 (build artifact) reports attempts and rejection reasons. Locally: `finn bench --sample mvau:20`.
 In CI, launch the manual bench pipeline with `MANUAL_CFG_PATH=microbenchmark_sample_<dut>`;
-`SAMPLE_COUNT` / `SAMPLE_SEED` override the config. Sampled runs are new by construction, so
+`SAMPLE_COUNT` / `SAMPLE_SEED` override the config. Every push to `dev` runs
+`microbenchmark_sample_all` with 20 samples per operator automatically (`Bench (Extended)`):
+the seed is the pipeline id and existing configurations are skipped, so each run exercises
+the flow end to end on new configurations and adds them to the database. The fixed grids
+(`microbenchmark_basic`, `microbenchmark_da`, `microbenchmark_da_baseline`) are started by
+hand with `MANUAL_CFG_PATH=<config name>`. Sampled runs are new by construction, so
 the result collection does not require a reference experiment for them. Microbenchmarks
 run without DVC experiment tracking altogether (`store_results_in_dvc_experiment: false` in
 `sample_defaults()` and in `microbenchmark_basic.yml`): the database on the share is the
@@ -268,7 +280,10 @@ only input of the model fitting, the per-run experiments of the regression flow 
 git commit per run plus a push of all of them, and the collection job skips the DVC pull,
 the experiment fetch and the push for microbenchmark configs. Consequently there is no
 `ci_known_good` reference comparison for microbenchmarks; the smoke config checks that
-the flow builds and measures, the database tells whether the numbers moved.
+the flow builds and measures, the database tells whether the numbers moved. The
+distributed-arithmetic grids are the exception in how they store results: they stay out of
+the database (`store_results_in_dvc_data: false`) and keep their DVC experiments, which the
+collector compares without enforcing anything (`collect.py --no-enforce-comparison`).
 Microbenchmark samples also set `save_local_artifacts: on_failure`: a bench run normally copies
 its complete build output and a zip of the FINN tmp dir into the local artifact directory of
 the pipeline (about 180 files and 100 MB per microbenchmark run, nothing downstream reads

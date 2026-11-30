@@ -172,7 +172,12 @@ Result Collection:
     # pulling models seems to be needed for dvclive to save experiments, even though they are not used or modified
     # All network operations are retried with backoff (ci/retry.sh) to ride out transient errors
     - |
+      # The distributed-arithmetic grids are the exception among the microbenchmarks: they
+      # stay out of the database (store_results_in_dvc_data: false) and keep their results as
+      # DVC experiments. No microbenchmark has a known-good reference to be held against, so
+      # their comparison is informational only.
       case "$BENCH_CFG:$MANUAL_CFG_PATH" in
+        *microbenchmark_da*) DVC_EXPERIMENTS=1; COLLECT_ARGS="--no-enforce-comparison" ;;
         *microbenchmark*) DVC_EXPERIMENTS=0; COLLECT_ARGS="--no-dvc-experiments" ;;
         *) DVC_EXPERIMENTS=1; COLLECT_ARGS="" ;;
       esac

@@ -882,7 +882,15 @@ if __name__ == "__main__":
         "--no-dvc-experiments",
         action="store_true",
         help="Save no DVC experiments (and compare nothing), whatever the runs' "
-        "store_results_in_dvc_experiment says; the CI passes it for microbenchmark configs",
+        "store_results_in_dvc_experiment says; the CI passes it for the microbenchmark "
+        "configs that feed the QoR database (sampling and smoke configs)",
+    )
+    parser.add_argument(
+        "--no-enforce-comparison",
+        action="store_true",
+        help="Compare against the reference experiments where they exist, but never fail on "
+        "a deviation or a missing reference; the CI passes it for microbenchmark grids that "
+        "keep their results as DVC experiments and have no known-good reference",
     )
     args = parser.parse_args()
 
@@ -931,7 +939,9 @@ if __name__ == "__main__":
         # Randomly sampled microbenchmark configurations are new by construction, so there is
         # no reference experiment they could be compared against.
         is_sampled = "sampling" in metadata_bench
-        enforce_comparison = run_kind == "standard" and not is_sampled
+        enforce_comparison = (
+            run_kind == "standard" and not is_sampled and not args.no_enforce_comparison
+        )
         print(
             "Run %d classified as '%s'%s (enforce_comparison=%s)"
             % (run_id, run_kind, ", randomly sampled" if is_sampled else "", enforce_comparison)

@@ -279,7 +279,13 @@ Bench (Extended):
     PARALLEL_JOBS: "8"
   parallel:
     matrix:
-      - BENCH_CFG: [microbenchmark_basic]
-      # distributed-arithmetic MVU vs HLS MVAU with embedded weights (calibration data
-      # for the DA resource estimate, see finn-rtllib/mvu_da/README.md)
-      - BENCH_CFG: [microbenchmark_da_baseline, microbenchmark_da]
+      # Small random sample of every operator microbenchmark: 20 new configurations per
+      # operator on every run (the seed is the pipeline id, configurations already in the
+      # database are skipped). It exercises the microbenchmark flow end to end and grows the
+      # QoR database. The fixed grids in ci/cfg (microbenchmark_basic, microbenchmark_da,
+      # microbenchmark_da_baseline) are not run automatically anymore; start them by hand
+      # with MANUAL_CFG_PATH=<config name>.
+      - BENCH_CFG: [microbenchmark_sample_all]
+        SAMPLE_COUNT: "20"
+        # 9 operators x 20 samples, about 8 runs per Slurm array task
+        PARALLEL_JOBS: "23"
