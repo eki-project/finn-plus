@@ -6,6 +6,7 @@ Run from the driver directory with: python -m pytest tests
 import pytest
 
 import itertools
+import numpy as np
 import random
 from finn_plus_driver.overlays.fifo_search import (
     BINARY_ORDERS,
@@ -487,6 +488,36 @@ def test_replayable_rule():
     assert not _replayable((3, 8), (1, 8), (3, 2), ident)
     assert _replayable((3, 8), (1, 8), (3, 2), floor)
     assert not _replayable((5, 8), (1, 8), (4, 2), floor)  # peak 4 == register 4: full
+
+
+def test_vectorised_replay_matches_the_scalar_rule():
+    """The search's array pass over the witnesses agrees with ``_replayable`` run by run."""
+    rng = random.Random(3)
+    n = 5
+    runs = [tuple(rng.randint(1, 12) for _ in range(n)) for _ in range(40)]
+    peaks = [tuple(rng.randint(1, d + 1) for d in run) for run in runs]
+    regs, pk = np.array(runs, dtype=np.int64), np.array(peaks, dtype=np.int64)
+    for _ in range(200):
+        hi = tuple(rng.randint(1, 12) for _ in range(n))
+        hi_c = np.array(hi, dtype=np.int64)
+        vec = ((regs == hi_c) | (pk < np.minimum(regs, hi_c))).all(axis=1)
+        for k, (run, p) in enumerate(zip(runs, peaks)):
+            assert bool(vec[k]) == _replayable(hi, run, p, tuple)
+
+
+def test_witness_window_bounds_the_witnesses_without_changing_the_optimum():
+    """A tiny witness window still gives the optimum; it only loses skips."""
+    oracle = MockOracle(3, [({0, 1}, 10), ({1, 2}, 9), ({0}, 2), ({1}, 2), ({2}, 2)])
+    widths = [8, 32, 16]
+    results = {}
+    for window in (1, 512):
+        ctx = make_context(oracle, widths, (8, 8, 8))
+        res = run_search("top_down_bnb", ctx, seed_strategy=None, witness_window=window)
+        assert res.optimal_proven and oracle.feasible(res.depths)
+        results[window] = res
+    assert results[1].cost == pytest.approx(results[512].cost)
+    skips = lambda r: r.extra["num_skipped_replay"] + r.extra["num_skipped_monotone"]
+    assert skips(results[1]) <= skips(results[512])
 
 
 def test_add_minimal_keeps_the_minimal_points():

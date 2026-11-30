@@ -165,6 +165,9 @@ class CapacityModel:
         )
         if len(self.styles) != len(self.padded_widths):
             raise ValueError("one ram_style per FIFO is required")
+        # the ladder is evaluated for every FIFO of every candidate configuration of a search,
+        # on the board's CPU: memoised per (FIFO, depth)
+        self._capacity: dict = {}
 
     @property
     def num_fifos(self) -> int:
@@ -172,8 +175,12 @@ class CapacityModel:
         return len(self.padded_widths)
 
     def capacity(self, i: int, depth: int) -> int:
-        """Capacity of FIFO ``i`` at a requested depth."""
-        return capacity(depth, self.padded_widths[i], self.styles[i])
+        """Capacity of FIFO ``i`` at a requested depth (memoised)."""
+        key = (i, depth)
+        value = self._capacity.get(key)
+        if value is None:
+            value = self._capacity[key] = capacity(depth, self.padded_widths[i], self.styles[i])
+        return value
 
     def plateau_top(self, i: int, depth: int) -> int:
         """Largest depth of FIFO ``i`` with the same capacity as ``depth``."""

@@ -23,6 +23,7 @@ simulation) is irrelevant here, so no PYNQ import must ever be added to this mod
 import bisect
 import heapq
 import math
+import numpy as np
 import random
 import time
 from dataclasses import dataclass, field
@@ -1234,6 +1235,7 @@ def search_top_down_bnb(
     infer_feasible: bool = True,
     feasible_floor: str = "peaks",
     verify_inferred: bool = False,
+    witness_window: int = 512,
     **_ignored,
 ) -> SearchResult:
     """Branch-and-bound over boxes ``[lo, hi]`` of depth vectors.
@@ -1268,7 +1270,10 @@ def search_top_down_bnb(
     measured one and enters the incumbent as inferred, so the confirmation at the end covers
     it; the inferred verdicts cannot produce a wrong proof. ``verify_inferred`` measures the
     skipped corners anyway and counts verdict and peak mismatches (``extra``), for a check on
-    hardware; the measured result is then used.
+    hardware; the measured result is then used. The witnesses of both rules are the
+    ``witness_window`` most recent ones (a replay almost always comes from an ancestor corner,
+    which the depth-first order measured shortly before; dropping older witnesses loses skips,
+    never correctness), compared with one vectorised pass per node.
     """
     if feasible_floor not in ("measured", "peaks"):
         raise ValueError(f"Unknown feasible_floor: {feasible_floor} (measured, peaks)")
@@ -1334,11 +1339,16 @@ def search_top_down_bnb(
     budget_exhausted = False
     abort_reason = None
 
-    # Witnesses of the skip rules: measured feasible runs with peaks (replay) and the minimal
-    # known feasible points (monotonicity): the measured start configuration, the seed if it
-    # was measured, every measured feasible corner and, with feasible_floor "peaks", their peaks
+    # Witnesses of the skip rules: measured feasible runs with peaks (replay; their configured
+    # registers and peaks as rows of two arrays) and the minimal known feasible points
+    # (monotonicity): the measured start configuration, the seed if it was measured, every
+    # measured feasible corner and, with feasible_floor "peaks", their peaks. Both sets keep
+    # the witness_window most recent entries.
     feasible_runs: List[LogEntry] = []
+    run_regs: List[Tuple[int, ...]] = []
+    run_peaks: List[Tuple[int, ...]] = []
     known_feasible: List[Tuple[int, ...]] = []
+    arrays: Dict[str, Optional[np.ndarray]] = {"regs": None, "peaks": None, "known": None}
     skipped_corners: List[Dict] = []
     num_skipped = {"replay": 0, "monotone": 0}
     verify_mismatches = {"verdict": 0, "peak": 0}
@@ -1351,9 +1361,18 @@ def search_top_down_bnb(
         """Record a measured feasible evaluation for the skip rules."""
         if entry.result.peak is not None:
             feasible_runs.append(entry)
+            regs = entry.result.configured
+            run_regs.append(tuple(regs) if regs is not None else configured(entry.depths))
+            run_peaks.append(tuple(int(p) for p in entry.result.peak))
+            if len(feasible_runs) > witness_window:
+                del feasible_runs[0], run_regs[0], run_peaks[0]
+            arrays["regs"] = arrays["peaks"] = None
             if feasible_floor == "peaks":
-                _add_minimal(known_feasible, tuple(int(p) for p in entry.result.peak))
+                _add_minimal(known_feasible, run_peaks[-1])
         _add_minimal(known_feasible, entry.depths)
+        if len(known_feasible) > witness_window:
+            del known_feasible[0]
+        arrays["known"] = None
 
     for witness_depths in (ctx.start_depths, tuple(seed.depths)):
         witness_entry = ctx.cache.get(witness_depths)
@@ -1361,12 +1380,27 @@ def search_top_down_bnb(
             witness(witness_entry)
 
     def infer(lo, hi):
-        """Rule and witness for a corner whose outcome is known, or None."""
-        for k, run in enumerate(feasible_runs):
-            if _replayable(hi, run.depths, run.result.peak, configured):
-                return "replay", k
-        if any(all(h >= f_e for h, f_e in zip(hi, f)) for f in known_feasible):
-            return "monotone", None
+        """Rule and witness for a corner whose outcome is known, or None.
+
+        The replay test of ``_replayable`` over all witness runs in one array pass: a run
+        replays ``hi`` when, for every FIFO, both apply the same configured register or the
+        run's peak stayed strictly below both registers. The most recent witness wins.
+        """
+        if feasible_runs:
+            if arrays["regs"] is None:
+                arrays["regs"] = np.array(run_regs, dtype=np.int64)
+                arrays["peaks"] = np.array(run_peaks, dtype=np.int64)
+            regs, peaks = arrays["regs"], arrays["peaks"]
+            hi_c = np.array(configured(hi), dtype=np.int64)
+            ok = ((regs == hi_c) | (peaks < np.minimum(regs, hi_c))).all(axis=1)
+            hits = np.flatnonzero(ok)
+            if hits.size:
+                return "replay", int(hits[-1])
+        if known_feasible:
+            if arrays["known"] is None:
+                arrays["known"] = np.array(known_feasible, dtype=np.int64)
+            if (arrays["known"] <= np.array(hi, dtype=np.int64)).all(axis=1).any():
+                return "monotone", None
         return None
 
     def open_bound():
@@ -1532,6 +1566,7 @@ def search_top_down_bnb(
             "box_exact": box_exact,
             "infer_feasible": infer_feasible,
             "feasible_floor": feasible_floor,
+            "witness_window": witness_window,
             "num_skipped_replay": num_skipped["replay"],
             "num_skipped_monotone": num_skipped["monotone"],
             "skipped_corners": skipped_corners,

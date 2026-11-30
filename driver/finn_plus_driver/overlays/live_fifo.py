@@ -52,6 +52,7 @@ STRATEGY_KWARGS = (
     "infer_feasible",
     "feasible_floor",
     "verify_inferred",
+    "witness_window",
 )
 
 
