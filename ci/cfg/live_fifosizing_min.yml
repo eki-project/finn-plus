@@ -1,8 +1,10 @@
 # Minimal live FIFO sizing matrix: every DUT of live_fifosizing.yml, measured with one binary
 # search variant and one branch-and-bound variant under both stop conditions (interval, both),
-# bits cost model (ci/experiments/fifosizing_min.json). Meant to validate changes of the
-# measurement path (oracle decision rules, virtual FIFO controller) at a fraction of the
-# default matrix; collect.py still picks the cheapest result for the follow-up build.
+# bits cost model, plus one branch-and-bound run (stop condition both) in verify mode, which
+# measures the corners the skip rules would infer and reports mismatches
+# (ci/experiments/fifosizing_min.json). Meant to validate changes of the measurement path
+# (oracle decision rules, virtual FIFO controller, search rules) at a fraction of the default
+# matrix; collect.py still picks the cheapest result for the follow-up build.
 [
     # KWS (MLP)
     {
