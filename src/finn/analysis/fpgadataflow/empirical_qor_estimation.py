@@ -75,6 +75,19 @@ def _zero_fraction(weights: np.ndarray) -> float:
     return round(float((weights == 0).sum()) / weights.size, 2)
 
 
+def uncovered_variant(node: NodeProto, inst: HWCustomOp) -> str | None:
+    """Reason why a node of a supported operator must not be estimated empirically, or None.
+
+    Catches implementation variants that share every categorical feature value with sampled
+    variants (so ``QoREstimator.covers`` passes) but are a different circuit: the
+    distributed-arithmetic core of ``MVAU_rtl`` with embedded weights is LUT-only, while
+    every sampled RTL MVAU is the DSP-based core with streamed weights.
+    """
+    if node.op_type == "MVAU_rtl" and inst.get_nodeattr("mem_mode") == "internal_embedded":
+        return "distributed-arithmetic MVAU is not covered by the microbenchmark database"
+    return None
+
+
 def node_features(
     model: ModelWrapper,
     node: NodeProto,
@@ -339,8 +352,13 @@ def node_feature_report(
         }
         if spec is not None:
             try:
-                row = node_features(model, node, getHWCustomOp(node), clk_period_ns)
-                entry["features"] = {c: _json_value(row[c].iloc[0]) for c in row.columns}
+                inst = getHWCustomOp(node)
+                reason = uncovered_variant(node, inst)
+                if reason is not None:
+                    entry["error"] = reason
+                else:
+                    row = node_features(model, node, inst, clk_period_ns)
+                    entry["features"] = {c: _json_value(row[c].iloc[0]) for c in row.columns}
             except Exception as e:  # one node must not lose the report
                 entry["error"] = str(e)
         report[node.name] = entry
@@ -368,7 +386,7 @@ def empirical_res_estimation(
         inst = getHWCustomOp(node)
         analytical = inst.node_res_estimation(fpgapart)
         estimates = {res: models.get(node.op_type, resource_target(res)) for res in RESOURCE_TYPES}
-        if not any(estimates.values()):
+        if not any(estimates.values()) or uncovered_variant(node, inst) is not None:
             res_dict[node.name] = analytical
             continue
         features = node_features(model, node, inst, clk_period_ns)
@@ -408,6 +426,10 @@ def empirical_power_estimation(
             res_dict[node.name] = {POWER_TARGET_COL: 0.0}
             continue
         inst = getHWCustomOp(node)
+        if uncovered_variant(node, inst) is not None:
+            unsupported.append(node.name)
+            res_dict[node.name] = {POWER_TARGET_COL: 0.0}
+            continue
         features = node_features(model, node, inst, clk_period_ns)
         if not est.covers(features):
             unsupported.append(node.name)

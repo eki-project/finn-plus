@@ -29,9 +29,21 @@ variables:
   # to re-run only Result Collection and the QoR jobs on that directory: no builds, no
   # measurements. Lets a fixed collector process 20 h of builds without repeating them.
   COLLECT_PIPELINE_ID: ""
+  MEASUREMENT_RUNNER_TAG:
+    description: "Runner tag of the board that runs the Measurement jobs"
+    value: "board"
 
 workflow:
   name: "bench_$BENCH_CFG"
+  rules:
+    # Multi-DNN experiments use dynamic partial reconfiguration, which needs the modified
+    # PYNQ image of the board behind the "rfsoc4x2" runner. The regular "board" runner(s)
+    # lack it. Manual launches carry the config name in MANUAL_CFG_PATH. A MEASUREMENT_RUNNER_TAG
+    # passed in by the parent pipeline takes precedence over this rule.
+    - if: $BENCH_CFG =~ /multi_dnn/ || $MANUAL_CFG_PATH =~ /multi_dnn/
+      variables:
+        MEASUREMENT_RUNNER_TAG: "rfsoc4x2"
+    - when: always
 
 FINN Build:
   id_tokens:
@@ -97,7 +109,7 @@ Measurement:
       aud: https://git.uni-paderborn.de
   stage: measure
   tags:
-    - board
+    - $MEASUREMENT_RUNNER_TAG
   rules:
     - if: $COLLECT_PIPELINE_ID != ""
       when: never
@@ -280,7 +292,7 @@ Measurement (Follow-up):
   needs:
     - job: FINN Build (Follow-up)
   tags:
-    - board
+    - $MEASUREMENT_RUNNER_TAG
   script:
     # (measure.py exits gracefully if no follow-up build artifacts exist)
     # Build power measurement driver (TODO: support other boards)

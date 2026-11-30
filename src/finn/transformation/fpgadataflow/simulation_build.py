@@ -18,6 +18,7 @@ from enum import Enum
 from jinja2 import Environment
 from onnx import NodeProto, TensorProto, ValueInfoProto
 from pathlib import Path
+from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.transformation.base import Transformation
 from qonnx.transformation.general import GiveReadableTensorNames, GiveUniqueNodeNames
@@ -33,7 +34,9 @@ from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
 from finn.transformation.fpgadataflow.insert_dwc import InsertDWC
 from finn.transformation.fpgadataflow.prepare_ip import PrepareIP
 from finn.transformation.fpgadataflow.specialize_layers import SpecializeLayers
+from finn.transformation.qonnx.give_unique_node_names_recursive import GiveUniqueNodeNamesRecursive
 from finn.util.basic import (
+    MAX_ALLOWED_AP_INT_W,
     getHWCustomOp,
     launch_process_helper,
     make_build_dir,
@@ -47,7 +50,6 @@ from finn.util.slurmutil import get_slurm_cpus, get_slurm_mem_workers, parse_hos
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
     from qonnx.core.datatype import BaseDataType
 
 
@@ -638,8 +640,10 @@ class SimulationBuilder:
                     params["rhs_style"] = "const"
                     params_changed = True
             if target_node.op_type.startswith("MVAU"):
-                params["mem_mode"] = "internal_decoupled"
-                params_changed = True
+                mem_mode = isolated_mvau_mem_mode(target_node.op_type, params)
+                if mem_mode != params.get("mem_mode"):
+                    params["mem_mode"] = mem_mode
+                    params_changed = True
         if "mlo_max_iter" in params:
             del params["mlo_max_iter"]
             params_changed = True
@@ -1366,19 +1370,62 @@ class SimulationBuilder:
         return self._build_simulations_parallel(with_live_display, functional_sim)
 
 
+def isolated_mvau_mem_mode(op_type: str, params: dict) -> str:
+    """Memory mode of an MVAU in its isolated simulation copy.
+
+    The weights are streamed (``internal_decoupled``) instead of embedded so that
+    the FIFO sizing does not pay for a constant-weight HLS synthesis, except when
+    that is impossible or pointless: the distributed-arithmetic RTL core only
+    exists with embedded weights and simulates exactly as in the full design, and
+    a fully unrolled HLS MVAU whose weight stream would exceed the ap_int width
+    limit can only be built with embedded weights.
+    """
+    mem_mode = params.get("mem_mode", "internal_decoupled")
+    if op_type == "MVAU_rtl" and mem_mode == "internal_embedded":
+        return mem_mode
+    if op_type == "MVAU_hls" and mem_mode == "internal_embedded":
+        weight_stream_bits = (
+            int(params.get("SIMD", 1))
+            * int(params.get("PE", 1))
+            * DataType[params["weightDataType"]].bitwidth()
+        )
+        if weight_stream_bits > MAX_ALLOWED_AP_INT_W:
+            return mem_mode
+    return "internal_decoupled"
+
+
 class BuildSimulation(Transformation):
     """Build a simulation of the given type for the model.
     Puts the model into a prepared state (changes the graph).
     If simulation binaries already exist, enter their directory and only re-compile."""
 
     def __init__(
-        self, fpgapart: str, clk_ns: float, functional_sim: bool, performance_sim: bool = False
+        self,
+        fpgapart: str,
+        clk_ns: float,
+        functional_sim: bool,
+        performance_sim: bool = False,
+        node_name_prefix: str | None = None,
     ) -> None:
-        """Create a new BuildSimulation transform."""
+        """Create a new BuildSimulation transform.
+
+        Args:
+            fpgapart: FPGA part to build for.
+            clk_ns: Clock period in ns.
+            functional_sim: Whether to build a functional simulation.
+            performance_sim: Whether to build a performance simulation.
+            node_name_prefix: Prefix of the node names the model must keep (as given to
+                GiveUniqueNodeNamesRecursive by the caller). The IPs generated here are
+                reused by the final build, so they must be generated under the final node
+                names: the bodies of a multi-DNN NodeContainer are named
+                <container>_body_<i>_<op>, and without the prefix every body's IPs would be
+                named alike and collide in the final Vivado project.
+        """
         self.functional_sim = functional_sim
         self.fpgapart = fpgapart
         self.clk_ns = clk_ns
         self.performance_sim = performance_sim
+        self.node_name_prefix = node_name_prefix
 
     def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
         """Build / compile the model. Modifies the model."""
@@ -1525,7 +1572,12 @@ class BuildSimulation(Transformation):
         log.info("[BuildSimulation] Specializing layers...")
         self.model = self.model.transform(SpecializeLayers(self.fpgapart))
         log.info("[BuildSimulation] Assigning unique and readable node and tensor names...")
-        self.model = self.model.transform(GiveUniqueNodeNames())
+        if self.node_name_prefix is None:
+            self.model = self.model.transform(GiveUniqueNodeNames())
+        else:
+            self.model = self.model.transform(
+                GiveUniqueNodeNamesRecursive(prefix=self.node_name_prefix)
+            )
         old_input_names = [i.name for i in self.model.graph.input]
         self.model = self.model.transform(GiveReadableTensorNames())
         # Restore the original input tensor names after GiveReadableTensorNames().

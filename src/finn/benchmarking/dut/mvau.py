@@ -21,6 +21,7 @@ import numpy as np
 from onnx import TensorProto, helper
 from qonnx.core.datatype import BaseDataType, DataType
 from qonnx.core.modelwrapper import ModelWrapper
+from qonnx.custom_op.registry import getCustomOp
 from qonnx.transformation.infer_datatypes import InferDataTypes
 from qonnx.util.basic import (
     calculate_matvec_accumulator_range,
@@ -35,8 +36,10 @@ from finn.benchmarking.dut.microbench_base import (
     output_words_ok,
     resolve_part,
     stream_width_ok,
+    uses_instrumentation,
 )
 from finn.benchmarking.param_space import Choice, Conditional, Divisor, Fixed, ParamSpace, Pow2Range
+from finn.custom_op.fpgadataflow.rtl.da_codegen import da_cost_estimate
 from finn.transformation.fpgadataflow.minimize_accumulator_width import MinimizeAccumulatorWidth
 from finn.transformation.fpgadataflow.minimize_weight_bit_width import MinimizeWeightBitWidth
 from finn.util.basic import MAX_ALLOWED_AP_INT_W, get_dsp_block, get_dsp_datapath_limits, is_versal
@@ -83,7 +86,8 @@ class bench_mvau(MicrobenchDUT):
         - Data types: BINARY, BIPOLAR, INT4, INT8, etc. for weights, inputs, and outputs
         - Sparsity: unstructured, structured (row/column), regular patterns
         - Folding: SIMD/PE parameters via the folding factors sf/nf (-1 = maximum)
-        - Backends: HLS (LUT-based) and RTL (DSP-based) implementations
+        - Backends: HLS (LUT-based) and RTL (DSP-based, or the LUT-only distributed-arithmetic
+          core for embedded weights) implementations
         - Memory modes: const, internal_embedded, internal_decoupled
         - Activation functions: configurable threshold-based quantization
     """
@@ -108,6 +112,8 @@ class bench_mvau(MicrobenchDUT):
         "mem_mode": "const, internal_embedded or internal_decoupled",
         "ram_style": "weight memory: auto, block, distributed or ultra",
         "ram_style_thr": "threshold memory: auto, distributed or block",
+        "da_hard_dc": "rtl + internal_embedded only: alkaid adder-depth constraint (default 2)",
+        "da_latency_cutoff": "rtl + internal_embedded only: alkaid pipelining cutoff (optional)",
     }
 
     @staticmethod
@@ -128,29 +134,45 @@ class bench_mvau(MicrobenchDUT):
         if backend == "rtl":
             if act is not None:
                 return "MVAU_rtl only supports standalone thresholds"
-            if params["mem_mode"] != "internal_decoupled":
-                return "MVAU_rtl only supports internal_decoupled mem_mode"
-            if not wdt.signed():
-                return "MVAU_rtl only supports signed weights"
-            dsp_block = get_dsp_block(resolve_part(params))
-            if dsp_block == "DSP48E1":
-                # DSP48E1 needs narrow-range weights, which random weights are not
-                return "MVAU_rtl on DSP48E1 requires narrow-range weights"
-            max_act, max_weight, _ = get_dsp_datapath_limits(dsp_block)
-            if not 2 <= idt.bitwidth() <= max_act:
-                return f"MVAU_rtl supports 2..{max_act} bit inputs on {dsp_block}"
-            if not 2 <= wdt.bitwidth() <= max_weight:
-                return f"MVAU_rtl supports 2..{max_weight} bit weights on {dsp_block}"
+            if params["mem_mode"] == "internal_embedded":
+                # distributed-arithmetic core: constant weights compiled into an adder
+                # graph, which only exists fully unrolled
+                if simd != mw or pe != mh:
+                    return "MVAU_rtl with embedded weights requires SIMD=MW, PE=MH"
+                if wdt == DataType["BIPOLAR"] and idt == DataType["BIPOLAR"]:
+                    return "MVAU_rtl with embedded weights does not support XNOR mode"
+            else:
+                # DSP-based core
+                if params["mem_mode"] != "internal_decoupled":
+                    return "MVAU_rtl supports internal_decoupled or internal_embedded mem_mode"
+                if not wdt.signed():
+                    return "MVAU_rtl only supports signed weights"
+                dsp_block = get_dsp_block(resolve_part(params))
+                if dsp_block == "DSP48E1":
+                    # DSP48E1 needs narrow-range weights, which random weights are not
+                    return "MVAU_rtl on DSP48E1 requires narrow-range weights"
+                max_act, max_weight, _ = get_dsp_datapath_limits(dsp_block)
+                if not 2 <= idt.bitwidth() <= max_act:
+                    return f"MVAU_rtl supports 2..{max_act} bit inputs on {dsp_block}"
+                if not 2 <= wdt.bitwidth() <= max_weight:
+                    return f"MVAU_rtl supports 2..{max_weight} bit weights on {dsp_block}"
         if backend == "hls" and (idt == DataType["BINARY"] or wdt == DataType["BINARY"]):
             # MVAU_hls raises "True binary (non-bipolar) inputs not yet supported"
             return "MVAU_hls does not support BINARY inputs or weights (use BIPOLAR)"
         if backend == "hls" and simd < mw / 1024:
             # asserted by MVAU_hls.defines() for ipgen: SIMD >= MW / 1024 (pipeline 158943 run 7)
             return "HLS MVAU requires SIMD >= MW / 1024"
-        if backend == "hls" and simd * pe * wdt.bitwidth() > MAX_ALLOWED_AP_INT_W:
-            # the HLS MVAU packs all PE weights of a tile into one ap_uint in every mem_mode
-            # (MVAU_hls.get_ap_int_max_w), limited by AP_INT_MAX_W
-            return f"HLS MVAU weight tile too wide (> {MAX_ALLOWED_AP_INT_W} bits)"
+        if backend == "hls" and simd * wdt.bitwidth() > MAX_ALLOWED_AP_INT_W:
+            # the HLS MVAU packs the SIMD weights of one PE into one ap_uint in every
+            # mem_mode (MVAU_hls.get_ap_int_max_w), limited by AP_INT_MAX_W
+            return f"HLS MVAU weight entry too wide (> {MAX_ALLOWED_AP_INT_W} bits)"
+        if (
+            backend == "hls"
+            and params["mem_mode"] == "internal_decoupled"
+            and simd * pe * wdt.bitwidth() > MAX_ALLOWED_AP_INT_W
+        ):
+            # streamed weights: the whole SIMD x PE tile travels in one ap_uint
+            return f"HLS MVAU weight stream too wide (> {MAX_ALLOWED_AP_INT_W} bits)"
         if params["ram_style"] == "ultra" and not is_versal(resolve_part(params)):
             # URAM weight memories need runtime-writeable weights outside Versal (asserted in
             # MVAU.generate_hdl_memstream), which the microbenchmarks do not exercise
@@ -173,13 +195,30 @@ class bench_mvau(MicrobenchDUT):
         if sparsity_type.endswith("_regular") and amount not in (0, 0.25, 0.5, 0.75):
             return "regular sparsity only applicable for amount 0.25/0.5/0.75"
         odt_bits = DataType[act].bitwidth() if act is not None else 32
-        if not stream_width_ok(idt.bitwidth() * simd) or not stream_width_ok(odt_bits * pe):
-            return "stream width exceeds the instrumentation limit"
-        if act is not None and not output_words_ok(pe, odt_bits):
-            return "output word not sliceable by the instrumentation shell"
+        if uses_instrumentation(params):
+            if not stream_width_ok(idt.bitwidth() * simd) or not stream_width_ok(odt_bits * pe):
+                return "stream width exceeds the instrumentation limit"
+            if act is not None and not output_words_ok(pe, odt_bits):
+                return "output word not sliceable by the instrumentation shell"
         n_vectors = math.prod(int(x) for x in params["nhw"])
         if not frame_cycles_ok(n_vectors * (mw // simd) * (mh // pe)):
             return "too many cycles per frame"
+        return None
+
+    @staticmethod
+    def sampling_constraint(params: dict) -> str | None:
+        """Keep the weight tile of sampled HLS MVAUs within ``MAX_ALLOWED_AP_INT_W`` bits.
+
+        Streamed weights need this to build (see ``validate``). Embedded weights do not, but
+        the database was sampled under the same bound for every mem_mode and tiles beyond it
+        are mostly too large for the one-hour tool limit; grid configurations (e.g. the
+        fully unrolled distributed-arithmetic baselines) may exceed it."""
+        folding = resolve_folding(params)
+        if folding is None or params.get("backend") != "hls":
+            return None
+        simd, pe = folding
+        if simd * pe * DataType[params["wdt"]].bitwidth() > MAX_ALLOWED_AP_INT_W:
+            return f"HLS MVAU weight tile outside the sampled space (> {MAX_ALLOWED_AP_INT_W} bits)"
         return None
 
     @classmethod
@@ -336,7 +375,8 @@ class bench_mvau(MicrobenchDUT):
         elif backend == "rtl":
             customop_name = "MVAU_rtl"
             domain = "finn.custom_op.fpgadataflow.rtl"
-            res_type = "dsp"
+            # embedded weights select the LUT-only distributed-arithmetic core
+            res_type = "lut" if mem_mode == "internal_embedded" else "dsp"
         else:
             raise FINNUserError(f"Unknown backend {backend!r}, expected 'hls' or 'rtl'")
 
@@ -461,6 +501,21 @@ class bench_mvau(MicrobenchDUT):
             "easy_weights": round((num_zeros + num_ones + num_p2) / w.size, 2),
         }
 
+        # Distributed-arithmetic cost of the same weights (alkaid solver only, no HDL),
+        # logged for every fully unrolled layer so that HLS and DA builds of identical
+        # matrices can be compared and the DA LUT estimate calibrated
+        if (
+            simd == mw
+            and pe == mh
+            and not (wdt == DataType["BIPOLAR"] and idt == DataType["BIPOLAR"])
+        ):
+            da_hard_dc = int(params.get("da_hard_dc", 2))
+            try:
+                info.update(da_cost_estimate(w, idt, hard_dc=da_hard_dc))
+                info["da_hard_dc"] = da_hard_dc
+            except Exception as e:  # informational only, must not fail the build
+                print(f"DA cost estimate failed: {e}")
+
         # Generate thresholds
         if act is None:
             # no activation, produce accumulators
@@ -508,4 +563,11 @@ class bench_mvau(MicrobenchDUT):
             params["ram_style_thr"],
             backend,
         )
+        if backend == "rtl" and params["mem_mode"] == "internal_embedded":
+            # solver settings of the distributed-arithmetic core
+            for node in model.get_nodes_by_op_type("MVAU_rtl"):
+                inst = getCustomOp(node)
+                inst.set_nodeattr("da_hard_dc", int(params.get("da_hard_dc", 2)))
+                if "da_latency_cutoff" in params:
+                    inst.set_nodeattr("da_latency_cutoff", params["da_latency_cutoff"])
         return model, info

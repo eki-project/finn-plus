@@ -248,9 +248,9 @@ def expand_config(
                     "(FINN_MICROBENCHMARK_DATABASE), sampling without novelty check"
                 )
         rng = random.Random(int(entry["seed"]))
-        samples, entry_stats = sample_entry(
-            entry, space, dut_cls.validate, existing, rng, fixed, irrelevant
-        )
+        # validate() plus the DUT's sampling constraint, if it has one (MicrobenchDUT)
+        accept = getattr(dut_cls, "sample_validate", dut_cls.validate)
+        samples, entry_stats = sample_entry(entry, space, accept, existing, rng, fixed, irrelevant)
         entry_stats.database_path = database_path
         entry_stats.database = db_stats
         if entry_stats.produced < entry_stats.requested:

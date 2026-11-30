@@ -13,6 +13,7 @@ from finn.builder.build_dataflow_config import DataflowBuildConfig
 from finn.transformation.fpgadataflow.create_stitched_ip import CreateStitchedIP
 from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
 from finn.transformation.fpgadataflow.prepare_ip import PrepareIP
+from finn.transformation.qonnx.give_unique_node_names_recursive import GiveUniqueNodeNamesRecursive
 from finn.util.exception import FINNInternalError
 
 if TYPE_CHECKING:
@@ -82,6 +83,17 @@ class GenerateNodeContainerStitched(Transformation):
                     for body_idx in range(bodies):
                         body_attr = f"body_{body_idx}"
                         node_model = cast("ModelWrapper", node_inst.get_nodeattr(body_attr))
+                        # Prefix the body's node names before any IP is generated (the FIFO
+                        # sizing below already generates the IPs of the body's nodes, under
+                        # the same prefix, see BuildSimulation's node_name_prefix). The IPs of
+                        # all bodies end up in one Vivado project, where IPs named alike
+                        # (e.g. MVAU_hls_0 in every body) collide: Vivado keeps one of them,
+                        # so every RM got the same HLS IP and with it the same weights.
+                        # step_set_fifo_depths renames with the same prefix after inserting
+                        # FIFOs, which leaves these names unchanged.
+                        node_model = node_model.transform(
+                            GiveUniqueNodeNamesRecursive(prefix=f"{node.name}_{body_attr}")
+                        )
                         # Give each PR body the same FIFO treatment as the top-level flow.
                         # GiveUniqueNodeNamesRecursive (used inside step_set_fifo_depths)
                         # already inserts a "_" between prefix and node name, so the prefix

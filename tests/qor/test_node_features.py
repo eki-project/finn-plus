@@ -241,7 +241,9 @@ INVALID = [
     ("mvau", {**_MVAU, "backend": "rtl"}),  # activation not supported by rtl
     # SIMD 1 with MW 2048 violates the HLS requirement SIMD >= MW / 1024 (pipeline 158943 run 7)
     ("mvau", {**_MVAU, "mw": 2048, "sf": 2048}),
-    # 128 x 8 x 8 bit weight tile = 8192 bits > AP_INT_MAX_W (pipeline 152593 run 7)
+    # 128 x 8 x 8 bit weight tile = 8192 bits > AP_INT_MAX_W: cannot be streamed. (Embedded
+    # tiles of that size are valid but stay outside the sampled space, see
+    # test_mvau_sampling_keeps_weight_tile_bound.)
     (
         "mvau",
         {
@@ -253,7 +255,7 @@ INVALID = [
             "mh": 128,
             "sf": 8,
             "nf": 16,
-            "mem_mode": "internal_embedded",
+            "mem_mode": "internal_decoupled",
         },
     ),
     # URAM weights need runtime-writeable weights on the RFSoC (pipeline 152593 run 1)
@@ -553,3 +555,146 @@ def test_node_feature_report_matches_node_features():
         assert restored[col].iloc[0] == expected[col].iloc[0] or (
             pd.isna(restored[col].iloc[0]) and pd.isna(expected[col].iloc[0])
         ), col
+
+
+# --- distributed-arithmetic MVAU (MVAU_rtl with embedded weights) and its grid configs ---
+
+_MVAU_DA = {
+    "dut": "mvau",
+    "backend": "rtl",
+    "idt": "INT8",
+    "wdt": "INT8",
+    "act": None,
+    "nhw": [1, 8, 8],
+    "mw": 64,
+    "mh": 64,
+    "sf": 1,
+    "nf": 1,
+    "m": 1,
+    "sparsity_type": "none",
+    "sparsity_amount": 0,
+    "mem_mode": "internal_embedded",
+    "ram_style": "distributed",
+    "ram_style_thr": "distributed",
+    "da_hard_dc": -1,
+    # as in ci/cfg/microbenchmark_da.yml: no bitfile, i.e. no instrumentation shell
+    "generate_outputs": ["estimate_reports", "stitched_ip", "out_of_context_synth"],
+}
+
+
+def _config_runs(name):
+    """Expanded runs of a config in ci/cfg."""
+    import yaml
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "ci" / "cfg" / f"{name}.yml"
+    runs, _ = expand_config(yaml.safe_load(path.read_text()), MICROBENCH_DUTS)
+    return runs
+
+
+def test_da_grid_configs_runs_are_valid():
+    """The DA sweep builds every run; of its HLS baseline only streamed weight tiles that
+    exceed the HLS integer width are skipped (as before the DUT moved to MicrobenchDUT)."""
+    mvau = MICROBENCH_DUTS["mvau"]
+    da = _config_runs("microbenchmark_da")
+    assert da and all(mvau.validate(run) is None for run in da)
+    assert any(r["backend"] == "rtl" and r["mem_mode"] == "internal_embedded" for r in da)
+    baseline = _config_runs("microbenchmark_da_baseline")
+    rejected = [(run, mvau.validate(run)) for run in baseline if mvau.validate(run)]
+    assert len(rejected) < len(baseline) / 2
+    for run, reason in rejected:
+        assert "weight stream too wide" in reason
+        assert run["backend"] == "hls" and run["mem_mode"] == "internal_decoupled"
+
+
+def test_da_mvau_rules():
+    """MVAU_rtl with embedded weights is the DA core: fully unrolled and not XNOR."""
+    mvau = MICROBENCH_DUTS["mvau"]
+    assert mvau.validate(_MVAU_DA) is None
+    assert "SIMD=MW" in mvau.validate({**_MVAU_DA, "sf": 2})
+    assert "XNOR" in mvau.validate({**_MVAU_DA, "idt": "BIPOLAR", "wdt": "BIPOLAR"})
+    # the DSP core keeps its own rules
+    assert "signed" in mvau.validate({**_MVAU_DA, "mem_mode": "internal_decoupled", "wdt": "UINT4"})
+
+
+def test_shell_limits_apply_only_to_bitfile_builds():
+    """64 PEs x 32 bit accumulators do not fit the instrumentation shell, but a run that
+    stops after out-of-context synthesis is not wrapped in it."""
+    mvau = MICROBENCH_DUTS["mvau"]
+    with_bitfile = {**_MVAU_DA, "generate_outputs": ["stitched_ip", "bitfile"]}
+    assert "instrumentation" in mvau.validate(with_bitfile)
+    # without the parameter a run gets the full flow
+    assert "instrumentation" in mvau.validate(
+        {k: v for k, v in _MVAU_DA.items() if k != "generate_outputs"}
+    )
+    assert mvau.validate(_MVAU_DA) is None
+
+
+def test_mvau_sampling_keeps_weight_tile_bound():
+    """Embedded HLS weights of any tile size can be built, but the sampler keeps the bound
+    the database was sampled under; streamed weights beyond it cannot be built at all."""
+    mvau = MICROBENCH_DUTS["mvau"]
+    embedded = {**_MVAU_DA, "backend": "hls"}  # 64 x 64 x 8 bit = 32768 bit tile
+    assert mvau.validate(embedded) is None
+    assert "outside the sampled space" in mvau.sample_validate(embedded)
+    assert "weight stream too wide" in mvau.validate({**embedded, "mem_mode": "internal_decoupled"})
+    small = {**embedded, "mw": 16, "mh": 16}  # 2048 bit tile
+    assert mvau.sample_validate(small) is None
+    # DUTs without a constraint sample whatever is valid
+    assert MICROBENCH_DUTS["fifo"].sampling_constraint({}) is None
+
+
+def test_rtlsim_performance_step_on_request():
+    """The default flow has no RTL simulation; a grid run can request the performance one."""
+    from finn.benchmarking.dut.microbench_base import MICROBENCH_BUILD_STEPS
+
+    mvau = MICROBENCH_DUTS["mvau"]
+    assert mvau.build_steps(_MVAU_DA) == MICROBENCH_BUILD_STEPS
+    outputs = [*_MVAU_DA["generate_outputs"], "rtlsim_performance"]
+    steps = mvau.build_steps({**_MVAU_DA, "generate_outputs": outputs})
+    at = steps.index("step_measure_rtlsim_performance")
+    assert steps[at - 1] == "step_create_stitched_ip"
+    assert [s for s in steps if s != "step_measure_rtlsim_performance"] == MICROBENCH_BUILD_STEPS
+
+
+def test_da_mvau_model_and_missing_coverage():
+    """The DUT builds the LUT-only DA core with its solver settings, and the empirical
+    estimation leaves such a node to the analytical estimate (no microbenchmark samples)."""
+    from finn.analysis.fpgadataflow.empirical_qor_estimation import (
+        empirical_power_estimation,
+        node_feature_report,
+        uncovered_variant,
+    )
+
+    mvau = MICROBENCH_DUTS["mvau"]
+    model, info = mvau.make_model(_MVAU_DA, RFSOC)
+    model = model.transform(GiveUniqueNodeNames())
+    node = model.graph.node[0]
+    inst = getHWCustomOp(node)
+    assert node.op_type == "MVAU_rtl"
+    assert inst.get_nodeattr("resType") == "lut"
+    assert inst.get_nodeattr("da_hard_dc") == -1
+    assert {"simd", "pe", "zero_weights"} <= set(info)
+    assert uncovered_variant(node, inst) is not None
+    entry = node_feature_report(model)[node.name]
+    assert "features" not in entry and "microbenchmark" in entry["error"]
+
+    class _AnyModel:
+        """Estimator stub that must not be asked about an uncovered variant."""
+
+        def covers(self, features):  # noqa: ARG002
+            raise AssertionError("an uncovered variant must not be predicted")
+
+        predict = covers
+
+    class _Models:
+        """Model set stub with a power model for every operator."""
+
+        def get(self, op_type, target):  # noqa: ARG002
+            return _AnyModel()
+
+    assert empirical_power_estimation(model, _Models())[node.name] == {"power": 0.0}
+    # the DSP-based RTL MVAU and the HLS MVAU stay covered
+    hls_model, _ = mvau.make_model({**_MVAU_DA, "backend": "hls"}, RFSOC)
+    hls_node = hls_model.graph.node[0]
+    assert uncovered_variant(hls_node, getHWCustomOp(hls_node)) is None

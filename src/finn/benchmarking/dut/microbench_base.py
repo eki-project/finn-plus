@@ -79,6 +79,16 @@ def backend_of(node: NodeProto) -> str:
     return "hls" if node.op_type.endswith("_hls") else "rtl"
 
 
+def uses_instrumentation(params: dict) -> bool:
+    """Whether the run is built into a bitfile, i.e. wrapped in the instrumentation shell.
+
+    Grid configurations that stop after out-of-context synthesis (``generate_outputs``
+    without ``bitfile``, e.g. the distributed-arithmetic sweeps) are not bound by the shell's
+    stream limits. Runs without the parameter get the full flow (sampled runs set it)."""
+    outputs = params.get("generate_outputs")
+    return outputs is None or "bitfile" in outputs
+
+
 def stream_width_ok(bits: int) -> bool:
     """Whether a stream of ``bits`` fits the instrumentation shell."""
     return 0 < bits <= MAX_STREAM_WIDTH
@@ -152,10 +162,31 @@ class MicrobenchDUT(bench):
         """Build the single-node model and return it with the dut_info dict."""
         raise NotImplementedError
 
+    @staticmethod
+    def sampling_constraint(params: dict) -> str | None:  # noqa: ARG004 (overridden per DUT)
+        """Reason why a valid parameter set is left out of the random sampling, or None.
+
+        ``validate()`` says what can be built; this bounds the region the sampler draws
+        from (e.g. to keep builds tractable). Grid configurations are not affected."""
+        return None
+
     @classmethod
-    def build_steps(cls, params: dict) -> list[str]:  # noqa: ARG003 (overridden per DUT)
-        """Build steps for this parameter set (default: the full microbenchmark flow)."""
-        return list(MICROBENCH_BUILD_STEPS)
+    def sample_validate(cls, params: dict) -> str | None:
+        """``validate()`` plus ``sampling_constraint()``: what the random sampler accepts."""
+        return cls.validate(params) or cls.sampling_constraint(params)
+
+    @classmethod
+    def build_steps(cls, params: dict) -> list[str]:
+        """Build steps for this parameter set (default: the full microbenchmark flow).
+
+        A run that requests ``rtlsim_performance`` in ``generate_outputs`` additionally gets
+        the RTL performance simulation, which the default flow leaves out for its run time."""
+        steps = list(MICROBENCH_BUILD_STEPS)
+        if "rtlsim_performance" in (params.get("generate_outputs") or []):
+            steps.insert(
+                steps.index("step_create_stitched_ip") + 1, "step_measure_rtlsim_performance"
+            )
+        return steps
 
     @classmethod
     def sample_defaults(cls) -> dict[str, Any]:
@@ -225,7 +256,10 @@ class MicrobenchDUT(bench):
         # Safety nets for what validate() approximates from the parameters: the exact
         # output word layout the instrumentation shell will see and the frame length.
         out_elems = int(inst.get_folded_output_shape()[-1])
-        if inst.get_outstream_width_padded() % out_elems != 0:
+        if (
+            uses_instrumentation(self._params)
+            and inst.get_outstream_width_padded() % out_elems != 0
+        ):
             print(
                 f"Padded output width {inst.get_outstream_width_padded()} is no multiple of "
                 f"the {out_elems} output elements per word (instrumentation shell), skipping"
