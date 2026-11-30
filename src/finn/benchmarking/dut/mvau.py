@@ -162,14 +162,19 @@ class bench_mvau(MicrobenchDUT):
         if backend == "hls" and simd < mw / 1024:
             # asserted by MVAU_hls.defines() for ipgen: SIMD >= MW / 1024 (pipeline 158943 run 7)
             return "HLS MVAU requires SIMD >= MW / 1024"
-        if backend == "hls" and simd * wdt.bitwidth() > MAX_ALLOWED_AP_INT_W:
+        # Outside XNOR mode, MVAU.minimize_weight_bit_width turns BIPOLAR (+-1) weights
+        # into INT2, so they occupy 2 bits in the HLS weight entries and stream
+        # (pipeline 165233 run 39: 64x64 decoupled needed AP_INT_MAX_W = 8192)
+        xnor_mode = wdt == DataType["BIPOLAR"] and idt == DataType["BIPOLAR"]
+        w_bits = 2 if wdt == DataType["BIPOLAR"] and not xnor_mode else wdt.bitwidth()
+        if backend == "hls" and simd * w_bits > MAX_ALLOWED_AP_INT_W:
             # the HLS MVAU packs the SIMD weights of one PE into one ap_uint in every
             # mem_mode (MVAU_hls.get_ap_int_max_w), limited by AP_INT_MAX_W
             return f"HLS MVAU weight entry too wide (> {MAX_ALLOWED_AP_INT_W} bits)"
         if (
             backend == "hls"
             and params["mem_mode"] == "internal_decoupled"
-            and simd * pe * wdt.bitwidth() > MAX_ALLOWED_AP_INT_W
+            and simd * pe * w_bits > MAX_ALLOWED_AP_INT_W
         ):
             # streamed weights: the whole SIMD x PE tile travels in one ap_uint
             return f"HLS MVAU weight stream too wide (> {MAX_ALLOWED_AP_INT_W} bits)"
