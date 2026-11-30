@@ -108,9 +108,10 @@ def step_merge_colocated_outputs(
 
     Run after step_minimize_bit_width: MergeMultiHeads needs one input datatype, while the
     variants' accumulators are minimized separately (their weights differ). Every
-    StreamingConcat_hls whose inputs have the same shape and come directly from MVAU/VVAU
-    layers without activation gets these producers widened to a common datatype and is
-    replaced by a MergeMultiHeads_hls. Other concatenations are left unchanged.
+    StreamingConcat_hls whose inputs have the same shape and datatype is replaced by a
+    MergeMultiHeads_hls; if the datatypes differ and the inputs come directly from MVAU/VVAU
+    layers without activation, these are widened to a common datatype first. Other
+    concatenations are left unchanged.
     """
     replaced = False
     for node in list(model.graph.node):
@@ -120,16 +121,22 @@ def step_merge_colocated_outputs(
         producers = [model.find_producer(i) for i in node.input]
         if any(sh != shapes[0] for sh in shapes):
             continue
-        if any(p is None or p.op_type not in _WIDENABLE_PRODUCERS for p in producers):
-            continue
-        insts = [getCustomOp(p) for p in producers]
-        if any(inst.get_nodeattr("noActivation") != 1 for inst in insts):
-            continue
-        common = _covering_datatype([inst.get_output_datatype() for inst in insts])
-        for inst, prod in zip(insts, producers, strict=True):
-            inst.set_nodeattr("accDataType", common.name)
-            inst.set_nodeattr("outputDataType", common.name)
-            model.set_tensor_datatype(prod.output[0], common)
+        dtypes = [model.get_tensor_datatype(i) for i in node.input]
+        if all(dt == dtypes[0] for dt in dtypes):
+            common = dtypes[0]
+        else:
+            # differing accumulators: widen them, if the producers are MVAU/VVAU without
+            # activation (their output is the accumulator); otherwise keep the Concat
+            if any(p is None or p.op_type not in _WIDENABLE_PRODUCERS for p in producers):
+                continue
+            insts = [getCustomOp(p) for p in producers]
+            if any(inst.get_nodeattr("noActivation") != 1 for inst in insts):
+                continue
+            common = _covering_datatype([inst.get_output_datatype() for inst in insts])
+            for inst, prod in zip(insts, producers, strict=True):
+                inst.set_nodeattr("accDataType", common.name)
+                inst.set_nodeattr("outputDataType", common.name)
+                model.set_tensor_datatype(prod.output[0], common)
         merge = helper.make_node(
             "MergeMultiHeads_hls",
             list(node.input),
