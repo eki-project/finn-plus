@@ -1,0 +1,54 @@
+{
+    "status": "failed",
+    "estimate": {
+        "resources": {
+            "LUT": 1829044.0,
+            "DSP": 0.0,
+            "BRAM_18K": 0.0,
+            "URAM": 0.0
+        },
+        "performance": {
+            "critical_path_cycles": 11,
+            "max_cycles": 1,
+            "max_cycles_node_name": "DuplicateStreams_hls_0",
+            "estimated_throughput_fps": 200000000.0,
+            "estimated_latency_ns": 55.0
+        }
+    },
+    "hls_estimate": {
+        "resources": {
+            "LUT": 898954.0,
+            "FF": 65808.0,
+            "DSP": 0.0,
+            "DSP48E": 0.0,
+            "BRAM_18K": 0.0,
+            "URAM": 0.0
+        }
+    },
+    "empirical_estimate": {
+        "resources": {
+            "LUT": 261646.0,
+            "DSP": 0.0,
+            "BRAM_18K": 0.0,
+            "URAM": 0.0
+        },
+        "power": {
+            "power": 32012.82138485201
+        }
+    },
+    "time": {
+        "step_apply_folding_config": 0,
+        "step_apply_multi_dnn": 0,
+        "step_collapse_multi_dnn": 0,
+        "finn.transformation.multi_dnn.multi_dnn_steps.step_maximize_concat_split_simd": 0,
+        "step_minimize_bit_width": 0,
+        "finn.transformation.multi_dnn.multi_dnn_steps.step_merge_colocated_outputs": 0,
+        "step_generate_estimate_reports": 0,
+        "step_set_fifo_depths": 53576,
+        "step_hw_codegen": 0,
+        "step_hw_ipgen": 3,
+        "step_create_stitched_ip": 0,
+        "step_out_of_context_synthesis": 0,
+        "total_build_time": 53579
+    }
+}
