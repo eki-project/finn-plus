@@ -55,7 +55,10 @@ def _stub_pynq() -> dict:
     """Minimal pynq replacement: just enough for the overlay modules to import."""
 
     class Overlay:
+        """PYNQ Overlay stub; the tests build overlays without loading a bitstream."""
+
         def __init__(self, *args, **kwargs):
+            """Refuse to load a bitstream."""
             raise RuntimeError("the stub cannot load bitstreams")
 
     pynq = types.ModuleType("pynq")
@@ -92,17 +95,21 @@ class Clock:
     """Simulated time, advanced by the patched time.sleep."""
 
     def __init__(self):
+        """Start at an arbitrary wall-clock time."""
         self.t = 1000.0
 
     def sleep(self, seconds):
+        """Advance the simulated time instead of sleeping."""
         self.t += seconds
 
     def time(self):
+        """Return the simulated time."""
         return self.t
 
 
 @pytest.fixture
 def clock(monkeypatch):
+    """Patch time.sleep and time.time with a simulated clock."""
     c = Clock()
     monkeypatch.setattr(time, "sleep", c.sleep)
     monkeypatch.setattr(time, "time", c.time)
@@ -118,6 +125,7 @@ class FakeInstrumentation:
     """
 
     def __init__(self, clock, *, num_variants=2, sched_max=64, legacy=False):
+        """Set up the register map with the given number of variants and schedule size."""
         self.clock = clock
         self.num_variants = num_variants
         self.sched_max = sched_max
@@ -142,6 +150,7 @@ class FakeInstrumentation:
 
     # -- accelerator state
     def reset(self):
+        """Stop the accelerator and clear the run configuration."""
         self.t_start = None
         self.regs["cfg"] = 0
 
@@ -159,6 +168,7 @@ class FakeInstrumentation:
         return m * self.num_variants, self.num_variants
 
     def frames(self):
+        """Return the number of frames completed since the run start."""
         if self.t_start is None:
             return 0
         frames, switches = self.period()
@@ -172,6 +182,7 @@ class FakeInstrumentation:
         return n
 
     def variant_of(self, frame):
+        """Return the variant that computes the given frame of the run."""
         sched_len = self.regs.get("sched_len", 0)
         if sched_len:
             words = self.table[: min(sched_len, self.sched_max)]
@@ -186,6 +197,7 @@ class FakeInstrumentation:
 
     # -- AXI-lite
     def read(self, offset):
+        """Return the value of the register at an AXI-lite offset."""
         name = self.by_offset[offset]
         n = self.frames()
         cycles = int((self.clock.t - self.t_start) * FCLK_MHZ * 1e6) if self.t_start else 0
@@ -224,6 +236,7 @@ class FakeInstrumentation:
         return self.regs[name]
 
     def write(self, offset, value):
+        """Write the register at an AXI-lite offset."""
         name = self.by_offset[offset]
         if name == "sched_wdata":
             assert not self.regs["sched_waddr"] >> 31, "schedule data changed while writing"
@@ -242,22 +255,28 @@ class FakeInstrumentation:
 
 
 class FakeGpio:
+    """AXI GPIO stand-in: channel 1 resets the accelerator, channel 2 selects the input path."""
+
     def __init__(self, hw):
+        """Attach to the instrumentation model, with input path 0 selected."""
         self.hw = hw
         self.mode = 0
 
     def write(self, offset, value):
+        """Reset the accelerator (channel 1) or select the input path (channel 2)."""
         if offset == GPIO_DATA:
             self.hw.reset()
         elif offset == GPIO2_DATA:
             self.mode = value
 
     def read(self, offset):
+        """Return the selected input path (channel 2)."""
         assert offset == GPIO2_DATA
         return self.mode
 
 
 def make_overlay(drv, hw, tmp_path, multidnn_mode="SelectableWeights"):
+    """Return a driver overlay wired to the register model, without a bitstream."""
     cls = drv.FINNDMAInstrumentationOverlay
     inst = cls.__new__(cls)
     inst.ip_dict = {
@@ -365,6 +384,7 @@ def test_load_schedules_resolves_files_and_names(drv, tmp_path):
 
 
 def _read_report(tmp_path, name):
+    """Return a report the driver wrote to the run directory."""
     return json.loads((tmp_path / "report" / name).read_text())
 
 
@@ -510,9 +530,12 @@ def test_partial_reconfiguration_reloads_rm0(drv, clock, tmp_path, monkeypatch):
     loads = []
 
     class FakeDFX:
+        """DFX Controller stand-in that records every software trigger."""
+
         max_num_rm = 2
 
         def load_rm(self, rm_id, vsm):
+            """Record the load and report success."""
             loads.append((rm_id, vsm, hw.starts))
             return False
 
@@ -706,10 +729,12 @@ class FakeDFX:
     max_num_rm = 2
 
     def __init__(self, *args, **kwargs):
+        """Start with RM 0 loaded."""
         self.loaded = 0
         self.loads = []
 
     def load_rm(self, rm_id, vsm):
+        """Load an RM and record the call."""
         changed = rm_id != self.loaded
         self.loaded = rm_id
         self.loads.append((rm_id, vsm))
@@ -727,6 +752,7 @@ def test_validate_variants_loads_each_rm(drv, clock, tmp_path, monkeypatch):
 
     def fake_validate(self, *args, **kwargs):
         # the DMA path must be selected and the RM of the variant loaded
+        """Record the selected path and RM and return a validation report for that RM."""
         seen.append((self.get_current_mode(), dfx.loaded, kwargs.get("validation_dataset")))
         report = {"top-1_accuracy": 50.0 + 10 * dfx.loaded}
         (tmp_path / kwargs["report_dir"] / "report_dma_validate.json").write_text(
@@ -764,7 +790,10 @@ def test_dfx_controller_is_set_up_once(drv, clock, tmp_path, monkeypatch):
     created = []
 
     class CountingDFX(FakeDFX):
+        """DFX Controller stand-in that records the sockets it is created for."""
+
         def __init__(self, inst, sockets, bitstream_folder):
+            """Record the sockets of this instance."""
             super().__init__()
             created.append(sockets)
 
@@ -782,8 +811,11 @@ def test_aborted_sweep_keeps_the_points_so_far(drv, clock, tmp_path, monkeypatch
     ov = make_overlay(drv, hw, tmp_path, multidnn_mode="PartialReconfiguration")
 
     class FailingDFX(FakeDFX):
+        """DFX Controller stand-in whose fourth software trigger fails."""
+
         def load_rm(self, rm_id, vsm):
             # two calibration runs and one sweep point, then the controller fails
+            """Fail on the fourth load, as a broken reconfiguration would."""
             if len(self.loads) == 3:
                 raise RuntimeError("Loading RM 0 failed")
             return super().load_rm(rm_id, vsm)
