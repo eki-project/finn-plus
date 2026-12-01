@@ -83,8 +83,25 @@ namespace lsp {
             pending_ctrl_status_t<sizeof...(Ws)>& ctrlStatus
         ) {
 #pragma HLS inline
+            ap_uint<CHUNK_SIZE_BITS> beatChunks[CHUNKS_PER_BEAT] = {};
+            ap_uint<CHUNKS_PER_BEAT> beatChunksValid[sizeof...(Ws)] = {};
+
+            // Zero the initial valids
+            for (int i = 0; i < sizeof...(Ws); i++) {
+                #pragma HLS unroll
+                beatChunksValid[i] = 0;
+            }
+
+            // Move beat into an array of chunk-sized entries
+            for (int i = 0; i < CHUNKS_PER_BEAT; i++) {
+                #pragma HLS unroll
+                beatChunks[i] = data.data.range((i+1) * CHUNK_SIZE_BITS - 1, i * CHUNK_SIZE_BITS);
+            }
+
+            connection_state next = connection_state::EXPECT_BEAT;
             data_segment_t<constants::MAX_SEGMENT_PAYLOAD_WIDTH> segment;
             chunk_offset_t chunkOffset{initialOffset / 64};
+
             // Upper bound: every segment takes at least one chunk
             for (unsigned int i = 0; i < constants::CHUNKS_PER_BEAT; ++i) {
 #pragma HLS PIPELINE II = 1
@@ -101,8 +118,14 @@ namespace lsp {
                         ctrl_status_t<sizeof...(Ws)>::template makeACK<true>(creditUpdate.expectedFSN, segment.stream, buffers)
                     );
                 } else {
-                    // TODO: Add error counters depending on the staging result
-                    staging_result result = buffers.dispatchSegment(segment);
+                    // Stage chunks with a valid marker
+                    for (int stream = 0; stream < sizeof...(Ws); stream++) {
+                        #pragma HLS unroll
+                        // Set valid bits for the given stream
+                        if (stream == segment.stream) {
+                            beatChunksValid[stream] |= ((1 << segment.chunks) - 1) << chunkOffset.index;
+                        }
+                    }
                     chunkOffset.index += segment.chunks;
                     frameChunksLeft -= segment.chunks;
                 }
@@ -110,28 +133,34 @@ namespace lsp {
                 // End of the entries or of the beat
                 const bool frameDone = frameChunksLeft == 0;
                 if (frameDone || chunkOffset.index >= constants::CHUNKS_PER_BEAT) {
+
                     // Frame complete: report the BLOCKED answers collected in it, then reset them
-                    buffers.writeStagedAll();
                     if (frameDone) {
                         if (creditUpdate.ackImmediately) {
                             ctrlStatus.add(creditUpdate);
                         }
                         creditUpdate.changed = 0;
                         creditUpdate.ackImmediately = false;
-                        return connection_state::EXPECT_FRAME_START;
+                        next = connection_state::EXPECT_FRAME_START;
+                        break;
                     } else {
-                        return connection_state::EXPECT_BEAT;
+                        next = connection_state::EXPECT_BEAT;
+                        break;
                     }
                 }
 
                 // If payloadChunks is wrong we need to end parsing here, otherwise we drop into an endless loop,
                 // since the offset of the header is now forever off.
                 if (data.last) {
-                    return connection_state::EXPECT_FRAME_START;
+                    next = connection_state::EXPECT_FRAME_START;
+                    break;
                 }
             }
-            // Not reached: every segment takes at least one chunk, so the loop returns by the end of the beat
-            return data.last ? connection_state::EXPECT_FRAME_START : connection_state::EXPECT_BEAT;
+            // Write into buffer
+            buffers.write(beatChunks, beatChunksValid);
+
+            // Return new state
+            return next;
         }
 
         /** Read and parse the header of the first beat of a frame. Returns the new state.
@@ -196,6 +225,7 @@ namespace lsp {
             static connection_state state = connection_state::EXPECT_FRAME_START;
             static ap_uint<constants::FSN_WIDTH> expectedFSN = 0;
             static ring_buffers_t<ring_depths_t<Ds...>, stream_widths_t<Ws...>, RING_WRITE_PIPELINE_DELAY> buffers;
+#pragma HLS reset variable=buffers
             static ap_uint<header_t::PAYLOAD_WIDTH> frameChunksLeft;
             static header_t header;
 
@@ -206,7 +236,7 @@ namespace lsp {
             static pending_ctrl_status_t<sizeof...(Ws)> ctrlStatus;
 
             // Try to empty streams
-            buffers.tryReadIntoStream(outStreams...);
+            buffers.pop(outStreams...);
 
             // Credit check on every call, beat or not: report the limits of all streams whose credit update is due
             auto currentCreditStatus = ctrl_status_t::template makeACK<false>(expectedFSN, buffers);

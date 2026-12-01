@@ -22,6 +22,7 @@ include_directories(SYSTEM "${HLS_INCLUDE_DIR}")
 # the compiler as a macro definition.
 set(LSP_CONFIGURABLE_CONSTANTS
     LSP_ETHERNET_MTU
+    LSP_RING_WRITE_PIPELINE_DELAY
 )
 foreach(name IN LISTS LSP_CONFIGURABLE_CONSTANTS)
     set(${name} "" CACHE STRING "Override of ${name} (empty: default from constants.hpp)")
@@ -32,6 +33,33 @@ foreach(name IN LISTS LSP_CONFIGURABLE_CONSTANTS)
         message(STATUS "${name} = ${value}")
     endif()
 endforeach()
+
+# Largest ap_int / ap_uint width of the LSP kernels, passed on as AP_INT_MAX_W. Streams wider than 1024
+# bits need more, e.g. -DLSP_AP_INT_MAX_W=4096. Empty: the Vitis HLS default (1024). It is set for the
+# targets of this project only, not for anything that includes it.
+set(LSP_AP_INT_MAX_W "" CACHE STRING "AP_INT_MAX_W of the LSP kernels (empty: Vitis HLS default, 1024)")
+if(NOT "${LSP_AP_INT_MAX_W}" STREQUAL "")
+    if(NOT LSP_AP_INT_MAX_W MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "LSP_AP_INT_MAX_W must be a positive integer, not '${LSP_AP_INT_MAX_W}'")
+    endif()
+    add_compile_definitions(AP_INT_MAX_W=${LSP_AP_INT_MAX_W})
+    message(STATUS "LSP_AP_INT_MAX_W = ${LSP_AP_INT_MAX_W}")
+endif()
+
+# Storage of the skid buffer FIFO in front of each stream ring output (skid_buffer_t in
+# common/helpers.hpp). Only synthesis uses it; C simulation ignores the pragma.
+#   0 = HLS chooses (impl=auto, the default)
+#   1 = LUTRAM
+#   2 = SRL
+# e.g. cmake -S . -B build -DLSP_SKID_BUFFER_STORAGE=1
+set(LSP_SKID_BUFFER_STORAGE 0 CACHE STRING "Skid buffer FIFO storage: 0 = HLS chooses, 1 = LUTRAM, 2 = SRL")
+set(skid_buffer_storage_values 0 1 2)
+set_property(CACHE LSP_SKID_BUFFER_STORAGE PROPERTY STRINGS ${skid_buffer_storage_values})
+if(NOT LSP_SKID_BUFFER_STORAGE IN_LIST skid_buffer_storage_values)
+    message(FATAL_ERROR "LSP_SKID_BUFFER_STORAGE must be 0, 1 or 2, not '${LSP_SKID_BUFFER_STORAGE}'")
+endif()
+add_compile_definitions(LSP_SKID_BUFFER_STORAGE=${LSP_SKID_BUFFER_STORAGE})
+message(STATUS "LSP_SKID_BUFFER_STORAGE = ${LSP_SKID_BUFFER_STORAGE}")
 
 enable_testing()
 

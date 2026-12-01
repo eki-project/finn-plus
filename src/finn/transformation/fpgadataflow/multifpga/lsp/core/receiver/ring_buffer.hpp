@@ -1,3 +1,5 @@
+#ifndef LSP_RECEIVER_RING_BUFFER_HPP
+#define LSP_RECEIVER_RING_BUFFER_HPP
 #include <ap_axi_sdata.h>
 #include <ap_int.h>
 #include <hls_stream.h>
@@ -17,165 +19,234 @@ namespace lsp {
         namespace ring_buffer {
             using namespace messages;
 
-            enum class staging_result : unsigned char {
-                WORD_STAGED,
-                WORD_STAGED_PARTIAL,
-                WORD_OVERFLOW,
-                BUFFER_FULL,
-                UNKNOWN_STREAM
-            };
-
-            /** Updated ring buffer. Two noticeable extra features:
-            - Banking: Allows several writes to the same ring buffer in one cycle (<Banks> BRAMS with W/R slots instead of one common one)
-            - Registering: Only entire words get written, so we don't need a bit-granular inWordPointer (only chunk-wise and for the accumulator)
-            */
             template<int StreamWidth, size_t WordDepth, int WritePipelineDelay>
             struct stream_ring_buffer_t {
                 static constexpr int ChunkWidth = constants::CHUNK_SIZE_BITS;
-
-                // Min: Need as many banks as chunks of one stream can be in a beat. A segment header always
-                // takes at least one chunk, so CHUNKS_PER_BEAT - 1 would suffice, but CHUNKS_PER_BEAT keeps
-                // Banks a power of two, so the bank pointer arithmetic needs no modulo logic
-                // Rounded up amount of chunks needed to express one StreamWidth in chunks
                 static constexpr int WordChunks = (StreamWidth + ChunkWidth - 1) / ChunkWidth;
                 static constexpr int Banks = constants::CHUNKS_PER_BEAT;
-
-                // Depth in chunks
                 static constexpr int Depth = WordDepth * WordChunks;
-
-                // Slot count, rounded up: the buffer may be physically larger than Depth. The free space
-                // is still computed from Depth, and both pointers wrap at Slots * Banks, so the extra
-                // chunks are simply never all occupied at the same time
                 static constexpr int Slots = (Depth + Banks - 1) / Banks;
-
-                // Datawidths
                 static constexpr int BankBits = clog2(1 + Banks);
                 static constexpr int SlotBits = clog2(1 + Slots);
+                static constexpr int ChunksPerWord = (StreamWidth + constants::CHUNK_SIZE_BITS - 1) / constants::CHUNK_SIZE_BITS;
 
+                // We separate a word into pieces, each <Banks> chunks long, because one
+                // word may span several reads/calls to pop(). (E.g. 8 banks each 1 chunk, but a wordwidth of 10 chunks).
+                // This is the number of pieces:
+                static constexpr int Pieces = (ChunksPerWord + Banks - 1) / Banks;
+
+                // This is the number of chunks in the last piece
+                static constexpr int LastPieceChunks = ChunksPerWord - (Pieces - 1) * Banks;
                 static_assert(
                     WritePipelineDelay > 2,
                     "Pipeline delay must be larger than BRAM access latency and pipeline delay (at least >2)"
                 );
 
-                // Dimension 1: Bank, Dimension 2: Buffer Slot
-                // One BRAM per bank, partitioned in writeStaged (HLS pragmas are not allowed at class scope)
+                // Main buffer memory
                 ap_uint<ChunkWidth> buffer[Banks][Slots];
 
-                // Staging area of one beat: lane i holds the chunk that goes to bank i. stage() spreads
-                // the chunks of each segment onto the lanes, so writeStaged() writes every bank at most once
-                ap_uint<ChunkWidth> lanes[Banks];
-                ap_uint<Banks> validLanes = 0;
-
-                // Chunks staged in the current beat
-                ap_uint<clog2(1 + Banks)> laneCounter = 0;
-
-                // Pointer across all banks and slots
+                // Write pointers, moved independently of the read side
                 ap_uint<BankBits> bankWritePointer = 0;
                 ap_uint<SlotBits> slotWritePointer = 0;
 
-                // Read pointer is also global, just as writePointer
+                // Read pointers, moved independently of the write side
                 ap_uint<BankBits> bankReadPointer = 0;
                 ap_uint<SlotBits> slotReadPointer = 0;
 
-                // Wrapping word counters. The write side (stage, writeStaged) only updates
-                // written, the read side (tryReadIntoStream) only updates readCount,
-                // so that neither side has a read-modify-write on a register the other side also writes.
-                // The occupancy never exceeds Depth, so the modular differences below are exact:
-                static constexpr int CountBits = clog2(Depth + 1);
+                // Registers to keep track of the depth/usage of the buffer
+                // Independently used by store/read sides of the buffer
+                static constexpr int CountBits = clog2(2 * Depth + 1);
                 ap_uint<CountBits> written = 0;
-                ap_uint<CountBits> readCount = 0;
+                ap_uint<CountBits> read = 0;
 
-                // Shift register that reports the written words delayed by the number of banks
-                // This makes sure that there is never a RAW clash in one cycle. Needs to be encoded via
-                // a dependence pragma as well.
+                // Delayed values to create register stages - read side needs to know "written"
+                // and uses a delayed version: buffer has (via pragma) declared no inter loop dependencies,
+                // so this delay is needed so that we don't accidentally read values that are outdated
+                // or haven't been written yet.
                 ap_uint<CountBits> writtenDelayed[WritePipelineDelay] = {};
 
-
-                // If a word is wider than the bank count (e.g. 5 chunks but 4 banks)
-                // then we first read 4 chunks and in the next call read 1 chunk and send the word
-                static constexpr int ReadsPerCall = WordChunks > Banks ? Banks : WordChunks;
-                static constexpr int StorageChunks = WordChunks <= Banks ? WordChunks : WordChunks + Banks;
-
-                // We can, at best, send one word per cycle - the receiver cant receive more.
-                // If WordChunks <= BankChunks, we are always done after the loop, so the storage must be WordChunks wide
-                // If WordChunks > BankChunks, over multiple calls we store 1 word width + at most an entire slot of BankChunks
-                ap_uint<StorageChunks * ChunkWidth> storage = 0;
-                ap_uint<clog2(1 + StorageChunks)> chunksStored = 0;
-
                 // Credit bookkeeping
-                ap_uint<constants::CREDIT_LIMIT_WIDTH> creditLimit = Depth;
-                ap_uint<constants::CREDIT_LIMIT_WIDTH> lastCreditLimitSent = Depth;
+                ap_uint<constants::CREDIT_LIMIT_WIDTH> creditLimit = WordDepth;
+                ap_uint<constants::CREDIT_LIMIT_WIDTH> lastCreditLimitSent = WordDepth;
+
+                // Counter of the current piece (part of the assembled word to be put on the outgoing stream)
+                ap_uint<clog2(Pieces + 1)> pieceCounter = 0;
+
+                // Gets assembled over multiple pop() calls
+                ap_uint<StreamWidth> assembled = 0;
+
+                // Words between the BRAM read and the output stream. Covers the pipeline depth from the read
+                // decision to the push, so that a word can be read every call
+                static constexpr int SkidDepth = 12;
+
+                // Type determined by LSP_SKID_BUFFER_STORAGE (0 auto, 1 lutram, 2 srl)
+                helpers::skid_buffer_t<StreamWidth, ap_uint<StreamWidth>, SkidDepth> skid;
+
 
             public:
-                template<int PayloadWidth>
-                staging_result stage(const data_segment_t<PayloadWidth> &segment) {
-                    // The free space does not depend on laneCounter and the counters do not change between
-                    // stage calls, so it is shared across them and each call only compares laneCounter
-                    const ap_uint<CountBits> freeSlots = Depth - ap_uint<CountBits>(written - readCount);
 
-                    // More chunks in one beat than there are lanes: only a malformed frame does this. Reject
-                    // it, so that laneCounter cannot overflow and corrupt the write pointer
-                    if (laneCounter + segment.chunks > Banks) {
-                        return staging_result::WORD_OVERFLOW;
+                /* Shift the "written" value one to the left. Read new value on the right. */
+                void stepWrittenDelayed() {
+                    for (int i = WritePipelineDelay - 1; i > 0; i--) {
+                        writtenDelayed[i] = writtenDelayed[i - 1];
                     }
-                    if (laneCounter + segment.chunks > freeSlots) {
-                        return staging_result::BUFFER_FULL;
-                    }
-
-                    // Chunk j of the segment goes to the bank behind the chunks staged before it
-                    // No need to consider validBytesLastChunk here, since if a chunk is completely full it doesnt matter,
-                    // and if its not, this chunk is the last to be picked up on the read side, so multiple segments for one
-                    // word can never create a gap.
-                    for (int j = 0; j < PayloadWidth / ChunkWidth; j++) {
-#pragma HLS unroll
-                        if (j < segment.chunks) {
-                            const ap_uint<BankBits> targetBank = (bankWritePointer + laneCounter + j) % Banks;
-                            lanes[targetBank] = segment.payload.range((j + 1) * ChunkWidth - 1, j * ChunkWidth);
-                            validLanes[targetBank] = 1;
-                        }
-                    }
-                    laneCounter += segment.chunks;
-                    return staging_result::WORD_STAGED;
+                    writtenDelayed[0] = written;
                 }
 
-                /** Finish a write by moving the staged data into the buffer. Only
-                this call advances the write pointer and occupies buffer space.
-
-                We use lanes here so that the index into buffer[banks] is compile-time checkable, and HLS
-                can see that every port on every BRAM is accessed at most once per call. Otherwise the tool
-                could assume more than 1 write to the same port, leading to II>1.
+                /*
+                Write the data into the buffer. The buffer can receive at most <Banks> chunks per beat.
+                `valids` denotes the valid chunks.
+                This does _not_ check for capacity. This is done via the credit system. In a functioning implementation,
+                there are no writes scheduled in case that no credit is available.
                 */
-                void writeStaged() {
+                void write(ap_uint<ChunkWidth> (&chunks)[Banks], ap_uint<Banks> &valids) {
 #pragma HLS array_partition dim=1 variable=buffer complete
 #pragma HLS bind_storage variable=buffer type=ram_s2p impl=bram
-#pragma HLS array_partition variable=lanes complete
-                    ap_uint<SlotBits> nextSlot = (slotWritePointer + 1 == Slots)
-                        ? ap_uint<SlotBits>(0)
-                        : ap_uint<SlotBits>(slotWritePointer + 1);
-
-                    // Loop all bank indices in parallel (compile time index).
-                    for (int bank = 0; bank < Banks; bank++) {
+                    ap_uint<ChunkWidth> temp[Banks];
+#pragma HLS array_partition variable=temp complete
+                    ap_uint<Banks> writeEnable = 0;
+                    auto count = helpers::scatter(chunks, valids, temp, writeEnable);
+                    ap_uint<SlotBits> slot = slotWritePointer;
+                    ap_uint<SlotBits> nextSlot = slotWritePointer + 1;
+                    if (nextSlot >= Slots) {
+                        nextSlot -= Slots;
+                    }
+                    for (int i = 0; i < Banks; i++) {
 #pragma HLS unroll
-                        if (validLanes[bank]) {
-                            buffer[bank][(bank >= bankWritePointer) ? slotWritePointer : nextSlot] = lanes[bank];
+                        ap_uint<clog2(1 + Banks)> bank = (i + Banks - bankWritePointer) % Banks;
+                        if (writeEnable[bank]) {
+                            buffer[i][i < bankWritePointer ? nextSlot : slot] = temp[bank];
                         }
                     }
-                    slotWritePointer = slotWritePointer + ((bankWritePointer + laneCounter) / Banks);
-                    bankWritePointer += laneCounter;
-                    written += laneCounter;
-                    if (bankWritePointer >= Banks) {
-                        bankWritePointer -= Banks;
-                    }
+                    slotWritePointer += (bankWritePointer + count) / Banks;
+                    bankWritePointer = (bankWritePointer + count) % Banks;
+                    written += count;
                     if (slotWritePointer >= Slots) {
                         slotWritePointer -= Slots;
                     }
-                    laneCounter = 0;
-                    validLanes = 0;
+                }
+
+
+                /**
+                Try to pop data into the output stream.
+                1. Fetch at most <Banks> chunks from the buffer and store them in registers.
+                2. Slice and move the fetched chunks into one word register. Because the fetched values are
+                    in registers instead of BRAM, II=1 is possible (multiple reads on one registers are almost free).
+                3. Push the data into a skid buffer. Since reserving space in the skidbuffer and writing are unrelated ops,
+                    HLS doesnt see a dependency there (reserve space before writing, instead of checking and then writing if free).
+                4. Advance pointers.
+
+                Usage:
+                - Call every iteration. If a word is wider than what one beat can contain, this method does not write a word every cycle.
+
+                Performance:
+                - If StreamWidth <= EffectiveBeatWidth then full performance (1 stream word / cycle).
+                - If StreamWidth is not aligned, there may be performance degradation:
+                    - Say Banks = 8 and StreamWidth (in chunks) = 10
+                    - Cycle 1: Read 8 chunks (2 left, 8 read, 8 used)
+                    - Cycle 2: Read 2 chunks (0 left, 8 read, 2 used)
+                    - Cycle 3: Read 8 chunks (2 left, 8 read, 8 used)
+                    - ...
+                    - When a word-boundary is inside a row, we read the start of the next word,
+                        but the start will have to be re-read the next cycle.
+                    - This is an open TODO - depending on how this impacts performance in benchmarks.
+                */
+                void pop(hls::stream<ap_uint<StreamWidth>> &out) {
+#pragma HLS dependence variable=buffer type=inter dependent=false
+#pragma HLS dependence variable=buffer type=intra dependent=false
+                    // Shift the delayed "written" value one step
+                    stepWrittenDelayed();
+
+                    // Check before this call's send: otherwise the read decision would wait for the send result
+                    const bool skidHasSpace = skid.canReserve();
+
+                    // Send side: forward one word read in an earlier call, if the output has space
+                    skid.tryPop(out);
+
+                    // Calculate the two slot indices needed: one call reads at most <Banks> chunks, one per bank, which span at most
+                    // two rows. (Sustained, the read rate is limited by the write rate anyway.)
+                    ap_uint<SlotBits> slot = slotReadPointer;
+                    ap_uint<SlotBits> nextSlot = slotReadPointer + 1;
+                    if (nextSlot >= Slots) {
+                        nextSlot -= Slots;
+                    }
+
+                    /*
+                    Read from the buffer, once per bank into a register. This guarantees that every BRAM in the buffer
+                    is read at most once, allowing HLS to schedule II=1 here.
+                    From:
+                    Slot 0: 1 2 3 4
+                    Slot 1: 5 6 7 8
+                    Reading from Slot0, Bank2, we receive then:
+                    fetchedChunks = {5, 6, 3, 4}
+                    */
+                    ap_uint<ChunkWidth> fetchedChunks[Banks];
+#pragma HLS array_partition variable=fetchedChunks complete
+                    for (int b = 0; b < Banks; b++) {
+#pragma HLS unroll
+                        fetchedChunks[b] = buffer[b][b < bankReadPointer ? nextSlot : slot];
+                    }
+
+                    // We can at max read Banks entries per call. If a word is smaller, we only need to read as much,
+                    // if it is larger, we can at best read <Banks> entries per call.
+                    const bool lastPiece = pieceCounter == Pieces - 1;
+                    const ap_uint<BankBits> chunksToRead = lastPiece ? LastPieceChunks : Banks;
+
+                    // Check if we can read: If pieceCounter != 0, in the past there was enough to read, so there still must be. The other option is that
+                    // the buffer contains enough chunks to form an entire word. Either way, we can read.
+                    const bool available = pieceCounter != 0 || ap_uint<CountBits>(writtenDelayed[WritePipelineDelay - 1] - read) >= ChunksPerWord;
+
+                    // Start from the pieces read in earlier calls; this call's piece overwrites its own chunks
+                    ap_uint<StreamWidth> word = assembled;
+
+                    // Read side: read a word if it is in the buffer and the skid buffer has space reserved for it
+                    if (available && (!lastPiece || skidHasSpace)) {
+                        if (lastPiece) {
+                            skid.reserve();
+                        }
+                        for (int i = 0; i < ChunksPerWord; i++) {
+#pragma HLS unroll
+                            // Read the pieceCounter-th section of the word from fetched chunks
+                            // I.e.: Run the entire word, and every call of the function pick out a different window/piece of the word
+                            if (pieceCounter == i / Banks) {
+                                ap_uint<clog2(1 + StreamWidth)> upper =
+                                    i == ChunksPerWord - 1
+                                    ? StreamWidth - 1
+                                    : (i + 1) * constants::CHUNK_SIZE_BITS - 1;
+
+                                // Read from fetched chunks, mux over registers instead of BRAMs -> allows II=1
+                                // Inner modulo: i might be larger than Banks, so this gives the offset inside a row
+                                // Outer modulo: The bankReadPointer might not start at 0 - so we add it to the index and again modulo,
+                                // to arrive at the correct offset in the next slots.
+                                // We dont care about slots here, since the write to fetchedChunks already took that into account
+                                word.range(upper, i * constants::CHUNK_SIZE_BITS) = fetchedChunks[(bankReadPointer + i % Banks) % Banks];
+                            }
+                        }
+
+                        // Push and clear if we are at the end of a word
+                        if (lastPiece) {
+                            skid.push(word);
+                            pieceCounter = 0;
+                            creditLimit++;
+                        } else {
+                            // Store for next iteration
+                            assembled = word;
+                            pieceCounter++;
+                        }
+
+                        // Advance all pointers by what was read
+                        slotReadPointer += (bankReadPointer + chunksToRead) / Banks;
+                        bankReadPointer = (bankReadPointer + chunksToRead) % Banks;
+                        read += chunksToRead;
+                        if (slotReadPointer >= Slots) {
+                            slotReadPointer -= Slots;
+                        }
+                    }
                 }
 
                 /** Return whether a credit limit update is due (if more than half of the buffer was freed.) */
                 bool creditLimitUpdateDue() {
-                    return (creditLimit - lastCreditLimitSent) >= (Depth / 2);
+                    return ap_uint<constants::CREDIT_LIMIT_WIDTH>(creditLimit - lastCreditLimitSent) >= (WordDepth / 2);
                 }
 
                 /** Set internal memory of the last limit sent and return the limit to be sent
@@ -185,72 +256,6 @@ namespace lsp {
                     return creditLimit;
                 }
 
-                /** Try reading an entire word into the stream. Does nothing if not enough words are available. (non-blocking) */
-                template<int D>
-                void tryReadIntoStream(hls::stream<ap_uint<StreamWidth>, D>& stream) {
-#pragma HLS dependence variable=buffer type=inter direction=RAW dependent=false
-                    // Shift words every call
-                    for (int i = WritePipelineDelay - 1; i > 0; i--) {
-#pragma HLS unroll
-                        writtenDelayed[i] = writtenDelayed[i - 1];
-                    }
-
-                    // Insert the current written word count at the beginning of the shifter
-                    writtenDelayed[0] = written;
-
-                    // Only read if we have enough chunks to read for an entire word. Comptime loop limit.
-                    // We also need enough space. If the previous iteration collected enough chunks for a word, but
-                    // the receiver was busy, we didnt advance. This could cause us to write over the boundary of the storage
-                    const ap_uint<CountBits> chunksInBuffer
-                        = ap_uint<CountBits>(writtenDelayed[WritePipelineDelay - 1] - readCount)
-                        - chunksStored;
-                    const ap_uint<CountBits> chunksMissing = WordChunks - chunksStored;
-                    const bool hasChunksForOneWord = chunksInBuffer >= ReadsPerCall || chunksInBuffer >= chunksMissing;
-                    const bool hasSpace = (WordChunks <= Banks) || (StorageChunks - chunksStored >= ReadsPerCall);
-                    const bool hasFullWordInRegister = chunksStored >= WordChunks;
-                    const ap_uint<CountBits> chunksToReadThisIteration
-                        = chunksInBuffer >= ReadsPerCall
-                        ? ap_uint<CountBits>(ReadsPerCall)
-                        : chunksMissing;
-                    if (hasFullWordInRegister || (hasChunksForOneWord && hasSpace)) {
-                        if (!hasFullWordInRegister && hasSpace) {
-                            for (int i = 0; i < ReadsPerCall; i++) {
-    #pragma HLS unroll
-                                if (i < chunksToReadThisIteration) {
-                                    storage.range(
-                                        (chunksStored + i+1) * ChunkWidth - 1,
-                                        (chunksStored + i) * ChunkWidth
-                                    ) = buffer[
-                                        (bankReadPointer+i) % Banks
-                                    ][
-                                        (slotReadPointer + ((bankReadPointer + i) / Banks)) % Slots
-                                    ];
-                                }
-                            }
-                            chunksStored += chunksToReadThisIteration;
-                            slotReadPointer = slotReadPointer + ((bankReadPointer + chunksToReadThisIteration) / Banks);
-                            bankReadPointer = (bankReadPointer + chunksToReadThisIteration) % Banks;
-                            if (slotReadPointer >= Slots) {
-                                slotReadPointer -= Slots;
-                            }
-                        }
-
-                        // Do we have enough chunks to send a word?
-                        if (chunksStored >= WordChunks) {
-                            // Write the sliced word. Only if the write is successful do we advance the state
-                            if(stream.write_nb(storage.range(StreamWidth - 1, 0))) {
-                                // Read pointer updates: Automatically wraps
-                                readCount += WordChunks;
-                                creditLimit += WordChunks;
-
-                                // Shift out the used data
-                                storage >>= WordChunks * ChunkWidth;
-                                chunksStored -= WordChunks;
-                            }
-                        }
-
-                    }
-                }
             };
 
 
@@ -262,30 +267,26 @@ namespace lsp {
             struct ring_buffers_t<utils::ring_depths_t<Ds...>, utils::stream_widths_t<Ws...>, WritePipelineDelay> {
                 std::tuple<stream_ring_buffer_t<Ws, Ds, WritePipelineDelay>...> rings;
 
-                /** Append a segment to the ring buffer of its stream: ring I (of an lsp_stream_ring_buffers_t)
-                takes the segments whose stream ID is I, see #75 for the numbering. A stream ID without a ring
-                returns UNKNOWN_STREAM. */
-                template<int PayloadWidth>
-                staging_result dispatchSegment(
-                    const data_segment_t<PayloadWidth>& segment
+                template<size_t... Is>
+                void _write(
+                    std::index_sequence<Is...>,
+                    ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[constants::CHUNKS_PER_BEAT],
+                    ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
                 ) {
                     #pragma HLS inline
-                    return helpers::visitTuple(
-                        rings,
-                        segment.stream,
-                        [&segment](auto& ring) { return ring.stage(segment); },
-                        staging_result::UNKNOWN_STREAM
-                    );
+                    int a[] = {0, ((void) std::get<Is>(rings).write(chunks, valids[Is]), 0)...};
+                    (void) a;
                 }
 
-                /** Move the words staged by dispatchSegment into every ring. To be called once per beat, after
-                its segments were dispatched, so that no ring gets more than Banks staged words. */
-                void writeStagedAll() {
+                void write(
+                    ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[constants::CHUNKS_PER_BEAT],
+                    ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
+                ) {
                     #pragma HLS inline
-                    helpers::forEachInTuple(rings, [](auto& ring) { ring.writeStaged(); });
+                    _write(std::make_index_sequence<sizeof...(Ws)>(), chunks, valids);
                 }
 
-                /** Return whether a credit update is due for this ring (if the buffer was filled with over N/2 elements, having a max capacity of N). */
+                /** Return whether a credit update is due for this ring. */
                 bool creditUpdateDue(unsigned index) {
                     #pragma HLS inline
                     return helpers::visitTuple(rings, index, [](auto& ring) { return ring.creditLimitUpdateDue(); }, false);
@@ -300,24 +301,26 @@ namespace lsp {
                     );
                 }
 
-                /** Implementation of tryReadIntoStream: ring I feeds the I-th stream. */
+                /** Implementation of pop: ring I feeds the I-th stream. */
                 template<size_t... Is>
-                void _tryReadIntoStream(
+                void _pop(
                     std::index_sequence<Is...>,
                     hls::stream<ap_uint<Ws>>&... streams
                 ) {
                     #pragma HLS inline
-                    int a[] = {0, ((void) std::get<Is>(rings).tryReadIntoStream(streams), 0)...};
+                    int a[] = {0, ((void) std::get<Is>(rings).pop(streams), 0)...};
                     (void) a;
                 }
 
                 /** Try to write one word of every ring into its stream: ring I feeds the I-th stream. In
                 hardware every ring gets its own copy, all running in parallel. */
-                void tryReadIntoStream(hls::stream<ap_uint<Ws>>&... streams) {
+                void pop(hls::stream<ap_uint<Ws>>&... streams) {
                     #pragma HLS inline
-                    _tryReadIntoStream(std::make_index_sequence<sizeof...(Ws)>(), streams...);
+                    _pop(std::make_index_sequence<sizeof...(Ws)>(), streams...);
                 }
             };
         }
     }
 }
+
+#endif

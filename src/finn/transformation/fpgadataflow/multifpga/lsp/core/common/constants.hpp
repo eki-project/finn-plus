@@ -116,7 +116,7 @@ namespace lsp {
         // Calls by which the read side of a stream ring lags behind its write side, so that a read
         // never hits a BRAM slot whose write is still in the pipeline
 #ifndef LSP_RING_WRITE_PIPELINE_DELAY
-#define LSP_RING_WRITE_PIPELINE_DELAY 3
+#define LSP_RING_WRITE_PIPELINE_DELAY 6
 #endif
         constexpr int RING_WRITE_PIPELINE_DELAY = LSP_RING_WRITE_PIPELINE_DELAY;
     }

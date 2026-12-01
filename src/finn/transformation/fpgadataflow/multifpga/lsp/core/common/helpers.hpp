@@ -39,7 +39,71 @@ namespace lsp {
             ap_uint<clog2(constants::CHUNKS_PER_BEAT + 1)> index;
         };
 
+        /** Produce the prefix sum for the given valid indices.
+        Example:
+        For valids:     0, 1, 1, 0, 1, 0
+        this returns:   0, 1, 2, 2, 3, 3
+        */
+        template<int ArrayLength, int IndexWidth>
+        void makePrefixIndexSum(const ap_uint<ArrayLength> &sparseValids, ap_uint<IndexWidth> (&out)[ArrayLength]) {
+            static_assert(IndexWidth == clog2(1 + ArrayLength), "Unexpected index width for prefix sum.");
+            ap_uint<IndexWidth> counter = 0;
+            for (int i = 0; i < ArrayLength; i++) {
+                #pragma HLS unroll
+                out[i] = counter;
+                if (sparseValids[i]) {
+                    counter++;
+                }
+            }
+        }
 
+        /** Scatter/compact onto "out". Requires "out" to be used with pragma array_partition for separate BRAM access.
+        The k-th valid chunk goes to out[(bankOffset + k) % Banks]; all other banks of "out" are set to 0.
+        Bit i of "writeEnable" is set if bank i received a chunk: only write those banks, the others hold zeros.
+        Returns the number of valid chunks. */
+        template<int W, int Banks>
+        ap_uint<clog2(1 + Banks)> scatter(
+            const ap_uint<W> (&data)[Banks],
+            const ap_uint<Banks> &valids,
+            ap_uint<W> (&out)[Banks],
+            ap_uint<Banks> &writeEnable,
+            const ap_uint<clog2(1+Banks)> bankOffset = 0
+        ) {
+            ap_uint<clog2(1 + Banks)> prefix[Banks] = {};
+            makePrefixIndexSum(valids, prefix);
+            for (int i = 0; i < Banks; i++) {
+                #pragma HLS unroll
+                // Which valid chunk goes to bank i. Only the destination is rotated, so the source
+                // indices stay constant and need no runtime multiplexers
+                ap_uint<clog2(1 + Banks)> slot = (i + Banks - bankOffset) % Banks;
+                ap_uint<W> selected = 0;
+                bool received = false;
+                for (int j = 0; j < Banks; j++) {
+                    #pragma HLS unroll
+                    if (valids[j] && prefix[j] == slot) {
+                        selected |= data[j];
+                        received = true;
+                    }
+                }
+                out[i] = selected;
+                writeEnable[i] = received;
+            }
+            return prefix[Banks - 1] + valids[Banks - 1];
+        }
+
+
+        /** FIFO in front of an output stream that keeps II=1 with backpressure, for producers whose data is
+        ready only some stages after they decide to produce it (e.g. behind a BRAM read): reserve() at the
+        decision, push() later. Depth must cover that pipeline depth, otherwise throughput drops. */
+// Storage of the skid buffer FIFO: 0 = HLS chooses (impl=auto), 1 = LUTRAM, 2 = SRL. Set it with
+// -DLSP_SKID_BUFFER_STORAGE=<number> (the CMake build: see CMakeLists.txt, an HLS build: the -cflags of
+// its source files)
+#ifndef LSP_SKID_BUFFER_STORAGE
+#define LSP_SKID_BUFFER_STORAGE 0
+#endif
+#if LSP_SKID_BUFFER_STORAGE < 0 || LSP_SKID_BUFFER_STORAGE > 2
+#error "LSP_SKID_BUFFER_STORAGE must be 0 (HLS chooses), 1 (LUTRAM) or 2 (SRL)"
+#endif
         template<int Width, typename T, int Depth>
         struct skid_buffer_t {
             static_assert(
@@ -48,25 +112,48 @@ namespace lsp {
             );
             static_assert(Depth >= 2, "Depth must be at least 2 (one buffer space, one in flight)");
 
-            ap_uint<clog2(Depth + 1)> credit = 0;
+            static constexpr int CounterBits = clog2(Depth + 1) + 1;
+            // Entries reserved so far (in flight between reserve() and push(), stored, or released)
+            ap_uint<CounterBits> reserved = 0;
+            // Entries taken out of the FIFO so far
+            ap_uint<CounterBits> released = 0;
             hls::stream<T, Depth> fifo;
+            // The next value to send, taken out of the FIFO in an earlier call
+            T head;
+            bool headValid = false;
 
             /** Write into output stream, only if it has space. Does not block. */
             void tryPop(hls::stream<T> &out) {
-                if (!fifo.empty() && !out.full()) {
-                    out.write(fifo.read());
-                    credit--;
+#if LSP_SKID_BUFFER_STORAGE == 1
+#pragma HLS bind_storage variable=fifo type=fifo impl=lutram
+#elif LSP_SKID_BUFFER_STORAGE == 2
+#pragma HLS bind_storage variable=fifo type=fifo impl=srl
+#endif
+                if (headValid && out.write_nb(head)) {
+                    headValid = false;
+                }
+                if (!headValid && fifo.read_nb(head)) {
+                    headValid = true;
+                    released++;
                 }
             }
 
-            // Check canPush() first to not stall
-            void push(T value) {
-                credit++;
-                fifo.write(value);
+            /** Return whether an entry can be reserved. Call it before tryPop() in the same call, so that it
+            does not wait for that call's release. */
+            bool canReserve() {
+                // An old value of "released" only underestimates the free space
+#pragma HLS dependence variable=released type=inter dependent=false
+                return ap_uint<CounterBits>(reserved - released) < Depth;
             }
 
-            bool canPush() const {
-                return credit < Depth;
+            /** Reserve an entry for a later push(). Check canReserve() first. */
+            void reserve() {
+                reserved++;
+            }
+
+            /** Store a value into an entry reserved before with reserve(). */
+            void push(T value) {
+                fifo.write(value);
             }
         };
 
