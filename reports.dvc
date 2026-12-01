@@ -1,0 +1,6 @@
+outs:
+- md5: 8c257034d76963369d599b5c2772b39c.dir
+  size: 741187
+  nfiles: 19
+  hash: md5
+  path: reports
