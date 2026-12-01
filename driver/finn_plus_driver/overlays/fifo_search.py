@@ -486,16 +486,15 @@ class Lattice:
         left, right = bisect.bisect_left(cs, lo), bisect.bisect_right(cs, hi)
         return cs[(left + right - 1) // 2] if left < right else None
 
+    def clamp_one(self, i: int, depth: int) -> int:
+        """Clamp one FIFO's depth into its bounds and, with candidates, up to the next one."""
+        d = min(max(int(depth), self.lower[i]), self.upper[i])
+        cs = self.cands(i)
+        return d if cs is None else cs[bisect.bisect_left(cs, d)]
+
     def clamp(self, depths: Sequence[int]) -> Tuple[int, ...]:
         """Clamp a configuration into the bounds and, with candidates, up to the next one."""
-        out = []
-        for i, (d, lo, up) in enumerate(zip(depths, self.lower, self.upper)):
-            d = min(max(int(d), lo), up)
-            cs = self.cands(i)
-            if cs is not None:
-                d = cs[bisect.bisect_left(cs, d)]
-            out.append(d)
-        return tuple(out)
+        return tuple(self.clamp_one(i, d) for i, d in enumerate(depths))
 
     def contains(self, depths: Sequence[int]) -> bool:
         """Return whether a configuration lies within the lattice bounds."""
@@ -568,11 +567,14 @@ class EvaluationCache:
         reuse: bool = True,
         need_flags: bool = False,
         need_peaks: bool = False,
+        cost: Optional[float] = None,
         **info,
     ) -> LogEntry:
         """Evaluate a configuration (or reuse a cached result) and return its log entry.
 
-        A cached result is only reused when it carries the requested optional data.
+        A cached result is only reused when it carries the requested optional data. ``cost``
+        is the configuration's cost when the caller already knows it (saves one cost-model
+        pass over all FIFOs per evaluation).
         """
         key = tuple(int(d) for d in depths)
         if reuse:
@@ -588,7 +590,7 @@ class EvaluationCache:
             index=len(self.log),
             depths=key,
             result=result,
-            cost=self.cost_model.cost(key),
+            cost=self.cost_model.cost(key) if cost is None else float(cost),
             info=dict(info),
         )
         self.log.append(entry)
@@ -1187,21 +1189,6 @@ def search_bottom_up_exact(
 # ---------------------------------------------------------------------------------------
 
 
-def _branch_fifo(ctx: SearchContext, lo: Tuple[int, ...], hi: Tuple[int, ...]) -> int:
-    """FIFO to branch on: the one with the largest cost range within the box.
-
-    Returns -1 when no FIFO has a positive cost range, i.e. every point of the box costs the
-    same as its upper corner (which was just evaluated): nothing cheaper is in the box.
-    """
-    best, best_range = -1, 0.0
-    for e, (lo_e, hi_e) in enumerate(zip(lo, hi)):
-        if hi_e > lo_e:
-            rng = ctx.cost_model.cost_fifo(e, hi_e) - ctx.cost_model.cost_fifo(e, lo_e)
-            if rng > best_range:
-                best, best_range = e, rng
-    return best
-
-
 def _replayable(hi: Sequence[int], run: Sequence[int], peaks: Sequence[int], configured) -> bool:
     """Whether a run measured at ``run`` with ``peaks`` is, event for event, the run at ``hi``.
 
@@ -1274,6 +1261,13 @@ def search_top_down_bnb(
     ``witness_window`` most recent ones (a replay almost always comes from an ancestor corner,
     which the depth-first order measured shortly before; dropping older witnesses loses skips,
     never correctness), compared with one vectorised pass per node.
+
+    Every node carries the cost of its two corners and the per-FIFO cost ranges; a split
+    changes one FIFO, so the children's values follow from the parent's by one cost-model
+    call per corner (the cost is additive), and the branch FIFO is an argmax over the carried
+    ranges. The carried sums are exact up to floating-point rounding, which is many orders
+    below the smallest cost step (one bit, or one LUT), so no bound or incumbent decision can
+    turn on it; an improving incumbent is nevertheless re-costed from scratch.
     """
     if feasible_floor not in ("measured", "peaks"):
         raise ValueError(f"Unknown feasible_floor: {feasible_floor} (measured, peaks)")
@@ -1300,8 +1294,14 @@ def search_top_down_bnb(
     incumbent_trace: List[Tuple[int, float]] = [(ctx.cache.num_evaluations, incumbent_cost)]
 
     def improve(depths, cost, result, inferred):
-        """Update the incumbent (and the best directly evaluated point) with a feasible point."""
+        """Update the incumbent (and the best directly evaluated point) with a feasible point.
+
+        ``cost`` may be a carried (incrementally updated) value; an improving point is costed
+        from scratch before it becomes the incumbent.
+        """
         nonlocal incumbent, incumbent_cost, incumbent_result, incumbent_inferred, best_evaluated
+        if cost < incumbent_cost:
+            cost = ctx.cost(depths)
         if cost < incumbent_cost:
             incumbent, incumbent_cost, incumbent_result = depths, cost, result
             incumbent_inferred = inferred
@@ -1310,8 +1310,24 @@ def search_top_down_bnb(
         if not inferred and cost < best_evaluated[1]:
             best_evaluated = (depths, cost, result)
 
-    # Node = (lo, hi); dfs uses a stack, best_bound a heap keyed by the bound cost(lo).
-    root = (lb, ub)
+    # Node = (lo, hi, cost(lo), cost(hi), ranges): the corner costs are carried and updated
+    # for the one FIFO a split changes; ranges (cost_fifo(hi_e) - cost_fifo(lo_e) per FIFO,
+    # the basis of the branch choice) are carried on the dfs stack, which stays small, and
+    # recomputed on pop for best_bound, whose heap can hold many open nodes.
+    cost_fifo = ctx.cost_model.cost_fifo
+    keep_ranges = node_order == "dfs"
+
+    def box_ranges(lo, hi):
+        """Per-FIFO cost range of a box."""
+        return np.array([cost_fifo(e, h) - cost_fifo(e, l) for e, (l, h) in enumerate(zip(lo, hi))])
+
+    root = (lb, ub, lb_cost, ctx.cost(ub), box_ranges(lb, ub))
+    # candidate depths per FIFO and their costs, aligned, for the peak-tightened corner (a
+    # corner's depths are candidates, so a cost difference is a difference of two entries)
+    cand_lists = [lattice.cands(e) for e in range(ctx.num_fifos)]
+    cand_costs = [
+        None if cs is None else [cost_fifo(e, c) for c in cs] for e, cs in enumerate(cand_lists)
+    ]
     if node_order == "dfs":
         nodes: list = [root]
         push = nodes.append
@@ -1323,7 +1339,7 @@ def search_top_down_bnb(
         def push(node):
             """Queue a node keyed by its bound."""
             counter[0] += 1
-            heapq.heappush(nodes, (ctx.cost(node[0]), counter[0], node))
+            heapq.heappush(nodes, (node[2], counter[0], node))
 
         def pop():
             """Take the node with the smallest bound."""
@@ -1406,16 +1422,16 @@ def search_top_down_bnb(
     def open_bound():
         """Smallest bound among the open nodes (None when there are none)."""
         if node_order == "dfs":
-            return min((ctx.cost(n[0]) for n in nodes), default=None)
+            return min((n[2] for n in nodes), default=None)
         return nodes[0][0] if nodes else None
 
     while nodes:
         if ctx.budget_exhausted():
             budget_exhausted = True
             break
-        lo, hi = pop()
+        lo, hi, cost_lo, cost_hi, ranges = pop()
         num_nodes += 1
-        if ctx.cost(lo) >= incumbent_cost:
+        if cost_lo >= incumbent_cost:
             num_pruned_bound += 1
             continue
         inferred = None
@@ -1432,7 +1448,9 @@ def search_top_down_bnb(
                 "witness": list(feasible_runs[k].depths) if k is not None else None,
             }
             if verify_inferred:
-                entry = ctx.cache.evaluate(hi, need_peaks=True, phase="bnb_verify", node=num_nodes)
+                entry = ctx.cache.evaluate(
+                    hi, need_peaks=True, cost=cost_hi, phase="bnb_verify", node=num_nodes
+                )
                 measured_feasible = ctx.feasible(entry)
                 record["verified_feasible"] = measured_feasible
                 if not measured_feasible:
@@ -1456,10 +1474,12 @@ def search_top_down_bnb(
             else:
                 skipped_corners.append(record)
                 num_skipped[rule] += 1
-                improve(hi, ctx.cost(hi), replayed, inferred=True)
+                improve(hi, cost_hi, replayed, inferred=True)
                 peak = replayed.peak if replayed is not None else None
         else:
-            entry = ctx.cache.evaluate(hi, need_peaks=True, phase="bnb", node=num_nodes)
+            entry = ctx.cache.evaluate(
+                hi, need_peaks=True, cost=cost_hi, phase="bnb", node=num_nodes
+            )
             feasible = ctx.feasible(entry)
             if not feasible and num_nodes == 1:
                 # The root corner dominates the feasible start configuration; a failure here is
@@ -1482,21 +1502,41 @@ def search_top_down_bnb(
             improve(hi, entry.cost, entry.result, inferred=False)
             peak = entry.result.peak
         if peak is not None:
-            # snapped up to the lattice candidates: same cost, more slack
-            tight = lattice.clamp(
-                tuple(min(h, max(lo_e, int(p))) for lo_e, h, p in zip(lo, hi, peak))
-            )
+            # the peaks snapped up to the lattice candidates: same cost, more slack; only the
+            # FIFOs whose peak lies below the corner change, and the cost follows from cost(hi)
+            tight = list(hi)
+            tight_cost = cost_hi
+            for e in np.flatnonzero(np.less(peak, hi)):
+                e = int(e)
+                d, h, cs = max(lo[e], int(peak[e])), hi[e], cand_lists[e]
+                if cs is None:
+                    # integer lattice: d already lies within the box
+                    t = d
+                    if t != h:
+                        tight[e] = t
+                        tight_cost += cost_fifo(e, t) - cost_fifo(e, h)
+                else:
+                    k = bisect.bisect_left(cs, d)
+                    t = cs[k]
+                    if t != h:
+                        tight[e] = t
+                        tight_cost += cand_costs[e][k] - cand_costs[e][bisect.bisect_left(cs, h)]
+            tight = tuple(tight)
             if tight != hi:
                 cached = ctx.cache.get(tight)
                 if cached is not None:
                     if ctx.feasible(cached):
                         improve(tight, cached.cost, cached.result, inferred=False)
                 else:
-                    improve(tight, ctx.cost(tight), None, inferred=True)
+                    improve(tight, tight_cost, None, inferred=True)
         if lo == hi:
             continue
-        e = _branch_fifo(ctx, lo, hi)
-        if e < 0:
+        # branch on the FIFO with the largest cost range; none positive means every point of
+        # the box costs the same as its (just evaluated) upper corner
+        if ranges is None:
+            ranges = box_ranges(lo, hi)
+        e = int(np.argmax(ranges))
+        if ranges[e] <= 0:
             continue
         # a positive cost range in e implies a candidate in [lo_e, hi_e) (the cost is
         # constant between candidates), so m < hi_e exists
@@ -1505,11 +1545,18 @@ def search_top_down_bnb(
             m = lattice.next_down(e, hi[e])
         if m is None or m < lo[e]:
             continue
-        keep_large = (lo[:e] + (m + 1,) + lo[e + 1 :], hi)
-        shrink = (lo, hi[:e] + (m,) + hi[e + 1 :])
+        c_lo, c_hi = cost_fifo(e, lo[e]), cost_fifo(e, hi[e])
+        c_m, c_m1 = cost_fifo(e, m), cost_fifo(e, m + 1)
+        keep_lo = lo[:e] + (m + 1,) + lo[e + 1 :]
+        shrink_hi = hi[:e] + (m,) + hi[e + 1 :]
+        if keep_ranges:
+            keep_r, shrink_r = ranges.copy(), ranges.copy()
+            keep_r[e], shrink_r[e] = c_hi - c_m1, c_m - c_lo
+        else:
+            keep_r = shrink_r = None
         # dfs explores the shrink child first (pushed last)
-        push(keep_large)
-        push(shrink)
+        push((keep_lo, hi, cost_lo + c_m1 - c_lo, cost_hi, keep_r))
+        push((lo, shrink_hi, cost_lo, cost_hi + c_m - c_hi, shrink_r))
 
     # Confirm an incumbent that was only inferred from peak occupancies.
     confirmed = True
