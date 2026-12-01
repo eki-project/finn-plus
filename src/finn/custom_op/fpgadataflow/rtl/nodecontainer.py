@@ -240,19 +240,52 @@ class NodeContainer(RTLBackend, MemStreamOp):
             inst = cast("HWCustomOp", getCustomOp(node))
             return inst.get_exp_cycles()
         if multi_dnn_type == "partial_reconfiguration":
+            # A body is a dataflow pipeline of one or more nodes (a reconfigurable region
+            # may hold several layers, e.g. MVAU, thresholds, SWG and pooling): its
+            # interval is that of its slowest node, the slowest body sets the region's.
             exp_cycles = 0
             for i in range(self.bodies):
-                temp_exp_cycles = 0
                 body = self._get_body(i)
                 for node in body.graph.node:
                     inst = cast("HWCustomOp", getCustomOp(node))
-                    temp_exp_cycles += inst.get_exp_cycles()
-                exp_cycles = max(exp_cycles, temp_exp_cycles)
+                    exp_cycles = max(exp_cycles, inst.get_exp_cycles())
             return exp_cycles
         raise FINNUserError(
             f"{self.onnx_node.name}: unsupported multi_dnn_type {multi_dnn_type!r}, expected "
             f"'selectable_weights' or 'partial_reconfiguration'"
         )
+
+    def node_res_estimation(self, fpgapart: str) -> dict[str, int | float]:
+        """Return the resource estimate of the hardware this container stands for.
+
+        partial_reconfiguration: the region must hold the largest body, so every
+        resource is the maximum over the bodies of the summed estimates of the body's
+        nodes. selectable_weights: the estimate of the shared reference node; the
+        parameter memory of the other bodies' sets is not included.
+        """
+        # local import: the analysis pass imports the custom op registry
+        from finn.analysis.fpgadataflow.res_estimation import res_estimation
+
+        if self.multi_dnn_type == "selectable_weights":
+            inst = cast("HWCustomOp", getCustomOp(self._get_reference_node()))
+            return inst.node_res_estimation(fpgapart)
+        ret: dict[str, int | float] = {}
+        for i in range(self.bodies):
+            per_node = res_estimation(self._get_body(i), fpgapart)
+            body_total: dict[str, int | float] = {}
+            for node_res in per_node.values():
+                for key, value in node_res.items():
+                    if key.endswith("_efficiency"):
+                        # a ratio: keep the worst one of the body
+                        body_total[key] = min(body_total.get(key, 1), value)
+                    else:
+                        body_total[key] = body_total.get(key, 0) + value
+            for key, value in body_total.items():
+                if key.endswith("_efficiency"):
+                    ret[key] = min(ret.get(key, 1), value)
+                else:
+                    ret[key] = max(ret.get(key, 0), value)
+        return ret
 
     def get_outstream_width(self, ind: int = 0) -> int:
         """Return the output stream width."""

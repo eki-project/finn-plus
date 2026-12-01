@@ -895,6 +895,12 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     #: one cycles after its port.
     reset_pipeline_stages: int = 2
 
+    #: Compress the partial bitstreams of a multi-DNN partial-reconfiguration build
+    #: (BITSTREAM.GENERAL.COMPRESS). Reconfiguration time is the partial bitstream size
+    #: over the ICAP bandwidth (800 MB/s for a 32-bit ICAP at 200 MHz), so compression
+    #: shortens every switch, the more so the emptier the reconfigurable region is.
+    pr_bitstream_compression: bool = False
+
     #: Put Vivado's auto-pipelined AXI-stream register slice in front of every dataflow
     #: node input another node drives (FIFOs excepted: their input ready is a register
     #: already). A node's ready is usually combinational in its valid, so each stream

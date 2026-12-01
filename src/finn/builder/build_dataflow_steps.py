@@ -2274,6 +2274,15 @@ def copy_partial_reconfiguration_artifacts(
         partial_bitfile_out_dir = bitfile_dir / "partial_bitstreams"
         shutil.copytree(partial_bitfiles_dir, partial_bitfile_out_dir, dirs_exist_ok=True)
         log.info(f"Partial bitstreams copied into {partial_bitfile_out_dir}")
+        # The reconfiguration time is the partial bitstream size over the ICAP bandwidth,
+        # so record the sizes next to the other reports
+        sizes = {
+            f.name: f.stat().st_size
+            for f in sorted(Path(partial_bitfiles_dir).iterdir())
+            if f.is_file() and f.name.startswith("partial_")
+        }
+        with (report_dir / "partial_bitstreams.json").open("w") as fh:
+            json.dump(sizes, fh, indent=2)
 
     pr_resources_json = model.get_metadata_prop("pr_region_resources_json")
     if pr_resources_json is not None and Path(pr_resources_json).is_file():
@@ -2334,6 +2343,7 @@ def step_synthesize_bitfile(model: ModelWrapper, cfg: DataflowBuildConfig) -> Mo
                 partition_model_dir=str(partition_model_dir),
                 reset_pipeline_stages=cfg.reset_pipeline_stages,
                 stream_register_slices=cfg.stream_register_slices,
+                pr_bitstream_compression=cfg.pr_bitstream_compression,
             )
         )
     elif cfg.shell_flow_type == ShellFlowType.VITIS_ALVEO:
