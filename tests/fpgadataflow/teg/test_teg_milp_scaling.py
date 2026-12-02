@@ -357,6 +357,7 @@ def results_dir() -> Path:
 
 
 @pytest.mark.milp_scaling
+@pytest.mark.xslow
 def test_milp_scaling_plan() -> None:
     """Run the configured experiment plan and write sizes, solves and the fit."""
     plan = load_plan()

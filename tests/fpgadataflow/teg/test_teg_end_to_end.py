@@ -305,7 +305,17 @@ def compare_to_baseline(name: str, depths: dict[str, int], baseline: dict[str, i
     return table
 
 
-@pytest.mark.parametrize("name", ["tfc-w1a1", "cnv-w1a1", "mobilenetv1", "resnet18"])
+# The HLS synthesis of the larger models (the templates read the Vitis reports) takes about
+# an hour each, so they are excluded from the CI test variants and run on request only
+E2E_MODELS = [
+    "tfc-w1a1",
+    "cnv-w1a1",
+    pytest.param("mobilenetv1", marks=pytest.mark.xslow),
+    pytest.param("resnet18", marks=pytest.mark.xslow),
+]
+
+
+@pytest.mark.parametrize("name", E2E_MODELS)
 def test_teg_abstract_sim_end_to_end(name: str) -> None:
     """``abstract_sim`` reproduces the ``distributed_sim`` depths up to block granularity."""
     baseline = load_baseline(name)
@@ -318,7 +328,7 @@ def test_teg_abstract_sim_end_to_end(name: str) -> None:
     compare_to_baseline(name, depths, baseline)
 
 
-@pytest.mark.parametrize("name", ["tfc-w1a1", "cnv-w1a1", "mobilenetv1", "resnet18"])
+@pytest.mark.parametrize("name", E2E_MODELS)
 def test_teg_milp_report_end_to_end(name: str) -> None:
     """``milp`` produces the instance-size report; it solves only when the instance is small."""
     cfg_strategy = "milp"
