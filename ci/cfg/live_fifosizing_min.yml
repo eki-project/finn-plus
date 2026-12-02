@@ -4,8 +4,8 @@
 # measures the corners the skip rules would infer and reports mismatches, and one in
 # best-bound node order (both) next to the default depth-first order
 # (ci/experiments/fifosizing_min.json). Meant to validate changes of the measurement path
-# (oracle decision rules, virtual FIFO controller, search rules) at a fraction of the default
-# matrix; collect.py still picks the cheapest result for the follow-up build.
+# (oracle decision rules, virtual FIFO controller, search rules) at a fraction of the research
+# matrix (fifosizing_exp1.json); collect.py still picks the cheapest result for the follow-up build.
 [
     # KWS (MLP)
     {
