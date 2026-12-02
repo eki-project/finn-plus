@@ -1,5 +1,6 @@
 """Driver for live FIFO sizing experiments."""
 
+import gzip
 import json
 import math
 import matplotlib.pyplot as plt
@@ -844,6 +845,11 @@ class FINNLiveFIFOOverlay(FINNInstrumentationOverlay):
         ``upper_bound_factor``, ``node_order``, ``pareto``, ``pareto_cost_limit``,
         ``infer_feasible``, ``feasible_floor``, ``verify_inferred``.
 
+        Next to ``fifo_sizing_report.json`` the experiment writes ``fifo_search_log.json.gz``
+        (``search.search_log_file``) with the evaluation log ``all_iterations`` and the
+        ``skipped_corners`` of the branch-and-bound, compressed, since they grow to hundreds
+        of MB as indented JSON on large designs.
+
         The exported ``fifo_config.json`` holds the realized depths (the tops of the capacity
         plateaus of ``fifo.sv`` for ``"bits"``, the depths attaining the cost of the found
         configuration for ``"primitives"``; never shallower). The report gives the storage
@@ -1054,8 +1060,12 @@ class FINNLiveFIFOOverlay(FINNInstrumentationOverlay):
 
             print("RELAXATION SWEEP COMPLETE")
 
-        # Generate fifo_sizing_report.json
-        search_summary = search_log["search"]
+        # Generate fifo_sizing_report.json. The evaluation log and the skipped corners of the
+        # search go into a compressed side file: with 1e5 evaluations of 100+ FIFOs they are
+        # hundreds of MB as indented JSON (which filled the board's disk once), 1-3 MB gzipped
+        search_summary = dict(search_log["search"])
+        skipped_corners = search_summary.pop("skipped_corners", None)
+        search_log_name = "fifo_search_log.json.gz"
         fifo_report = {
             "error": self.error,
             # realized storage: the capacity fifo.sv builds for every depth times the data width
@@ -1080,11 +1090,12 @@ class FINNLiveFIFOOverlay(FINNInstrumentationOverlay):
                 **search_summary,
                 "realized_fifo_depths": list(fifo_depths),
                 "fifo_capacities": list(final_capacities),
-                "all_iterations": search_log["all_iterations"],
+                "search_log_file": search_log_name,
             },
         }
         if is_binary:
-            # Report block of the original binary search, unchanged for its consumers
+            # Report block of the original binary search, unchanged for its consumers (its
+            # all_iterations live in the search log file as well)
             fifo_report["binary_search"] = {
                 "search_order": search_strategy[len("binary_") :],
                 "stop_condition": stop_condition,
@@ -1092,7 +1103,7 @@ class FINNLiveFIFOOverlay(FINNInstrumentationOverlay):
                 **{
                     k: v
                     for k, v in search_log.items()
-                    if k not in ("search", "result", "cost_model_obj")
+                    if k not in ("search", "result", "cost_model_obj", "all_iterations")
                 },
             }
 
@@ -1105,6 +1116,15 @@ class FINNLiveFIFOOverlay(FINNInstrumentationOverlay):
             fifo_report["fifo_sizes"][fifo] = final_capacities[fifo] * self.fifo_widths[str(fifo)]
         with (Path(report_dir) / "fifo_sizing_report.json").open("w") as f:
             json.dump(fifo_report, f, indent=2)
+        with gzip.open(Path(report_dir) / search_log_name, "wt", compresslevel=6) as f:
+            json.dump(
+                {
+                    "all_iterations": search_log["all_iterations"],
+                    "skipped_corners": skipped_corners or [],
+                },
+                f,
+                separators=(",", ":"),
+            )
 
         # Export measured FIFO settings for use by the follow-up FINN build.
         fifo_config = {

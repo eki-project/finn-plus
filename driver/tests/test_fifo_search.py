@@ -558,7 +558,7 @@ def test_skip_rules_save_oracle_calls_and_keep_the_optimum(feasible_floor):
     assert off.extra["num_skipped_replay"] == off.extra["num_skipped_monotone"] == 0
     for record in on.extra["skipped_corners"]:
         assert oracle.feasible(record["depths"])  # every inferred verdict was right
-        assert (record["witness"] is not None) == (record["rule"] == "replay")
+        assert (record["witness_index"] is not None) == (record["rule"] == "replay")
     # verification mode measures the skipped corners and finds no verdict mismatch
     ctx = make_context(oracle, widths, (8, 8))
     res = run_search(

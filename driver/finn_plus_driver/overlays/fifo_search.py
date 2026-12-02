@@ -1440,12 +1440,13 @@ def search_top_down_bnb(
         if inferred is not None:
             rule, k = inferred
             replayed = feasible_runs[k].result if rule == "replay" else None
+            # compact record (the log of a large search holds 1e5 of them): the corner, the
+            # rule and the log index of the witness run; the box follows from the node tree
             record = {
                 "node": num_nodes,
                 "depths": list(hi),
-                "box": [list(lo), list(hi)],
                 "rule": rule,
-                "witness": list(feasible_runs[k].depths) if k is not None else None,
+                "witness_index": feasible_runs[k].index if k is not None else None,
             }
             if verify_inferred:
                 entry = ctx.cache.evaluate(
@@ -1463,11 +1464,9 @@ def search_top_down_bnb(
                 if not measured_feasible:
                     # the inference was wrong: treat the corner as measured infeasible
                     entry.info["status"] = "FAIL"
-                    entry.info["box"] = [list(lo), list(hi)]
                     num_pruned_infeasible += 1
                     continue
                 entry.info["status"] = "PASS"
-                entry.info["box"] = [list(lo), list(hi)]
                 witness(entry)
                 improve(hi, entry.cost, entry.result, inferred=False)
                 peak = entry.result.peak
@@ -1493,8 +1492,8 @@ def search_top_down_bnb(
                     )
                     entry.info["status"] = "FAIL"
                     break
+            entry.info["box_lo"] = list(lo)
             entry.info["status"] = "PASS" if feasible else "FAIL"
-            entry.info["box"] = [list(lo), list(hi)]
             if not feasible:
                 num_pruned_infeasible += 1
                 continue

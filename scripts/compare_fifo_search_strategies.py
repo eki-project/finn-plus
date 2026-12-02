@@ -18,6 +18,7 @@ artifact API; the rest of the (large) artifact archive can be left out.
 """
 
 import argparse
+import gzip
 import json
 import math
 import re
@@ -108,7 +109,9 @@ def load_reports(runs_output):
                 report = stop_dir / "fifo_sizing_report.json"
                 if report.is_file():
                     with open(report) as f:
-                        per_run.setdefault(stop_dir.name, {})[strategy_dir.name] = json.load(f)
+                        loaded = json.load(f)
+                        loaded["_path"] = str(report)
+                        per_run.setdefault(stop_dir.name, {})[strategy_dir.name] = loaded
         if per_run:
             reports[run_dir] = per_run
     return reports
@@ -143,7 +146,10 @@ def cell(report, best_kb):
             markers += " ✗"
     else:  # report of the driver before the search refactor
         bs = report.get("binary_search", {})
-        evals = len(bs.get("all_iterations", {})) or None
+        evals = (
+            len(bs.get("all_iterations", {}) or load_search_log(report).get("all_iterations", {}))
+            or None
+        )
         duration = bs.get("duration")
         markers = ""
     text = f"{size:.2f} ({evals if evals is not None else '?'}, {fmt_duration(duration)}){markers}"
@@ -154,6 +160,23 @@ def cell(report, best_kb):
     return text
 
 
+def load_search_log(report):
+    """Evaluation log of a report: from ``fifo_search_log.json.gz`` next to it if present.
+
+    The report dict must carry ``_path`` (set by the loader) for the side file to be found;
+    returns an empty dict otherwise or when the file does not exist.
+    """
+    path = report.get("_path")
+    name = (report.get("search") or {}).get("search_log_file")
+    if path is None or name is None:
+        return {}
+    log_path = Path(path).parent / name
+    if not log_path.is_file():
+        return {}
+    with gzip.open(log_path, "rt") as f:
+        return json.load(f)
+
+
 def upper_bound(per_strategy):
     """Cost of the start configuration (paced-mode peak occupancies) across the run's reports.
 
@@ -162,7 +185,9 @@ def upper_bound(per_strategy):
     """
     values = []
     for report in per_strategy.values():
-        first = (report.get("search") or {}).get("all_iterations", {}).get("0")
+        first = load_search_log(report).get("all_iterations", {}).get("0")
+        if first is None:  # reports of the driver before the search log file
+            first = (report.get("search") or {}).get("all_iterations", {}).get("0")
         if first is None:  # report of the driver before the search refactor
             first = report.get("binary_search", {}).get("all_iterations", {}).get("0")
         if first and first.get("total_fifo_size_kB") is not None:

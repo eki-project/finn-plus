@@ -12,6 +12,7 @@ Run from the driver directory with: python -m pytest tests
 
 import pytest
 
+import gzip
 import json
 import numpy as np
 from finn_plus_driver.overlays.fifo_search import (
@@ -38,6 +39,7 @@ from finn_plus_driver.overlays.live_fifo import (
     LiveFIFOOracle,
     evaluation_cap,
 )
+from pathlib import Path
 from test_fifo_search import (
     DEGRADED_INTERVAL,
     DEGRADED_LATENCY,
@@ -276,6 +278,15 @@ def clock(monkeypatch):
     return fake
 
 
+def load_log(report_path):
+    """Evaluation log and skipped corners of a report from its compressed side file."""
+    report_path = Path(report_path)
+    with open(report_path) as f:
+        name = json.load(f)["search"]["search_log_file"]
+    with gzip.open(report_path.parent / name, "rt") as f:
+        return json.load(f)
+
+
 #: Window of the experiment tests: full after 2 polls of the emulation (3 frames per poll)
 WINDOW = 4
 #: Decision rules of the polling oracle that end an evaluation without the cap
@@ -337,18 +348,19 @@ def test_experiment_fifosizing_writes_reports(tmp_path, kwargs):
     assert sizing["interval_degradation"] == 0 and sizing["latency_degradation"] == 0
 
     search = sizing["search"]
+    iterations = load_log(report_dir / "fifo_sizing_report.json")["all_iterations"]
     assert search["search_strategy"] == strategy
-    assert search["all_iterations"]["0"]["fifo_depths"] == [6, 6, 5, 4]
-    assert search["num_evaluations"] == len(search["all_iterations"]) == overlay.num_runs - 1
-    for it in search["all_iterations"].values():
+    assert iterations["0"]["fifo_depths"] == [6, 6, 5, 4]
+    assert search["num_evaluations"] == len(iterations) == overlay.num_runs - 1
+    for it in iterations.values():
         assert "deadlock" in it and "fifo_depths" in it
         assert it["decided_by"] in DECIDED and "undecided" not in it
         assert it["frames"] >= 1 and it["eval_time_s"] >= 0
     assert search["target_interval_cycles"] == FEASIBLE_INTERVAL
     assert search["target_latency_cycles"] == FEASIBLE_LATENCY
     # the target measurement waited for a clean window, every verdict was decided by a rule
-    assert search["all_iterations"]["0"]["decided_by"] == "window_clean"
-    assert search["all_iterations"]["0"]["frames"] >= WINDOW + 1
+    assert iterations["0"]["decided_by"] == "window_clean"
+    assert iterations["0"]["frames"] >= WINDOW + 1
     assert search["window_frames"] == WINDOW
     assert (
         search["evaluation_cap_frames"]
@@ -363,11 +375,8 @@ def test_experiment_fifosizing_writes_reports(tmp_path, kwargs):
     if strategy.startswith("binary_"):
         assert "binary_search" in sizing
         assert sizing["binary_search"]["search_order"] == strategy[len("binary_") :]
-        assert set(sizing["binary_search"]) >= {
-            "fifo_depths",
-            "log_total_fifo_size",
-            "all_iterations",
-        }
+        assert set(sizing["binary_search"]) >= {"fifo_depths", "log_total_fifo_size"}
+        assert "all_iterations" not in sizing["binary_search"]  # in the search log file
         assert not search["optimal_proven"]
     elif "max_evaluations" in kwargs:
         assert search["budget_exhausted"] or search["optimal_proven"]
@@ -430,9 +439,11 @@ def test_bnb_skip_rules_through_the_experiment(tmp_path):
     )
     with open(tmp_path / "top_down_bnb" / "both" / "fifo_sizing_report.json") as f:
         search = json.load(f)["search"]
+    log = load_log(tmp_path / "top_down_bnb" / "both" / "fifo_sizing_report.json")
     assert search["verify_inferred"] and search["feasible_floor"] == "measured"
     assert search["verify_mismatches"]["verdict"] == 0
-    for it in search["all_iterations"].values():
+    assert all("verified_feasible" in c for c in log["skipped_corners"])
+    for it in log["all_iterations"].values():
         regs = it["fifo_depths"]
         assert it["configured"] == [d if d >= UNBOUNDED_DEPTH else max(d, 4) for d in regs]
     assert mock.feasible(search["fifo_depths"])
@@ -449,7 +460,8 @@ def test_batched_capacity_writes(tmp_path):
     with open(tmp_path / "binary_forward" / "both" / "fifo_sizing_report.json") as f:
         search = json.load(f)["search"]
     array = overlay.fifo_controller_0.mmio.array
-    final = search["all_iterations"][str(search["num_evaluations"] - 1)]
+    iterations = load_log(tmp_path / "binary_forward" / "both" / "fifo_sizing_report.json")
+    final = iterations["all_iterations"][str(search["num_evaluations"] - 1)]
     written = [int(array[OP_WRITE_FILL + 256 * i]) for i in range(4)]
     assert written == overlay.capacity_registers(final["fifo_depths"])
 
@@ -476,7 +488,8 @@ def test_default_window_and_cap(tmp_path):
     frames, cap_s = evaluation_cap(FEASIBLE_LATENCY, FEASIBLE_INTERVAL, 4, 100.0, 4.0, 0.002)
     assert search["evaluation_cap_frames"] == frames
     assert search["evaluation_cap_s"] == pytest.approx(cap_s)
-    assert search["all_iterations"]["0"]["frames"] == 6  # 2 polls of 3 frames fill the window
+    first = load_log(tmp_path / "binary_forward" / "both" / "fifo_sizing_report.json")
+    assert first["all_iterations"]["0"]["frames"] == 6  # 2 polls of 3 frames fill the window
     assert "cap_expired" not in search["decisions"]
 
 
@@ -740,7 +753,8 @@ def test_experiment_fifosizing_with_primitive_cost(tmp_path, kwargs):
         # the lower-bound probes and the seed use the start lattice, the exact search its
         # cost-derived box
         lattices.append(lattice.restrict(search["lower_bounds"], search["box_upper"]))
-    for it in search["all_iterations"].values():
+    iterations = load_log(report_dir / "fifo_sizing_report.json")["all_iterations"]
+    for it in iterations.values():
         for i, d in enumerate(it["fifo_depths"]):
             assert (
                 d >= UNBOUNDED_DEPTH
