@@ -39,6 +39,7 @@ namespace lsp {
             ap_uint<clog2(constants::CHUNKS_PER_BEAT + 1)> index;
         };
 
+
         /** Produce the prefix sum for the given valid indices.
         Example:
         For valids:     0, 1, 1, 0, 1, 0
@@ -306,13 +307,48 @@ namespace lsp {
             return difference != 0 && !difference[W - 1];
         }
 
+
+        /* Synthesizeable version of a tuple: std::tuple cannot be disaggregated in hardware.*/
+        template<typename... Ts>
+        struct tuple_t;
+
+        template<typename HeadT>
+        struct tuple_t<HeadT> {
+            HeadT head;
+
+            template<size_t Index, typename std::enable_if<Index == 0, int>::type = 0>
+            auto& get() {
+                #pragma HLS inline
+                return head;
+            }
+        };
+
+        template<typename HeadT, typename NextT, typename... Ts>
+        struct tuple_t<HeadT, NextT, Ts...> {
+            HeadT head;
+            tuple_t<NextT, Ts...> tail;
+
+            template<size_t Index, typename std::enable_if<Index == 0, int>::type = 0>
+            auto& get() {
+                #pragma HLS inline
+                return head;
+            }
+
+            template<size_t Index, typename std::enable_if<Index != 0, int>::type = 0>
+            auto& get() {
+                #pragma HLS inline
+                return tail.template get<Index-1>();
+            }
+        };
+
+
         /** Implementation of visitTuple: one call of `f` per element, only the matching one enabled. */
         template<typename Tuple, typename F, typename R, size_t... Is>
         R _visitTuple(Tuple& tuple, unsigned index, F& f, R result, std::index_sequence<Is...>) {
             #pragma HLS inline
             // C++14 replacement for a fold expression: checks every element index in order. The cast
             // to void is needed because ap_int overloads the comma operator as concatenation
-            int expanded[] = {0, (index == Is ? ((void) (result = f(std::get<Is>(tuple))), 0) : 0)...};
+            int expanded[] = {0, (index == Is ? ((void) (result = f(tuple.template get<Is>())), 0) : 0)...};
             (void) expanded;
             return result;
         }
@@ -321,30 +357,12 @@ namespace lsp {
         `fallback` if no element has that index. Every element can have its own type, so a runtime
         index cannot return a reference; `f` is a generic lambda instead. It must compile for every
         element type, and its result must convert to the type of `fallback`.
-        Works on tuples of objects and on tuples of references (std::tie), e.g. of hls::streams.
         In hardware every element gets its own copy of `f`, only the matching one enabled: no
         multiplexer in front of the elements, one behind them for the result. */
         template<typename... Ts, typename F, typename R>
-        R visitTuple(std::tuple<Ts...>& tuple, unsigned index, F f, R fallback) {
+        R visitTuple(tuple_t<Ts...>& tuple, unsigned index, F f, R fallback) {
             #pragma HLS inline
             return _visitTuple(tuple, index, f, fallback, std::index_sequence_for<Ts...>{});
-        }
-
-        /** Implementation of forEachInTuple: one call of `f` per element. */
-        template<typename Tuple, typename F, size_t... Is>
-        void _forEachInTuple(Tuple& tuple, F& f, std::index_sequence<Is...>) {
-            #pragma HLS inline
-            // C++14 replacement for a fold expression
-            int expanded[] = {0, ((void) f(std::get<Is>(tuple)), 0)...};
-            (void) expanded;
-        }
-
-        /** Call `f` (a generic lambda) on every element of a tuple, in index order. In hardware every
-        element gets its own copy of `f`, all running in parallel. */
-        template<typename... Ts, typename F>
-        void forEachInTuple(std::tuple<Ts...>& tuple, F f) {
-            #pragma HLS inline
-            _forEachInTuple(tuple, f, std::index_sequence_for<Ts...>{});
         }
     }
 

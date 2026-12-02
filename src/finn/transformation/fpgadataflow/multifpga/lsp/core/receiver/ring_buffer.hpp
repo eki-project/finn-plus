@@ -265,7 +265,7 @@ namespace lsp {
 
             template<size_t... Ds, int... Ws, int WritePipelineDelay>
             struct ring_buffers_t<utils::ring_depths_t<Ds...>, utils::stream_widths_t<Ws...>, WritePipelineDelay> {
-                std::tuple<stream_ring_buffer_t<Ws, Ds, WritePipelineDelay>...> rings;
+                helpers::tuple_t<stream_ring_buffer_t<Ws, Ds, WritePipelineDelay>...> rings;
 
                 template<size_t... Is>
                 void _write(
@@ -274,7 +274,7 @@ namespace lsp {
                     ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
                 ) {
                     #pragma HLS inline
-                    int a[] = {0, ((void) std::get<Is>(rings).write(chunks, valids[Is]), 0)...};
+                    int a[] = {0, ((void) rings.template get<Is>().write(chunks, valids[Is]), 0)...};
                     (void) a;
                 }
 
@@ -308,7 +308,7 @@ namespace lsp {
                     hls::stream<ap_uint<Ws>>&... streams
                 ) {
                     #pragma HLS inline
-                    int a[] = {0, ((void) std::get<Is>(rings).pop(streams), 0)...};
+                    int a[] = {0, ((void) rings.template get<Is>().pop(streams), 0)...};
                     (void) a;
                 }
 
