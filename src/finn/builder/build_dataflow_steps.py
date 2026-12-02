@@ -68,6 +68,7 @@ from finn.analysis.fpgadataflow.empirical_qor_estimation import (
     QoRModelSet,
     empirical_power_estimation,
     empirical_res_estimation,
+    node_feature_report,
 )
 from finn.analysis.fpgadataflow.exp_cycles_per_layer import exp_cycles_per_layer
 from finn.analysis.fpgadataflow.folding_violations import folding_violations
@@ -86,6 +87,7 @@ from finn.builder.build_dataflow_config import (
 )
 from finn.builder.passes import step_passes_frontend
 from finn.core.onnx_exec import execute_onnx
+from finn.qor.model_set import NODE_FEATURES_REPORT
 from finn.transformation.fpgadataflow.absorb_into_requant import AbsorbElementwiseOpsIntoRequant
 from finn.transformation.fpgadataflow.annotate_cycles import AnnotateCycles
 from finn.transformation.fpgadataflow.assign_ddr_weight_offsets import AssignMemoryOffset
@@ -1555,23 +1557,50 @@ def generate_empirical_estimate_reports(
 ) -> None:
     """Write empirical (learned) resource and power estimate reports next to the analytical
     ones, if fitted QoR models are available via the FINN_QOR_MODEL_DIR environment variable.
+
+    The feature rows of the hardware nodes (``qor_node_features.json``) are written in any
+    case: they let ci/qor/end2end_models.py evaluate any set of QoR models on the design
+    offline, without the models or their dependencies being present at build time.
     """
+    with (report_dir / f"{NODE_FEATURES_REPORT}{suffix}.json").open("w") as f:
+        json.dump(node_feature_report(model, cfg.synth_clk_period_ns), f, indent=2)
     models = QoRModelSet.load_from_env()
     if models is None:
         log.info("No empirical QoR models available (FINN_QOR_MODEL_DIR), skipping")
         return
     resources: dict[str, dict[str, int | float]] = model.analysis(
-        partial(empirical_res_estimation, fpgapart=cfg._resolve_fpga_part(), models=models)
+        partial(
+            empirical_res_estimation,
+            fpgapart=cfg._resolve_fpga_part(),
+            models=models,
+            clk_period_ns=cfg.synth_clk_period_ns,
+        )
     )
     resources["total"] = aggregate_dict_keys(resources)
     with (report_dir / f"estimate_layer_resources_empirical{suffix}.json").open("w") as f:
         json.dump(resources, f, indent=2)
     power: dict[str, dict[str, float]] = model.analysis(
-        partial(empirical_power_estimation, models=models)
+        partial(empirical_power_estimation, models=models, clk_period_ns=cfg.synth_clk_period_ns)
     )
     power["total"] = aggregate_dict_keys(power)
     with (report_dir / f"estimate_power_empirical{suffix}.json").open("w") as f:
         json.dump(power, f, indent=2)
+
+
+def _estimated_throughput_fps(clock_cycles_per_sec: float, max_cycles: object) -> float | None:
+    """Throughput estimate from the cycles per frame of the slowest node (dataflow_performance).
+
+    Returns None if no node of the model reports an expected cycle count (e.g. a model that
+    only consists of FIFOs or data width converters), as there is nothing to derive it from.
+    """
+    max_cycles = cast("int", max_cycles)
+    if max_cycles <= 0:
+        log.warning(
+            "No node of the model reports its expected cycles per frame, "
+            "skipping the throughput estimate."
+        )
+        return None
+    return clock_cycles_per_sec / max_cycles
 
 
 @register_build_dataflow_step()
@@ -1634,10 +1663,11 @@ def step_generate_estimate_reports(model: ModelWrapper, cfg: DataflowBuildConfig
             )
             # add some more metrics to estimated performance
             n_clock_cycles_per_sec = (10**9) / cfg.synth_clk_period_ns
-            est_fps = n_clock_cycles_per_sec / cast(
-                "int", estimate_network_performance["max_cycles"]
+            est_fps = _estimated_throughput_fps(
+                n_clock_cycles_per_sec, estimate_network_performance["max_cycles"]
             )
-            estimate_network_performance["estimated_throughput_fps"] = est_fps
+            if est_fps is not None:
+                estimate_network_performance["estimated_throughput_fps"] = est_fps
             est_latency_ns = (
                 cast("int", estimate_network_performance["critical_path_cycles"])
                 * cfg.synth_clk_period_ns
@@ -2013,8 +2043,11 @@ def step_out_of_context_synthesis(model: ModelWrapper, cfg: DataflowBuildConfig)
         estimate_network_performance = model.analysis(dataflow_performance)
         # add some more metrics to estimated performance
         n_clock_cycles_per_sec = float(ooc_res_dict["fmax_mhz"]) * (10**6)
-        est_fps = n_clock_cycles_per_sec / cast("int", estimate_network_performance["max_cycles"])
-        ooc_res_dict["estimated_throughput_fps"] = est_fps
+        est_fps = _estimated_throughput_fps(
+            n_clock_cycles_per_sec, estimate_network_performance["max_cycles"]
+        )
+        if est_fps is not None:
+            ooc_res_dict["estimated_throughput_fps"] = est_fps
         with (report_dir / "ooc_synth_and_timing.json").open("w") as f:
             json.dump(ooc_res_dict, f, indent=2)
 
