@@ -233,6 +233,32 @@ def mvu_rtl(
     )
 
 
+def da_mvu_rtl(
+    node: HWCustomOp, prefix: str, in_edge: str, out_edge: str, params: dict[str, int], reps: int
+) -> OpModel:
+    """Model of the distributed-arithmetic core (``mvu_da_axi.sv``, ``mem_mode =
+    internal_embedded``).
+
+    The generated adder graph is a free-running II=1 pipeline of ``CORE_LATENCY`` stages
+    without any control signal; ``mvu_da_axi.sv`` tracks the validity of its beats in a shift
+    register of the same length and catches the results in the same SRL output queue with the
+    same registered output lock as ``mvu_vvu_axi.sv`` (``MAX_IN_FLIGHT = CORE_LATENCY + 2``,
+    ``OBuf[0:MAX_IN_FLIGHT]``). The weight matrix is fully unrolled (``SF = NF = 1``), so the
+    core consumes one input beat per cycle straight from the input stream, which is
+    ``mvu_rtl()`` without the replay buffer. The latency comes from the generated wrapper or,
+    before the HDL exists, from the ``da_latency_cycles`` attribute written by the solver.
+    """
+    latency = int(params.get("CORE_LATENCY", 0)) or int(node.get_nodeattr("da_latency_cycles"))
+    if latency < 1:
+        raise FINNUserError(
+            f"{node.onnx_node.name}: the latency of the distributed-arithmetic core is unknown; "
+            "generate its HDL (PrepareIP) or run MVAU_rtl.prepare_da_solution() first"
+        )
+    m = mvu_rtl(prefix, in_edge, out_edge, reps, 1, 1, latency, queue=latency + 3)
+    m.notes.update({"core": "mvu_da", "source": "wrapper" if params else "attribute"})
+    return m
+
+
 @register("MVAU", "rtl")
 def mvau_rtl(node: HWCustomOp, prefix: str, in_edges: list[str], out_edges: list[str]) -> OpModel:
     """Build the model of an ``MVAU_rtl`` node."""
@@ -245,6 +271,8 @@ def mvau_rtl(node: HWCustomOp, prefix: str, in_edges: list[str], out_edges: list
     simd, pe = int(node.get_nodeattr("SIMD")), int(node.get_nodeattr("PE"))
     sf, nf = mw // simd, mh // pe
     reps = int(np.prod(node.get_folded_input_shape()[:-2]))
+    if node.get_nodeattr("mem_mode") == "internal_embedded":
+        return da_mvu_rtl(node, prefix, in_edges[0], out_edges[0], params, reps)
     version = params.get("VERSION", 1)
     segmentlen = params.get("SEGMENTLEN", 0)
     int8 = uses_int8_core(params)

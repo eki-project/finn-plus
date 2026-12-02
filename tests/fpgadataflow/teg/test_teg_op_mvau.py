@@ -116,6 +116,9 @@ CONFIGS = [
     (12, 6, 6, 2, (1, 2, 2), "internal_embedded"),  # SF = 2, NF = 3, four vectors, 24 its
     (32, 4, 4, 4, (1, 4), "internal_embedded"),  # SF = 8, NF = 1, four vectors, 32 its
     (64, 8, 4, 2, (1,), "internal_decoupled"),  # weights from a stream (driven unstalled)
+    # WMEM = 1 and a single input vector: the loop has one iteration and the top function
+    # itself is pipelined (style=flp, see MVAU_hls.single_iteration_per_call)
+    (8, 4, 8, 4, (1,), "internal_embedded"),
 ]
 
 

@@ -481,13 +481,21 @@ def labelselect_hls(
     node: HWCustomOp, prefix: str, in_edges: list[str], out_edges: list[str]
 ) -> OpModel:
     """``LabelSelect_Batch`` (``maxpool.h:199-240``): per image ``NumClasses/PE`` pipelined
-    reads, then ``NumTop`` writes in a plain loop; the outer image loop is not pipelined."""
+    reads, then ``NumTop`` writes in a plain loop; the outer image loop is not pipelined.
+
+    With all labels in one beat and a single label out (``PE == Labels``, ``K == 1``) the
+    loops have one iteration each and ``LabelSelect_hls`` pipelines the top function itself:
+    one iteration per image that reads and writes (``mvau_hls`` style).
+    """
     labels, pe, k = node.get_nodeattr("Labels"), node.get_nodeattr("PE"), node.get_nodeattr("K")
     reps = int(np.prod(node.get_nodeattr("numInputVectors")))
     its: list[Iteration] = []
-    for _ in range(reps):
-        its += [((in_edges[0],), ())] * (labels // pe)
-        its += [((), (out_edges[0],))] * k
+    if labels // pe == 1 and k == 1:
+        its = [((in_edges[0],), (out_edges[0],))] * reps
+    else:
+        for _ in range(reps):
+            its += [((in_edges[0],), ())] * (labels // pe)
+            its += [((), (out_edges[0],))] * k
     return flp_loop(prefix, its, loop_params(node))
 
 

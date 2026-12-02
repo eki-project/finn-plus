@@ -76,8 +76,9 @@ class HLSLoopParams:
     #: top-level initiation interval and loop trip count (per frame), when reported
     interval: int | None = None
     trip_count: int | None = None
-    #: True when the loop is in the top function (inlined); a loop in a non-inlined
-    #: sub-function enters one cycle later after reset (the call from the top FSM)
+    #: True when the loop is in the top function (inlined) or the top function itself is the
+    #: pipeline (``PipelineType yes(flp)`` without loops, one iteration per frame); a loop in
+    #: a non-inlined sub-function enters one cycle later after reset (the call from the top FSM)
     top_level: bool = True
     #: True when the top function is a ``#pragma HLS dataflow`` region: its processes run
     #: continuously (no per-frame invocation, no output drain between frames)
@@ -129,6 +130,17 @@ def parse_pipeline_type(xml_path: Path) -> tuple[str, int]:
     text = (el.text or "").strip() if el is not None else ""
     m = re.search(r"delay=(\d+)", text)
     return text, int(m.group(1)) if m else 0
+
+
+def parse_pipeline_depth(xml_path: Path) -> int | None:
+    """Top-level ``PipelineDepth`` of the report (set when the function itself is pipelined)."""
+    root = ET.parse(xml_path).getroot()
+    el = root.find("PerformanceEstimates/SummaryOfOverallLatency/PipelineDepth")
+    if el is None or el.text is None:
+        return None
+    with contextlib.suppress(ValueError):
+        return int(el.text)
+    return None
 
 
 def parse_interval(xml_path: Path) -> int | None:
@@ -250,7 +262,15 @@ def hls_loop_params(node: HWCustomOp) -> HLSLoopParams:
     params.dataflow = "dataflow" in ptype
     params.interval = parse_interval(xml)
     loops = parse_loop_latencies(xml)
-    if not loops:
+    function_pipeline = not loops and ptype.startswith("yes")
+    if function_pipeline:
+        # the top function itself is pipelined (``#pragma HLS pipeline style=flp`` on tops
+        # whose loop has a single iteration, e.g. a fully unrolled MVAU_hls with one input
+        # vector or a LabelSelect with all labels in one beat): one iteration per frame,
+        # frames follow back to back at the reported interval, no sub-function invocation
+        params.depth = parse_pipeline_depth(xml)
+        params.trip_count = 1
+    elif not loops:
         # loop inside a non-inlined sub-function: use its report for depth/trips/delay
         params.top_level = False
         for other in sorted(xml.parent.glob("*_csynth.xml")):
@@ -280,7 +300,7 @@ def hls_loop_params(node: HWCustomOp) -> HLSLoopParams:
                 target = params.read_stage if op == "read" else params.write_stage
                 if port not in target:
                     target[port] = stage
-    if not params.rewind and not params.dataflow:
+    if not params.rewind and not params.dataflow and not function_pipeline:
         log.warning(
             f"HLS node {node.onnx_node.name}: top-level pipeline type '{ptype}' is not "
             "auto-rewind; the loop model assumes an idle gap of interval - trip count between "

@@ -85,7 +85,8 @@ def make_mvau_model(
         noActivation=1,
         numInputVectors=vecs,
         mem_mode=mem_mode,
-        resType="dsp",
+        # the distributed-arithmetic core (embedded weights) is LUT-only
+        resType="lut" if mem_mode == "internal_embedded" else "dsp",
         preferred_impl_style="rtl",
     )
     graph = helper.make_graph(nodes=[node], name="mvau_graph", inputs=[inp], outputs=[outp])
@@ -121,6 +122,9 @@ CONFIGS = [
     (12, 6, 6, 2, (1, 2, 2), "internal_decoupled"),  # SF = 2, NF = 3, four vectors
     (8, 4, 4, 4, (1, 4), "internal_decoupled"),  # SF = 2, NF = 1: replay buffer bypassed
     (4, 8, 4, 2, (1, 4), "internal_decoupled"),  # SF = 1, NF = 4: one result per cycle
+    # fully unrolled embedded weights: the distributed-arithmetic core (mvu_da_axi.sv)
+    (8, 4, 8, 4, (1, 4), "internal_embedded"),
+    (16, 6, 16, 6, (1, 2, 3), "internal_embedded"),
 ]
 
 
@@ -139,7 +143,8 @@ def test_teg_op_mvau_rtl(cfg: tuple, kind: str, finn_test_seed: int) -> None:
     # the weight stream port of the wrapper (fed by the memstream only at IPI level): one
     # PE x SIMD word per core iteration, i.e. NF * SF per input vector, driven without stalls
     sf = inst.get_nodeattr("MW") // inst.get_nodeattr("SIMD")
-    extra = {"in1_V": tokens_out(inst) * sf}
+    embedded = inst.get_nodeattr("mem_mode") == "internal_embedded"  # DA core: no weight port
+    extra = {} if embedded else {"in1_V": tokens_out(inst) * sf}
     xsi = run_xsi(model, frames, in_pat, out_pat, extra_inputs=extra)
     model_in, model_out = run_abstract(model, frames, in_pat, out_pat)
     xsi_in, xsi_out = xsi.relative()

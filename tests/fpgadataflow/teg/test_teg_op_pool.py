@@ -134,6 +134,8 @@ CONFIGS = [
     # ("LabelSelect", labels, PE, K)
     ("LabelSelect", 10, 1, 1),
     ("LabelSelect", 16, 4, 3),
+    # all labels in one beat, one label out: the top function itself is pipelined
+    ("LabelSelect", 10, 10, 1),
 ]
 
 
@@ -147,7 +149,8 @@ def test_teg_op_pool_hls(
     cfg: tuple, kind: str, finn_test_seed: int, request: pytest.FixtureRequest
 ) -> None:
     """XSI and the abstract model must produce identical handshake traces."""
-    if cfg[0] == "LabelSelect":
+    if cfg[0] == "LabelSelect" and (cfg[1] // cfg[2] > 1 or cfg[3] > 1):
+        # (the single-beat variant with a pipelined top function is modelled exactly)
         request.node.add_marker(
             pytest.mark.xfail(
                 reason="LabelSelect_Batch: the top-level FSM calls an outlined pipelined read "
