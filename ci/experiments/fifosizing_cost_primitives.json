@@ -5,7 +5,7 @@
     "PAF": {
       "rails": [
         "0V85",
-        "3V3"
+        "1V2_PL"
       ],
       "sensors": []
     }
@@ -18,7 +18,15 @@
       "functions": [
         {
           "function_name": "experiment_fifosizing",
-          "kwargs": {"search_strategy": "top_down_bnb", "stop_condition": "both", "relaxation": 0.0, "seed_strategy": "binary_largest_first", "report_name": "top_down_bnb_seed_binary", "max_runtime_s": 600, "cost_model": "primitives"}
+          "kwargs": {
+            "search_strategy": "top_down_bnb",
+            "stop_condition": "both",
+            "relaxation": 0.0,
+            "seed_strategy": "binary_largest_first",
+            "report_name": "top_down_bnb_seed_binary",
+            "max_runtime_s": 600,
+            "cost_model": "primitives"
+          }
         }
       ]
     }

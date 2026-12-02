@@ -12,6 +12,8 @@ import time
 import yaml
 from collections.abc import Callable, Iterable
 from datetime import date
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
 from dvc.repo import Repo
 from dvclive import Live
 from pathlib import Path
@@ -19,6 +21,8 @@ from typing import Any, ClassVar, cast
 
 # Metric selection/aggregation config, shipped next to this script
 COLLECT_CFG_PATH = Path(__file__).resolve().parent / "collect.yaml"
+
+from finn.benchmarking import exchange  # noqa: E402
 
 
 def delete_dir_contents(directory: str | Path) -> None:
@@ -31,6 +35,12 @@ def delete_dir_contents(directory: str | Path) -> None:
                 shutil.rmtree(entry)
         except Exception as e:  # noqa: PERF203  (one failure must not stop the cleanup)
             print(f"Failed to delete {entry}. Reason: {e}")
+
+
+def artifact_reports_dir(kind, id, is_followup=False):
+    """Reports directory of one run in the build or measurement artifacts (see
+    finn.benchmarking.exchange for where these live)."""
+    return exchange.run_dir(kind, id, is_followup) / "reports"
 
 
 def retry(fn: Callable[[], Any], description: str, attempts: int = 4, base_delay: int = 10) -> Any:
@@ -63,13 +73,10 @@ def retry(fn: Callable[[], Any], description: str, attempts: int = 4, base_delay
 
 def open_json_report(run_id: int, report_name: str, is_followup: bool = False) -> dict | None:
     """Open JSON report from build or measurement artifacts."""
-    # TODO: handle followup setting better
-    # look in both, build & measurement, artifacts
-    suffix = "_followup" if is_followup else ""
-    for artifacts_dir in (f"build_artifacts{suffix}", f"measurement_artifacts{suffix}"):
-        path = Path(artifacts_dir) / "runs_output" / f"run_{run_id}" / "reports" / report_name
+    for kind in ("build", "measurement"):
+        path = artifact_reports_dir(kind, run_id, is_followup) / report_name
         if path.is_file():
-            with path.open() as f:
+            with open(path, "r") as f:
                 return json.load(f)
     return None
 
@@ -82,42 +89,6 @@ def classify_run(params: dict) -> str:
     if params.get("auto_fifo_depths"):
         return "live_fifo"
     return "live_fifo_followup"
-
-
-def generate_power_report(rails_names: list[str], experiment_reports_path: Path) -> dict | None:
-    """Average the per-rail power measurements found under the given report path."""
-    if not experiment_reports_path.is_dir():
-        return None
-    for report_dir in experiment_reports_path.iterdir():
-        power_measurements = [
-            m
-            for m in report_dir.iterdir()
-            if m.name.startswith(report_dir.name) and m.name.endswith(".json")
-        ]
-        if power_measurements:
-            per_file_averages = []
-            for file in power_measurements:
-                with file.open() as f:
-                    report = json.load(f)
-                rails = report.get("rails", [])
-                per_file_averages.append(
-                    {
-                        key: sum(r[key] for r in rails if key in r) / len(rails)
-                        for key in rails_names
-                    }
-                )
-                averaged = {
-                    "avg_" + key: sum(a[key] for a in per_file_averages) / len(per_file_averages)
-                    for key in rails_names
-                }
-                min_values = {
-                    "min_" + key: min(a[key] for a in per_file_averages) for key in rails_names
-                }
-                max_values = {
-                    "max_" + key: max(a[key] for a in per_file_averages) for key in rails_names
-                }
-                return {**averaged, **min_values, **max_values}
-    return None
 
 
 def generate_metric_plots(metric_reports: dict, file: str) -> None:
@@ -287,17 +258,24 @@ class DVCLoggerHelper:
         self,
         experiment_name: str,
         experiment_msg: str,
-        run_id: int,
+        id: int,
         params: dict,
         is_followup: bool = False,
+        dvc_experiments: bool = True,
     ) -> None:
-        """Initialize DVC logger with experiment details."""
-        self.id = run_id
+        """Initialize DVC logger with experiment details.
+
+        ``dvc_experiments=False`` (``--no-dvc-experiments``) disables the DVC experiment of
+        every run regardless of its ``store_results_in_dvc_experiment`` parameter, e.g. when
+        re-collecting runs built before microbenchmarks stopped tracking experiments."""
+        self.id = id
         self.is_followup = is_followup
         self.experiment_name = experiment_name
 
         # extract logging settings from params
-        self.store_as_experiment = params["params"].get("store_results_in_dvc_experiment", True)
+        self.store_as_experiment = dvc_experiments and params["params"].get(
+            "store_results_in_dvc_experiment", True
+        )
         self.store_as_data = params["params"].get("store_results_in_dvc_data", False)
 
         if self.store_as_experiment:
@@ -541,6 +519,13 @@ class ExperimentComparator:
     _IGNORED_PARAM_KEYS: ClassVar[set[str]] = {
         "store_results_in_dvc_experiment",
         "store_results_in_dvc_data",
+        # legacy key of old microbenchmark configs that never had an effect
+        "dut_duplication",
+        # which reports/artifacts a build writes does not change the implementation (same
+        # as finn.qor.params_key.IRRELEVANT_PARAMS)
+        "generate_outputs",
+        # time limit per tool call of a microbenchmark build
+        "tool_timeout_s",
         "validation_dataset",
         # selects the experiments measured on the board, not what is built
         "experiments_config",
@@ -895,38 +880,54 @@ if __name__ == "__main__":
         action="store_true",
         help="Indicate this is a follow-up run (prevents generating new follow-up configs)",
     )
+    parser.add_argument(
+        "--no-dvc-experiments",
+        action="store_true",
+        help="Save no DVC experiments (and compare nothing), whatever the runs' "
+        "store_results_in_dvc_experiment says; the CI passes it for the microbenchmark "
+        "configs that feed the QoR database (sampling and smoke configs)",
+    )
+    parser.add_argument(
+        "--no-enforce-comparison",
+        action="store_true",
+        help="Compare against the reference experiments where they exist, but never fail on "
+        "a deviation or a missing reference; the CI passes it for microbenchmark grids that "
+        "keep their results as DVC experiments and have no known-good reference",
+    )
     args = parser.parse_args()
 
-    artifacts_suffix = "_followup" if args.followup else ""
-    build_artifacts_dir = Path(f"build_artifacts{artifacts_suffix}")
-    measurement_artifacts_dir = Path(f"measurement_artifacts{artifacts_suffix}")
-    run_dir_list = [p.name for p in (build_artifacts_dir / "runs_output").iterdir()]
-    print("Looking for runs in build artifacts")
-    run_ids = []
-    for run_dir in run_dir_list:
-        if run_dir.startswith("run_"):
-            run_id = int(run_dir[4:])
-            run_ids.append(run_id)
-    run_ids.sort()
-    print(f"Found {len(run_ids)} runs")
+    print(exchange.describe())
+    print(
+        "Looking for runs in build artifacts (%s)" % exchange.artifacts_dir("build", args.followup)
+    )
+    # only runs the build job marked as complete (old trees without markers: all runs)
+    run_ids = exchange.list_run_ids("build", args.followup)
+    print("Found %d runs" % len(run_ids))
 
-    follow_up_bench_cfg = []
-    microbench_result_data = {}
-    metric_reports = {}
+    follow_up_bench_cfg = list()
+    microbench_result_data = dict()
+    metric_reports = dict()
+    run_index = dict()
     fail = False
     fail_missing_comparison = False
 
+    # id of the pipeline that built the runs (differs from CI_PIPELINE_ID when re-collecting)
+    pipeline_id = collect_fn.collected_pipeline_id()
+    if pipeline_id != os.environ.get("CI_PIPELINE_ID", ""):
+        print("Re-collecting the runs of pipeline %s" % pipeline_id)
+    build_commit = None
+
     for run_id in run_ids:
-        print(f"Processing run {run_id}")
+        print("Processing run %d" % run_id)
         if args.followup:
-            experiment_name = "CI_" + os.environ.get("CI_PIPELINE_ID") + "_followup_" + str(run_id)
+            experiment_name = "CI_" + pipeline_id + "_followup_" + str(run_id)
         else:
-            experiment_name = "CI_" + os.environ.get("CI_PIPELINE_ID") + "_" + str(run_id)
+            experiment_name = "CI_" + pipeline_id + "_" + str(run_id)
         experiment_msg = (
             "[CI] "
             + os.environ.get("CI_PIPELINE_NAME")
             + " ("
-            + os.environ.get("CI_PIPELINE_ID")
+            + pipeline_id
             + "_"
             + str(run_id)
             + ")"
@@ -936,11 +937,24 @@ if __name__ == "__main__":
         metadata_bench = open_json_report(run_id, "metadata_bench.json", args.followup)
         params = {"params": metadata_bench["params"]}
         run_kind = "live_fifo_followup" if args.followup else classify_run(metadata_bench["params"])
-        # Only standard builds are held against the regression tolerances of the compare tag
-        enforce_comparison = run_kind == "standard"
-        print(f"Run {run_id} classified as '{run_kind}' (enforce_comparison={enforce_comparison})")
+        # Only standard builds are held against the regression tolerances of the compare tag.
+        # Randomly sampled microbenchmark configurations are new by construction, so there is
+        # no reference experiment they could be compared against.
+        is_sampled = "sampling" in metadata_bench
+        enforce_comparison = (
+            run_kind == "standard" and not is_sampled and not args.no_enforce_comparison
+        )
+        print(
+            "Run %d classified as '%s'%s (enforce_comparison=%s)"
+            % (run_id, run_kind, ", randomly sampled" if is_sampled else "", enforce_comparison)
+        )
         with DVCLoggerHelper(
-            experiment_name, experiment_msg, run_id, params, is_followup=args.followup
+            experiment_name,
+            experiment_msg,
+            run_id,
+            params,
+            is_followup=args.followup,
+            dvc_experiments=not args.no_dvc_experiments,
         ) as dvc_logger:
             # optional metadata logged by builder
             metadata_builder = open_json_report(run_id, "metadata_builder.json", args.followup)
@@ -972,6 +986,15 @@ if __name__ == "__main__":
                 if status_builder == "failed":
                     status = "failed"
             dvc_logger.log_metric("", "status", status)
+            run_index["run_%d" % run_id] = {
+                "status": status,
+                "dut": metadata_bench["params"].get("dut"),
+                "build_dir": str(exchange.run_dir("build", run_id, args.followup)),
+                "measurement_dir": str(exchange.run_dir("measurement", run_id, args.followup)),
+                "measured": exchange.is_done(
+                    exchange.run_dir("measurement", run_id, args.followup)
+                ),
+            }
 
             # verification steps
             if "output" in metadata_bench and "builder_verification" in metadata_bench["output"]:
@@ -1125,55 +1148,81 @@ if __name__ == "__main__":
             )
 
             # post_synth_resources.json (shell synth / step_synthesize_bitfile)
-            # special handling for microbenchmarks to extract only the relevant layer
+            # special handling for microbenchmarks to extract only the DUT node: the DUT
+            # writes its node name/op_type into dut_info.json (legacy artifacts: op_type
+            # substring per DUT name)
+            synth_resources = ["LUT", "FF", "SRL", "DSP", "BRAM_18K", "BRAM_36K", "URAM"]
             report_hierarchy_level = "(top)"
-            if metadata_bench["params"]["dut"] == "mvau":
+            dut_name = metadata_bench["params"]["dut"]
+            dut_node_name = (dut_info_report or {}).get("dut_node_name")
+            dut_op_type = (dut_info_report or {}).get(
+                "dut_op_type"
+            ) or collect_fn.LEGACY_DUT_OPTYPE.get(dut_name)
+            if dut_node_name or dut_op_type:
                 resource_report = open_json_report(
                     run_id, "post_synth_resources.json", args.followup
                 )
                 if resource_report:
-                    for key in resource_report:
-                        if "MVAU" in key:
-                            report_hierarchy_level = key
-                            break
-                    if report_hierarchy_level == "(top)":
-                        print("ERROR: No MVAU found in post_synth_resources.json")
+                    found = collect_fn.find_dut_hierarchy(
+                        resource_report, dut_node_name, dut_op_type
+                    )
+                    dvc_logger.log_metric(
+                        prefix="synth/", name="dut_hierarchy_found", value=int(found is not None)
+                    )
+                    if found is None:
+                        print(
+                            "ERROR: DUT node %s (%s) not found (or ambiguous) in "
+                            "post_synth_resources.json, resources not logged"
+                            % (dut_node_name, dut_op_type)
+                        )
                         fail = True
-            # TODO: also do this for other reports or make it optional/configurable
+                        report_hierarchy_level = None
+                    else:
+                        report_hierarchy_level = found
+                        # everything else (expected: only the TLastMarker) is logged
+                        # separately as a detector for unexpectedly inserted nodes
+                        extra = collect_fn.sum_extra_hierarchies(
+                            resource_report, found, synth_resources
+                        )
+                        for name, value in extra.items():
+                            dvc_logger.log_metric(
+                                prefix="synth/resources_extra/", name=name, value=value
+                            )
 
-            dvc_logger.log_nested_metrics_from_report(
-                "post_synth_resources.json",
-                report_hierarchy_level,
-                [
-                    "LUT",
-                    "FF",
-                    "SRL",
-                    "DSP",
-                    "BRAM_18K",
-                    "BRAM_36K",
-                    "URAM",
-                ],
-                prefix="synth/resources/",
+            if report_hierarchy_level is not None:
+                dvc_logger.log_nested_metrics_from_report(
+                    "post_synth_resources.json",
+                    report_hierarchy_level,
+                    synth_resources,
+                    prefix="synth/resources/",
+                )
+
+            # post route timing of the whole design: Vivado writes the bitfile even with
+            # negative slack, so record it (the QoR database drops runs that missed timing)
+            wns = collect_fn.parse_wns(
+                os.path.join(
+                    str(artifact_reports_dir("build", run_id, args.followup)),
+                    "post_route_timing.rpt",
+                )
             )
+            if wns is not None:
+                dvc_logger.log_metric(prefix="synth/timing/", name="WNS", value=wns)
+                dvc_logger.log_metric(prefix="synth/timing/", name="met", value=int(wns >= 0))
 
-            # post synth timing report
-            # TODO: only exported as post_route_timing.rpt, not .json
-
-            # power estimation
+            # power estimation (microbenchmarks no longer run this step)
             dvc_logger.log_all_metrics_from_report(
                 "power_estimate_summary.json", prefix="vivado_estimate/power/"
             )
 
             # power measurement
-            experiment_reports_path = (
-                measurement_artifacts_dir / "runs_output" / f"run_{run_id}" / "reports"
-            )
-            power = generate_power_report(
-                ["0V85_power", "3V3_power", "total_power"], experiment_reports_path
-            )
+            experiment_reports_path = artifact_reports_dir("measurement", run_id, args.followup)
+            # rails as recorded (ci/experiments/*.json: 0V85 + 1V2_PL plus their total)
+            power = collect_fn.generate_power_report(None, experiment_reports_path)
             if power:
-                for name, value in power.items():
-                    dvc_logger.log_metric(prefix="measurement/power/", name=name, value=value)
+                for name, value in collect_fn.power_metrics(power).items():
+                    prefix, _, metric = name.rpartition("/")
+                    prefix = "measurement/power/" + (prefix + "/" if prefix else "")
+                    dvc_logger.log_metric(prefix=prefix, name=metric, value=value)
 
             # measurement metric logging
             exp = ExperimentMetricsLogger(dvc_logger, COLLECT_CFG_PATH)
@@ -1187,15 +1236,21 @@ if __name__ == "__main__":
             # ARTIFACTS
             # Log build reports as they come from GitLab artifacts,
             # but copy them to a central dir first so all runs share the same path
+            run_report_dir1 = str(artifact_reports_dir("build", run_id, args.followup))
+            run_report_dir2 = str(artifact_reports_dir("measurement", run_id, args.followup))
             dvc_report_dir = "reports"
             Path(dvc_report_dir).mkdir(parents=True, exist_ok=True)
             delete_dir_contents(dvc_report_dir)
-            for artifacts_dir in (build_artifacts_dir, measurement_artifacts_dir):
-                run_report_dir = artifacts_dir / "runs_output" / f"run_{run_id}" / "reports"
-                if run_report_dir.is_dir():
+            for run_report_dir in (run_report_dir1, run_report_dir2):
+                if os.path.isdir(run_report_dir):
                     shutil.copytree(run_report_dir, dvc_report_dir, dirs_exist_ok=True)
             dvc_logger.log_artifact(dvc_report_dir)
 
+            if build_commit is None:
+                done_info = (
+                    exchange.read_done(exchange.run_dir("build", run_id, args.followup)) or {}
+                )
+                build_commit = done_info.get("commit") or os.environ.get("CI_COMMIT_SHA")
             # Save microbenchmark results in a list per DUT for later aggregation
             dut = params["params"]["dut"]
             if dut not in microbench_result_data:
@@ -1207,10 +1262,7 @@ if __name__ == "__main__":
         if run_kind == "live_fifo":
             # Choose the search strategy with the lowest fifo_size_total_kB
             lfs_base_dir = (
-                Path("measurement_artifacts")
-                / "runs_output"
-                / f"run_{run_id}"
-                / "reports"
+                Path(artifact_reports_dir("measurement", run_id))
                 / "experiment_fifosizing"
                 / "exp_itr_1"
             )
@@ -1239,15 +1291,18 @@ if __name__ == "__main__":
                     f"Selecting search strategy '{best_search_strategy}' with "
                     f"fifo_size_total_kB={best_fifo_size:.2f}"
                 )
+                # copy the selected configs into a small GitLab artifact so the follow-up
+                # build (on another runner) does not depend on the exchange path layout
+                followup_inputs_dir = Path("followup_inputs") / f"run_{run_id}"
+                followup_inputs_dir.mkdir(parents=True, exist_ok=True)
+                selected_dir = lfs_base_dir / best_search_strategy / "both"
                 # str: the paths go into the JSON follow-up config
-                folding_config_path = str(
-                    lfs_base_dir / best_search_strategy / "both" / "folding_config.json"
-                )
-                fifo_config_path = str(
-                    lfs_base_dir / best_search_strategy / "both" / "fifo_config.json"
-                )
-                # No check that the two files exist: a follow-up build that fails on a
-                # missing config is preferred over a follow-up run that is silently dropped
+                folding_config_path = str(followup_inputs_dir / "folding_config.json")
+                fifo_config_path = str(followup_inputs_dir / "fifo_config.json")
+                # A missing config file fails the copy loudly, which is preferred over a
+                # follow-up run that is silently dropped
+                shutil.copy(selected_dir / "folding_config.json", folding_config_path)
+                shutil.copy(selected_dir / "fifo_config.json", fifo_config_path)
                 print(
                     f"Creating follow-up experiment config using folding config "
                     f"{folding_config_path} "
@@ -1272,13 +1327,23 @@ if __name__ == "__main__":
                 follow_up_bench_cfg.append(configuration)
 
         # Always aggregate/compare/plot metrics, but only enforce the result for standard builds
-        try:
-            comp = ExperimentComparator(dvc_logger, COLLECT_CFG_PATH)
-            metrics = comp.aggregate_metrics_across_reports()
-        except Exception as e:
-            print(f"ERROR: Metric aggregation raised an exception for run {run_id}: {e}")
+        if not dvc_logger.store_as_experiment:
+            # The comparison runs on DVC experiments (current and ci_known_good references).
+            # Runs without experiment tracking (microbenchmarks, store_results_in_dvc_experiment
+            # false) only feed the database, so there is nothing to compare and nothing to enforce.
+            print("Run %d: no DVC experiment tracking, skipping the reference comparison" % run_id)
             metrics = None
-        if metrics is None:
+            enforce_comparison = False
+        else:
+            try:
+                comp = ExperimentComparator(dvc_logger, COLLECT_CFG_PATH)
+                metrics = comp.aggregate_metrics_across_reports()
+            except Exception as e:
+                print("ERROR: Metric aggregation raised an exception for run %d: %s" % (run_id, e))
+                metrics = None
+        if metrics is None and not dvc_logger.store_as_experiment:
+            pass
+        elif metrics is None:
             print(
                 f"{'ERROR' if enforce_comparison else 'WARNING'}: No comparison point found for "
                 f"run {run_id} (kind '{run_kind}')"
@@ -1304,9 +1369,9 @@ if __name__ == "__main__":
             dut_json_path = dut_dir / (
                 date.today().strftime("%Y-%m-%d")
                 + "_"
-                + os.environ.get("CI_COMMIT_SHORT_SHA")
+                + (build_commit or os.environ.get("CI_COMMIT_SHA") or "")[:8]
                 + "_"
-                + os.environ.get("CI_PIPELINE_ID")
+                + pipeline_id
                 + "_"
                 + str(len(microbench_result_data[dut]))
                 + ".json"
@@ -1314,13 +1379,18 @@ if __name__ == "__main__":
             dut_json = {
                 "dut": dut,
                 "date": date.today().strftime("%Y-%m-%d"),
-                "commit": os.environ.get("CI_COMMIT_SHA"),
-                "pipeline_id": os.environ.get("CI_PIPELINE_ID"),
+                "commit": build_commit or os.environ.get("CI_COMMIT_SHA"),
+                "pipeline_id": pipeline_id,
                 "pipeline_name": os.environ.get("CI_PIPELINE_NAME"),
                 "runs": microbench_result_data[dut],
             }
-            print(f"Saving microbenchmark results for {dut} to {dut_json_path}")
-            with dut_json_path.open("w") as f:
+            if pipeline_id != os.environ.get("CI_PIPELINE_ID", ""):
+                dut_json["collected_by"] = {
+                    "pipeline_id": os.environ.get("CI_PIPELINE_ID"),
+                    "commit": os.environ.get("CI_COMMIT_SHA"),
+                }
+            print("Saving microbenchmark results for %s to %s" % (dut, dut_json_path))
+            with open(dut_json_path, "w") as f:
                 json.dump(dut_json, f, indent=2)
 
     # Save aggregated benchmarking config for follow-up job to working dir
@@ -1330,6 +1400,10 @@ if __name__ == "__main__":
         print(f"Saving follow-up bench config as artifact: {followup_artifact_path}")
         with Path(followup_artifact_path).open("w") as f:
             json.dump(follow_up_bench_cfg, f, indent=2)
+
+    # Save an index of all runs (status and where their artifacts live) as artifact
+    with open("run_index%s.json" % ("_followup" if args.followup else ""), "w") as f:
+        json.dump(run_index, f, indent=2)
 
     # Save metric comparison report as JSON
     report_name = "metric_report.json" if not args.followup else "metric_report_followup.json"

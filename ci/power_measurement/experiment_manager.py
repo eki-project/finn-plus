@@ -8,9 +8,32 @@ import multiprocessing
 import os
 import sys
 import time
+import traceback
 from finn_plus_driver import get_driver_class
 from measurement_util import PAF, Recorder
 from pynq import PL
+
+_T0 = time.monotonic()
+
+
+def em_log(msg):
+    """Print an experiment manager log line prefixed with the seconds elapsed since import.
+
+    The board trace carries no timestamps, so these stamps are the only way to attribute the
+    per-run measurement time (overlay load, warmup, experiment, report writing).
+    """
+    print(f"[EM +{time.monotonic() - _T0:6.1f}s] {msg}", flush=True)
+
+
+def em_reset_clock():
+    """Restart the elapsed-time reference of em_log (called once per deployment package)."""
+    global _T0
+    _T0 = time.monotonic()
+
+
+# PAF instances per board name: the power analysis library initialises the board's sensors on
+# construction, which a long-lived manager (see serve()) should pay once per process
+_PAF_CACHE = {}
 
 
 class ExperimentManager:
@@ -64,20 +87,32 @@ class ExperimentManager:
 
         # This is not referenced but sets the _paf global variable,
         # which is used by the other classes
-        self._paf = PAF(self._experiment_info.get("global").get("PAF").get("board", None))
+        board = self._experiment_info.get("global").get("PAF").get("board", None)
+        if board not in _PAF_CACHE:
+            _PAF_CACHE[board] = PAF(board)
+        self._paf = _PAF_CACHE[board]
 
     def start_experiments(self):
-        """Main method to commence experimentation.
+        """Run the experiments one after another and return the exit code (0 = all passed).
 
-        Each experiement specified in the configuratin gets executed after another.
+        Experiments with identical driver parameters (same bitstream and settings) share one
+        driver instance, so the bitstream is downloaded and its metadata parsed once per
+        deployment package instead of once per experiment.
         """
         exit_code = 0
+        shared_driver = None
+        shared_params = None
         for experiment in self._experiments:
-            e = experiment.start_experiment()
+            reuse = shared_driver is not None and experiment.params_dict == shared_params
+            e = experiment.start_experiment(shared_driver=shared_driver if reuse else None)
+            if not reuse and experiment._driver_inst is not None:
+                shared_driver = experiment._driver_inst
+                shared_params = experiment.params_dict
             if e != 0:
                 exit_code = 1
-                print(f"[EM] EXPERIMENT {experiment._name} EXITED WITH ERROR: {e}")
-        sys.exit(exit_code)
+                em_log(f"EXPERIMENT {experiment._name} EXITED WITH ERROR: {e}")
+        em_log("ALL EXPERIMENTS DONE")
+        return exit_code
 
 
 class Experiment:
@@ -97,6 +132,13 @@ class Experiment:
         self._bitstream_path = ex_config.get("bitstream_path", None)
         self._report_path = ex_config.get("report_path", None)
         self._record_warmup = ex_config.get("PAF").get("record_warmup", False)
+        # Sampling interval of the power recorder in seconds (default 1 s): short experiments
+        # keep their number of samples by sampling faster
+        self._interval = float(ex_config.get("PAF").get("interval", 1.0))
+        # The recordings are always saved as json; the xlsx export (nothing in CI reads it,
+        # and its first use costs ~10 s of imports on the board) is opt-in
+        self._save_xlsx = bool(ex_config.get("PAF").get("save_xlsx", False))
+        self._driver_inst = None
 
         self._driver_class = ex_config.get("driver_type")
         # Inspect Class functions to get the args
@@ -136,39 +178,51 @@ class Experiment:
         else:
             self._driver_inst = self._driver_class(**self.params_dict)
 
-    def start_experiment(self):
+    def start_experiment(self, shared_driver=None):
         """Main method to start an experiment.
 
         Before an experiment is executed it is initialized and then run
-        with the specified configuration.
+        with the specified configuration. ``shared_driver`` is a driver instance of a
+        previous experiment with the same parameters; it is reused instead of loading the
+        overlay again.
         """
-        print(f"[EM] SETTING UP EXPERIMENT: {self._name}")
-        print(f"[EM] MONITORING RAILS: {self._rails}")
-        print(f"[EM] MONITORING SENSORS: {self._sensors}")
-        self.load_experiment_overlay()
+        em_log(f"SETTING UP EXPERIMENT: {self._name}")
+        em_log(f"MONITORING RAILS: {self._rails}")
+        em_log(f"MONITORING SENSORS: {self._sensors}")
+        if shared_driver is not None:
+            self._driver_inst = shared_driver
+            em_log(f"REUSING LOADED OVERLAY FOR EXPERIMENT: {self._name}")
+        else:
+            self.load_experiment_overlay()
+            em_log(f"OVERLAY LOADED FOR EXPERIMENT: {self._name}")
         if self._power_supply_ip is not None:
-            print(f"[EM] POWER SUPPLY IP: {self._power_supply_ip}")
+            em_log(f"POWER SUPPLY IP: {self._power_supply_ip}")
 
         experiment_path = os.path.join(self._report_path, self._name.replace(" ", "_"))
 
         self._recorder = Recorder(
-            self._rails, self._sensors, self._power_supply_ip, omit_current=True, omit_voltage=True
+            self._rails,
+            self._sensors,
+            self._power_supply_ip,
+            interval=self._interval,
+            omit_current=True,
+            omit_voltage=True,
         )
-        print(f"[EM] STARTING EXPERIMENT: {self._name}")
+        em_log(f"STARTING EXPERIMENT: {self._name}")
 
         for i in range(1, self._iterations + 1):
             iteration_path = os.path.join(experiment_path, f"exp_itr_{i}")
             os.makedirs(iteration_path, exist_ok=True)
             if self._record_warmup:
                 self._recorder.start()
-                print("Record warmup")
+                em_log("RECORDING WARMUP")
 
             for function in self._functions:
                 name = function["function_name"]
                 kwargs = function.get("kwargs", {})
                 kwargs["report_dir"] = iteration_path
 
-                print(f"[EM] STARTING ITERATION {i} OF FUNCTION {name}, KWARGS= {kwargs}")
+                em_log(f"STARTING ITERATION {i} OF FUNCTION {name}, KWARGS= {kwargs}")
                 func = getattr(self._driver_inst, name)
 
                 if self._timeout is None:
@@ -183,17 +237,21 @@ class Experiment:
                 time.sleep(self._warmup)
 
                 if not self._record_warmup and not self._recorder.is_running():
-                    print(f"[EM] STARTING RECORDING AFTER {self._warmup} s OF WARMUP", flush=True)
+                    em_log(f"STARTING RECORDING AFTER {self._warmup} s OF WARMUP")
                     self._recorder.start()
 
                 # wait on DUT to finish
                 p.join()
+                em_log(f"FINISHED ITERATION {i} OF FUNCTION {name}")
 
             # stop & reset recorder and save results
             self._recorder.stop()
-            self._recorder.save_dfs_to_xlsx(experiment_path, f"{self._name}_run_{i}")
+            em_log(f"RECORDER STOPPED FOR ITERATION {i} OF EXPERIMENT: {self._name}")
+            if self._save_xlsx:
+                self._recorder.save_dfs_to_xlsx(experiment_path, f"{self._name}_run_{i}")
             self._recorder.save_dfs_to_json(experiment_path, f"{self._name}_run_{i}")
             self._recorder.reset()
+            em_log(f"RESULTS SAVED FOR ITERATION {i} OF EXPERIMENT: {self._name}")
 
             if (
                 p.exitcode != 0
@@ -203,13 +261,41 @@ class Experiment:
         return 0
 
 
-if __name__ == "__main__":
-    if len(sys.argv) == 3:
-        json_path = os.path.abspath(sys.argv[1])
-        working_dir = sys.argv[2]
+RUN_FINISHED_MARKER = "EM_RUN_FINISHED"
 
-        ex_flow = ExperimentManager(json_path, working_dir)
-        ex_flow.start_experiments()
+
+def run_package(json_path, working_dir):
+    """Measure one deployment package and return its exit code (an exception counts as 1)."""
+    em_reset_clock()
+    try:
+        return ExperimentManager(os.path.abspath(json_path), working_dir).start_experiments()
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        return 1
+
+
+def serve():
+    """Measure the packages handed over on stdin, one ``<settings.json>\t<working dir>`` per line.
+
+    After each package a line ``EM_RUN_FINISHED <exit code>`` is printed; the process ends at
+    EOF. ci/measure.py uses this mode so that the interpreter start, the PYNQ import and the
+    board setup are paid once per job instead of once per package.
+    """
+    for line in sys.stdin:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        json_path, _, working_dir = line.partition("\t")
+        code = run_package(json_path, working_dir)
+        print(f"{RUN_FINISHED_MARKER} {code}", flush=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--serve":
+        serve()
+    elif len(sys.argv) == 3:
+        sys.exit(run_package(sys.argv[1], sys.argv[2]))
     else:
-        print("[EM] ERROR: Provide settings.json path and working directory as argument")
+        em_log("ERROR: Provide settings.json path and working directory as argument, or --serve")
         sys.exit(1)

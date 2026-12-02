@@ -151,7 +151,15 @@ Publication pending
 **Simulation-based FIFO-sizing:** Jungemann, Wintermann et al., "Rapid Dataflow Buffer Sizing for DNNs via Parallel RTL Control-Path Simulation for FINN" (H2RC Workshop at SC '26)
 
 ```bibtex
-Publication pending
+@inproceedings{simfifo,
+  author    = {Jungemann, Linus and Wintermann, Bjarne and Riebler, Heinrich and Jentzsch, Felix and Berganski, Christoph and Plessl, Christian},
+  title     = {{ Rapid Dataflow Buffer Sizing for DNNs via Parallel RTL Control-Path Simulation for FINN }},
+  booktitle = { SC26-W: Workshops of the International Conference for High Performance Computing, Networking, Storage and Analysis },
+  year      = {2026},
+  pages     = {3369-3380},
+  doi       = {10.1109/SCW72768.2026.00371},
+  publisher = {IEEE Computer Society},
+}
 ```
 
 **LiveFIFO:** Jentzsch et al., ["LiveFIFO: FPGA-in-the-Loop Buffer Sizing for Dataflow Accelerators"](https://doi.org/10.1007/978-3-032-29365-7_3) (ARC '26)

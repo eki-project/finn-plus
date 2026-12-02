@@ -63,6 +63,8 @@ qonnx = "1.0.0"
 pandas = "~2.3.1"
 scikit-learn = "~1.7.2"                         # empirical QoR estimation (src/finn/qor)
 matplotlib = "~3.10.9"                          # evaluation plots for QoR estimation
+sympy = "^1.14"                                 # evaluates symbolic QoR models (no Julia needed)
+pysr = { version = "~2.4", optional = true }    # symbolic regression at fit time (needs Julia)
 termcolor = "^2.5.0"
 rich = "^13.9.4"
 click = "^8.1.8"
@@ -109,6 +111,7 @@ test = [
     "pytest-timeout",
     "junitparser",
 ]
+qor-symbolic = ["pysr"]
 all = [
     "pytest",
     "pytest-xdist",
@@ -117,6 +120,7 @@ all = [
     "pytest-rerunfailures",
     "pytest-timeout",
     "junitparser",
+    "pysr",
 ]
 
 
@@ -145,6 +149,7 @@ markers = [
     "bnn_pynq: mark tests that execute Pynq-Z1 BNN tests",
     "bnn_zcu104: mark tests that execute ZCU104 BNN tests",
     "analysis: mark tests that run analysis tests",
+    "qor: mark tests of the empirical QoR estimation and microbenchmark infrastructure",
     "multifpga: mark tests that run multifpga tests",
     "auroraflow: mark tests that check AuroraFlow related functionality"
 ]

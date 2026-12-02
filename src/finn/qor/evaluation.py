@@ -13,6 +13,7 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -54,24 +55,31 @@ MEASURED_RESOURCES = "post_synth_resources"
 
 def plot_regressor_comparison(result: "SelectionResult", out_path: str) -> None:
     """Bar chart of the cross-validated scores (best vs. worst parameter set, error bars =
-    min/max fold) and box plot of the out-of-fold per-sample absolute percentage errors."""
+    min/max fold) and box plots of the out-of-fold per-sample absolute percentage and absolute
+    errors (the latter is the readable one for zero-inflated targets such as DSP/BRAM/URAM)."""
     scores = result.scores.dropna(subset=["mean_score"])
     names = list(scores.index)
     x = np.arange(len(names))
+    with_timing = {"fit_time_s", "single_predict_ms"} <= set(scores.columns)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    # plain arrays for matplotlib: a one-row frame (single regressor) would otherwise hand it
+    # single-element Series, on which it calls float() (pandas FutureWarning)
+    def col(name: str) -> np.ndarray:
+        """Column ``name`` of the score table as a float array."""
+        return scores[name].to_numpy(dtype=float)
+
+    fig, axes = plt.subplots(1, 4 if with_timing else 3, figsize=(26 if with_timing else 20, 5))
+    ax1, ax2, ax3 = axes[:3]
     best_err = [
-        scores["mean_score"] - scores["min_fold_score"],
-        scores["max_fold_score"] - scores["mean_score"],
+        col("mean_score") - col("min_fold_score"),
+        col("max_fold_score") - col("mean_score"),
     ]
     worst_err = [
-        scores["worst_mean_score"] - scores["worst_min_fold_score"],
-        scores["worst_max_fold_score"] - scores["worst_mean_score"],
+        col("worst_mean_score") - col("worst_min_fold_score"),
+        col("worst_max_fold_score") - col("worst_mean_score"),
     ]
-    ax1.bar(x - 0.2, scores["mean_score"], 0.4, yerr=best_err, capsize=4, label="Best params")
-    ax1.bar(
-        x + 0.2, scores["worst_mean_score"], 0.4, yerr=worst_err, capsize=4, label="Worst params"
-    )
+    ax1.bar(x - 0.2, col("mean_score"), 0.4, yerr=best_err, capsize=4, label="Best params")
+    ax1.bar(x + 0.2, col("worst_mean_score"), 0.4, yerr=worst_err, capsize=4, label="Worst params")
     ax1.set_xticks(x)
     ax1.set_xticklabels(names, rotation=45, ha="right")
     ax1.set_ylabel(f"Mean CV {result.scoring}")
@@ -86,6 +94,30 @@ def plot_regressor_comparison(result: "SelectionResult", out_path: str) -> None:
     ax2.set_title("Out-of-fold per-sample error")
     ax2.tick_params(axis="x", rotation=45)
     ax2.grid(True, axis="y", alpha=0.3)
+
+    abs_data = [result.sample_errors[n]["abs_error"].dropna().values for n in names]
+    ax3.boxplot(abs_data, tick_labels=names, showmeans=True, whis=1.5)
+    ax3.set_yscale("symlog")
+    ax3.set_ylabel("Absolute error")
+    ax3.set_title("Out-of-fold per-sample absolute error")
+    ax3.tick_params(axis="x", rotation=45)
+    ax3.grid(True, axis="y", alpha=0.3)
+
+    if with_timing:
+        ax4 = axes[3]
+        ax4.bar(x - 0.2, np.clip(col("fit_time_s"), 1e-4, None), 0.4, label="Fit time (s)")
+        ax4.bar(
+            x + 0.2,
+            np.clip(col("single_predict_ms") / 1e3, 1e-6, None),
+            0.4,
+            label="Single prediction (s)",
+        )
+        ax4.set_yscale("log")
+        ax4.set_xticks(x)
+        ax4.set_xticklabels(names, rotation=45, ha="right")
+        ax4.set_title("Cost (best parameter set)")
+        ax4.legend()
+        ax4.grid(True, axis="y", alpha=0.3)
 
     fig.suptitle(f"Regressor comparison, best: {result.best_name}")
     fig.tight_layout()
@@ -119,19 +151,31 @@ def plot_learning_curve(curve: pd.DataFrame, out_path: str) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
+#: Metrics reported by :func:`error_metrics`, in table order
+ERROR_METRICS = ("RMSE", "MAE", "MAPE", "n", "n_zero")
+
+
 def error_metrics(actual: pd.Series, predicted: pd.Series) -> dict[str, float]:
-    """RMSE, MAPE (excluding actual == 0) and sample count over the jointly valid entries."""
+    """RMSE, MAE, MAPE (excluding actual == 0), sample count and number of zero targets over
+    the jointly valid entries. MAPE is NaN if no target is nonzero (zero-inflated resources
+    such as DSP/URAM), so MAE is the metric to look at there."""
     valid = ~(actual.isna() | predicted.isna())
     a, p = actual[valid].astype(float), predicted[valid].astype(float)
     if len(a) == 0:
-        return {"RMSE": np.nan, "MAPE": np.nan, "n": 0}
+        return {"RMSE": np.nan, "MAE": np.nan, "MAPE": np.nan, "n": 0, "n_zero": 0}
     nonzero = a != 0
     mape = (
         float(np.mean(np.abs((p[nonzero] - a[nonzero]) / a[nonzero])) * 100)
         if nonzero.any()
         else np.nan
     )
-    return {"RMSE": float(np.sqrt(np.mean((p - a) ** 2))), "MAPE": mape, "n": len(a)}
+    return {
+        "RMSE": float(np.sqrt(np.mean((p - a) ** 2))),
+        "MAE": float(np.mean(np.abs(p - a))),
+        "MAPE": mape,
+        "n": len(a),
+        "n_zero": int((~nonzero).sum()),
+    }
 
 
 def estimation_error_table(
@@ -140,7 +184,7 @@ def estimation_error_table(
     estimate_cols: dict[str, str],
     subsets: dict[str, pd.Series] | None = None,
 ) -> pd.DataFrame:
-    """Compare estimators (rows) on data subsets (columns) by RMSE and MAPE.
+    """Compare estimators (rows) on data subsets (columns) by RMSE, MAE and MAPE.
 
     Args:
         df: Samples with actual and estimated values as columns.
@@ -159,7 +203,7 @@ def estimation_error_table(
             subsets["RTL"] = df["params.backend"] == "rtl"
         if "params.sparsity_type" in df.columns:
             subsets["Sparse"] = df["params.sparsity_type"] == "unstructured"
-    columns = pd.MultiIndex.from_product([subsets.keys(), ["RMSE", "MAPE", "n"]])
+    columns = pd.MultiIndex.from_product([subsets.keys(), list(ERROR_METRICS)])
     # pandas' SequenceNotStr protocol does not accept list[str], although it is a valid index
     table = pd.DataFrame(
         index=list(estimate_cols.keys()),  # pyright: ignore[reportArgumentType]
@@ -176,7 +220,8 @@ def estimation_error_table(
             for k, v in error_metrics(actual, cast("pd.Series", sub[col])).items():
                 table.loc[label, (subset, k)] = v
     for subset in subsets:
-        table[(subset, "n")] = table[(subset, "n")].fillna(0).astype(int)
+        for count in ("n", "n_zero"):
+            table[(subset, count)] = table[(subset, count)].fillna(0).astype(int)
     return table
 
 
@@ -217,6 +262,14 @@ def _aggregate_resources(src: dict[str, Any], dst: dict[str, float]) -> None:
         elif k == "BRAM_36K":
             k, v = "BRAM", v * 2
         dst[k] = dst.get(k, 0) + v
+
+
+def normalize_resources(resources: dict[str, Any]) -> dict[str, float]:
+    """Return a per-layer resource dict with the key variants merged (see _aggregate_resources):
+    DSP48E/DSP58E* -> DSP, BRAM_18K -> BRAM, BRAM_36K -> 2 BRAM; non-numeric entries dropped."""
+    result: dict[str, float] = {}
+    _aggregate_resources(resources, result)
+    return result
 
 
 def breakdown_resources(
@@ -420,3 +473,60 @@ def end2end_results_table(
     table.columns = pd.MultiIndex.from_tuples(table.columns)
     table.index.name = "Model"
     return table
+
+
+def symbolic_equation_markdown(equation: dict[str, Any]) -> str:
+    """Markdown rendering of a symbolic regression result (as stored in the model sidecar
+    under ``equation``): variables, sympy form, LaTeX and the Pareto front."""
+    lines = [
+        "# Symbolic regression result",
+        "",
+        f"Variables: {', '.join(equation.get('variables', []))}",
+        "",
+        "Selected expression (complexity {}, loss {:.4g}):".format(
+            equation.get("complexity", "?"), float(equation.get("loss", float("nan")))
+        ),
+        "",
+        "```",
+        str(equation.get("sympy", "")),
+        "```",
+        "",
+        "$$" + str(equation.get("latex", "")) + "$$",
+        "",
+        "PySR form: `" + str(equation.get("pysr", "")) + "`",
+        "",
+    ]
+    front = equation.get("pareto_front") or []
+    if front:
+        lines += ["## Pareto front", "", dataframe_to_markdown(pd.DataFrame(front), "{:.4g}")]
+    return "\n".join(lines) + "\n"
+
+
+def write_symbolic_equation_tex(equation: dict[str, Any], out_path: str) -> None:
+    """Write the LaTeX form of a symbolic regression result (for inclusion in a paper)."""
+    with Path(out_path).open("w") as f:
+        f.write(str(equation.get("latex", "")) + "\n")
+
+
+def plot_pareto_front(equation: dict[str, Any], out_path: str) -> None:
+    """Loss vs. complexity of all expressions found by a symbolic regression run, with the
+    selected expression highlighted."""
+    front = pd.DataFrame(equation.get("pareto_front") or [])
+    if front.empty:
+        return
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.plot(front["complexity"], front["loss"], marker="o", label="Pareto front")
+    selected = front[front["complexity"] == equation.get("complexity")]
+    if not selected.empty:
+        ax.plot(
+            selected["complexity"], selected["loss"], marker="*", ms=16, ls="", label="Selected"
+        )
+    ax.set_yscale("log")
+    ax.set_xlabel("Expression complexity")
+    ax.set_ylabel("Loss")
+    ax.set_title("Symbolic regression Pareto front")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
