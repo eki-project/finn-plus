@@ -10,11 +10,8 @@ variables:
     description: "Optional name to better identify this pipeline"
     value: ""
   TEST_SUITE:
-    description: "Select test suite to run (fifo_model_ci runs only the TEG FIFO-sizing tests)"
-    # TEMPORARY (feature/fifo_sizing_model): every pipeline of this branch runs the TEG FIFO-sizing
-    # test suite and the regression configs with the abstract simulation sizing (see
-    # BENCH_PARAM_OVERRIDES); restore "full_ci" and the empty override before merging into dev.
-    value: "fifo_model_ci"
+    description: "Select test suite to run (fifo_model_ci: only the TEG FIFO-sizing tests; milp_scaling: the MILP solver scaling experiments, no benchmark jobs)"
+    value: "full_ci"
     options:
       - "none"
       - "quicktest_ci"
@@ -36,8 +33,17 @@ variables:
   MEM_BENCH:
     description: "Select memory for each regression/benchmark run"
     value: "256G"
+  MICROBENCH_CPU_CORES:
+    description: "CPU cores per Slurm array task of a microbenchmark build (single-operator designs: one HLS thread, at most eight Vivado threads)"
+    value: "16"
+  MICROBENCH_MEM:
+    description: "Memory per Slurm array task of a microbenchmark build"
+    value: "64G"
+  MICROBENCH_FINN_WORKERS:
+    description: "FINN workers per microbenchmark build; also the number of parallel Vivado synthesis runs (launch_runs -jobs), so keep it equal to MICROBENCH_CPU_CORES"
+    value: "16"
   PARALLEL_JOBS:
-    description: "Number of parallel Slurm array jobs per Benchmark job"
+    description: "Number of parallel Slurm array jobs per Benchmark job. Sampling pipelines build their runs sequentially per task; aim for about 8 runs per task (SAMPLE_COUNT x operators / 8)"
     value: "8"
   SLURM_TIMEOUT:
     description: "Select SLURM timeout"
@@ -56,6 +62,9 @@ variables:
     value: ""
   MANUAL_CFG_PATH:
     description: "Name (in ci/cfg/) or path (relative to LOCAL_CFG_DIR) of benchmarking config to run"
+    value: ""
+  BENCH_PARAM_OVERRIDES:
+    description: "Optional JSON object of build parameters applied to every run of every bench job, e.g. {\"auto_fifo_depths\": true, \"auto_fifo_strategy\": \"abstract_sim\"} to run the regression suite with the TEG-based FIFO sizing"
     value: ""
   MILP_SCALING_PLAN:
     description: "TEST_SUITE = milp_scaling: preset (smoke, cluster, cluster_full) or path of a plan file, see tests/fpgadataflow/teg/test_teg_milp_scaling.py"
@@ -78,11 +87,30 @@ variables:
   MILP_SCALING_MAX_CONSTRAINTS:
     description: "TEST_SUITE = milp_scaling: instances with more constraint rows are only sized, not solved (0: no limit)"
     value: "0"
-  BENCH_PARAM_OVERRIDES:
-    description: "Optional JSON object of build parameters applied to every run of every bench job, e.g. {\"auto_fifo_depths\": true, \"auto_fifo_strategy\": \"abstract_sim\"} to run the regression suite with the TEG-based FIFO sizing"
-    # TEMPORARY (feature/fifo_sizing_model): the regression suite always builds with the TEG-based
-    # abstract simulation sizing on this branch; restore "" before merging into dev.
-    value: '{"auto_fifo_depths": true, "auto_fifo_strategy": "abstract_sim"}'
+  SAMPLE_COUNT:
+    description: "Override the number of samples of every 'mode: sample' entry of the benchmarking config (empty = as configured)"
+    value: ""
+  SAMPLE_SEED:
+    description: "Override the random seed of sampled benchmarking configs (empty = pipeline id)"
+    value: ""
+  EXCHANGE_RETENTION_DAYS:
+    description: "Delete exchange directories (per-run artifacts on the cluster share) of pipelines older than this many days"
+    value: "14"
+  KEEP_EXCHANGE_DEPLOY:
+    description: "Set to 1 to keep this pipeline's deployment packages (bitstreams) on the exchange share"
+    value: ""
+  COLLECT_PIPELINE_ID:
+    description: "Re-run only Result Collection and the QoR jobs on the exchange directory of this earlier bench child pipeline (the number of its CI_<id> directory), without builds or measurements; set MANUAL_CFG_PATH to the same config"
+    value: ""
+  QOR_GPU_SLURM_PARTITION:
+    description: "Slurm GPU partition of the manual QoR TabPFN job (PC2 docs: gpu_a40 = 3x NVIDIA A40 per node, gpu_h100 on Otus; gpu = A100 on Noctua 2)"
+    value: "gpu_a40"
+  QOR_GPU_SLURM_GRES:
+    description: "GPU request of the QoR TabPFN job as --gres=gpu:TYPE:COUNT (TYPE as listed by the PC2 docs: a40, h100, a100)"
+    value: "gpu:a40:1"
+  TABPFN_MODEL_DIR:
+    description: "Directory with the staged TabPFN checkpoint (tabpfn-v3.5-20260909.safetensors) as seen from the cluster; the job never downloads weights"
+    value: "$OTUS_BENCHMARK_DIR_STORE/tabpfn_models"
 
 workflow:
   name: '$PIPELINE_NAME'
@@ -220,10 +248,9 @@ Bench (Manual):
     # Do not run on a schedule
     - if: $CI_PIPELINE_SOURCE == "schedule"
       when: never
-    # The MILP scaling experiments are a single long test job; no regression builds
+    # The MILP scaling experiments are a single long test job; no benchmark builds
     - if: $TEST_SUITE == "milp_scaling"
       when: never
-    # TEMPORARY (feature/fifo_sizing_model): manual configs run with every test-suite selection
     - if: $MANUAL_CFG_PATH != ""
   trigger:
     include: ci/.gitlab-bench.yml
@@ -233,10 +260,6 @@ Bench (Manual):
   variables:
     PARENT_PIPELINE_ID: $CI_PIPELINE_ID
     BENCH_CFG: "manual"
-    BENCH_CFG_PARALLEL_JOBS: $PARALLEL_JOBS
-    BENCH_CFG_CPU_CORES: $BENCH_CPU_CORES
-    BENCH_CFG_FINN_WORKERS: $BENCH_FINN_WORKERS
-    BENCH_CFG_MEM: $MEM_BENCH
 
 Bench (Basic):
   stage: test
@@ -244,11 +267,9 @@ Bench (Basic):
     # Do not run on a schedule
     - if: $CI_PIPELINE_SOURCE == "schedule"
       when: never
-    # The MILP scaling experiments are a single long test job; no regression builds
+    # The MILP scaling experiments are a single long test job; no benchmark builds
     - if: $TEST_SUITE == "milp_scaling"
       when: never
-    # TEMPORARY (feature/fifo_sizing_model): the regression configs run with every test-suite
-    # selection (they build with the abstract simulation sizing, see BENCH_PARAM_OVERRIDES)
     - if: $MANUAL_CFG_PATH == ""
   trigger:
     include: ci/.gitlab-bench.yml
@@ -259,35 +280,27 @@ Bench (Basic):
     PARENT_PIPELINE_ID: $CI_PIPELINE_ID
   parallel:
     matrix:
-      # One Slurm array task per experiment of the config, so the parallel job count has to be
-      # kept in sync with the number of experiments in ci/cfg/<BENCH_CFG>.yml. The large models
-      # need a bigger node than the rest, hence the split into two configs. The resources are
-      # passed under config-scoped names (see ci/.gitlab-bench.yml): the pipeline-level names
-      # are forwarded as pipeline variables and would override per-config values here.
+      # One Slurm array task per experiment of the config, so PARALLEL_JOBS has to be kept in
+      # sync with the number of experiments in ci/cfg/<BENCH_CFG>.yml. The large models need
+      # a bigger node than the rest, hence the split into two configs.
       - BENCH_CFG: [regression_small]
-        BENCH_CFG_PARALLEL_JOBS: "13"
-        BENCH_CFG_CPU_CORES: $BENCH_CPU_CORES
-        BENCH_CFG_FINN_WORKERS: $BENCH_FINN_WORKERS
-        BENCH_CFG_MEM: $MEM_BENCH
+        PARALLEL_JOBS: "13"
       - BENCH_CFG: [regression_large]
-        BENCH_CFG_PARALLEL_JOBS: "3"
-        BENCH_CFG_CPU_CORES: "128"
-        BENCH_CFG_FINN_WORKERS: "128"
-        BENCH_CFG_MEM: "512G"
+        PARALLEL_JOBS: "3"
+        BENCH_CPU_CORES: "128"
+        BENCH_FINN_WORKERS: "128"
+        MEM_BENCH: "512G"
 
 Bench (Extended):
   stage: test
   rules:
-    # TEMPORARY (feature/fifo_sizing_model): the microbenchmarks are not affected by the FIFO
-    # sizing work and are not run on this branch; remove this rule before merging into dev
-    - when: never
     # Do not run on a schedule
     - if: $CI_PIPELINE_SOURCE == "schedule"
       when: never
-    # The MILP scaling experiments are a single long test job; no regression builds
+    # The MILP scaling experiments are a single long test job; no benchmark builds
     - if: $TEST_SUITE == "milp_scaling"
       when: never
-    # The FIFO-model test suite is a targeted unit-test run; no regression builds
+    # The FIFO-model test suite is a targeted unit-test run; no microbenchmarks
     - if: $TEST_SUITE == "fifo_model_ci"
       when: never
     # Do not run for PRs to dev (run only for pushes)
@@ -301,10 +314,16 @@ Bench (Extended):
       pipeline_variables: true
   variables:
     PARENT_PIPELINE_ID: $CI_PIPELINE_ID
-    BENCH_CFG_PARALLEL_JOBS: "8"
-    BENCH_CFG_CPU_CORES: $BENCH_CPU_CORES
-    BENCH_CFG_FINN_WORKERS: $BENCH_FINN_WORKERS
-    BENCH_CFG_MEM: $MEM_BENCH
+    PARALLEL_JOBS: "8"
   parallel:
     matrix:
-      - BENCH_CFG: [microbenchmark_basic]
+      # Small random sample of every operator microbenchmark: 20 new configurations per
+      # operator on every run (the seed is the pipeline id, configurations already in the
+      # database are skipped). It exercises the microbenchmark flow end to end and grows the
+      # QoR database. The fixed grids in ci/cfg (microbenchmark_basic, microbenchmark_da,
+      # microbenchmark_da_baseline) are not run automatically anymore; start them by hand
+      # with MANUAL_CFG_PATH=<config name>.
+      - BENCH_CFG: [microbenchmark_sample_all]
+        SAMPLE_COUNT: "20"
+        # 9 operators x 20 samples, about 8 runs per Slurm array task
+        PARALLEL_JOBS: "23"

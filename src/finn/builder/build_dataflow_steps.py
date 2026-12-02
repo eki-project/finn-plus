@@ -68,13 +68,15 @@ from finn.analysis.fpgadataflow.empirical_qor_estimation import (
     QoRModelSet,
     empirical_power_estimation,
     empirical_res_estimation,
+    node_feature_report,
 )
 from finn.analysis.fpgadataflow.exp_cycles_per_layer import exp_cycles_per_layer
+from finn.analysis.fpgadataflow.folding_violations import folding_violations
 from finn.analysis.fpgadataflow.hls_synth_res_estimation import hls_synth_res_estimation
 from finn.analysis.fpgadataflow.op_and_param_counts import aggregate_dict_keys, op_and_param_counts
 from finn.analysis.fpgadataflow.post_synth_res import post_synth_res
 from finn.analysis.fpgadataflow.res_estimation import res_estimation, res_estimation_complete
-from finn.analysis.fpgadataflow.unsupported_layers import unsupported_layers
+from finn.analysis.fpgadataflow.unsupported_layers import unmapped_layer_report, unsupported_layers
 from finn.builder.build_dataflow_config import (
     AutoFIFOSizingMethod,
     DataflowBuildConfig,
@@ -85,6 +87,7 @@ from finn.builder.build_dataflow_config import (
 )
 from finn.builder.passes import step_passes_frontend
 from finn.core.onnx_exec import execute_onnx
+from finn.qor.model_set import NODE_FEATURES_REPORT
 from finn.transformation.fpgadataflow.absorb_into_requant import AbsorbElementwiseOpsIntoRequant
 from finn.transformation.fpgadataflow.annotate_cycles import AnnotateCycles
 from finn.transformation.fpgadataflow.assign_ddr_weight_offsets import AssignMemoryOffset
@@ -183,7 +186,7 @@ from finn.transformation.fpgadataflow.simulation_connected import (
     NodeConnectedSimulation,
     RunLayerParallelSimulation,
 )
-from finn.transformation.fpgadataflow.specialize_layers import SpecializeLayers
+from finn.transformation.fpgadataflow.specialize_layers import SpecializeDAMVAU, SpecializeLayers
 from finn.transformation.fpgadataflow.synth_ooc import SynthOutOfContext
 from finn.transformation.fpgadataflow.transpose_decomposition import (
     InferInnerOuterShuffles,
@@ -215,7 +218,13 @@ from finn.util.basic import (
     getHWCustomOp,
 )
 from finn.util.config import extract_model_config_to_json
-from finn.util.exception import FINNInternalError, FINNMultiFPGAUserError, FINNUserError
+from finn.util.exception import (
+    FINNFoldingError,
+    FINNInternalError,
+    FINNMultiFPGAUserError,
+    FINNUnsupportedOpError,
+    FINNUserError,
+)
 from finn.util.execution import execute_parent
 from finn.util.fpgadataflow import is_mlo, warn_hls_rtl_dsp_conflict
 from finn.util.logging import log
@@ -780,6 +789,7 @@ def step_set_fifo_depths(
                     cfg._resolve_hls_clk_period(),
                     cfg.functional_simulation,
                     performance_sim=False,
+                    node_name_prefix=parent_node,
                 )
             )
             model = model.transform(
@@ -1322,10 +1332,13 @@ def step_create_dataflow_partition(model: ModelWrapper, cfg: DataflowBuildConfig
     # This would cause a "cyclic-free graph partitioning violated" error otherwise
     results = model.analysis(unsupported_layers)
     if results[0] is False:
-        raise FINNUserError(
+        raise FINNUnsupportedOpError(
             f"Unsupported/unmapped layer(s) found in between FINN operators, "
             f"starting with node {results[1].name}. "
-            "Complete list of unmapped nodes: " + ", ".join(unmapped_layers)
+            "Complete list of unmapped nodes: " + ", ".join(unmapped_layers),
+            node_name=results[1].name,
+            op_type=results[1].op_type,
+            unmapped_nodes=model.analysis(unmapped_layer_report),
         )
 
     # Warn if unsupported layers remain at the start or end of the graph
@@ -1433,7 +1446,10 @@ def step_transpose_decomposition(model: ModelWrapper, cfg: DataflowBuildConfig) 
     if has_shuffle:
         model = model.transform(ShuffleDecomposition(), apply_to_subgraphs=True)
         model = model.transform(InferInnerOuterShuffles(), apply_to_subgraphs=True)
-        model = model.transform(SpecializeLayers(cfg._resolve_fpga_part()), apply_to_subgraphs=True)
+        model = model.transform(
+            SpecializeLayers(cfg._resolve_fpga_part()),
+            apply_to_subgraphs=True,
+        )
         model = model.transform(InferShapes(), apply_to_subgraphs=True)
         model = model.transform(InferDataTypes(), apply_to_subgraphs=True)
         model = model.transform(GiveUniqueNodeNamesRecursive())
@@ -1498,7 +1514,12 @@ def step_target_fps_parallelization(model: ModelWrapper, cfg: DataflowBuildConfi
 @register_build_dataflow_step()
 def step_apply_folding_config(model: ModelWrapper, cfg: DataflowBuildConfig) -> ModelWrapper:
     """Apply the folding configuration file onto the model to set folding (parallelization)
-    and other attributes, if config file is specified."""
+    and other attributes, if config file is specified.
+
+    Afterwards the folding of all layers is checked (see the `folding_violations` analysis),
+    no matter whether it was set by this step, by `step_target_fps_parallelization` or before
+    the build: a folding that cannot be implemented raises a FINNFoldingError here instead of
+    failing later, e.g. during code generation or FIFO insertion."""
     model = model.transform(GiveUniqueNodeNamesRecursive())
     if cfg.folding_config_file is not None:
         model = model.transform(ApplyConfig(cfg.folding_config_file), apply_to_subgraphs=True)
@@ -1529,6 +1550,24 @@ def step_apply_folding_config(model: ModelWrapper, cfg: DataflowBuildConfig) -> 
     else:
         log.info("No folding config json provided, skipping step_apply_folding_config.")
 
+    if cfg.enable_da_mvau:
+        # the folding is final now: fully unrolled MVAUs with constant weights
+        # become distributed-arithmetic cores
+        model = model.transform(SpecializeDAMVAU())
+
+    # Fail early if a layer cannot be implemented with its folding
+    violations = model.analysis(folding_violations, apply_to_subgraphs=True)
+    if violations:
+        first_name = next(iter(violations))
+        first_node = model.get_node_from_name(first_name)
+        raise FINNFoldingError(
+            f"Illegal folding configuration of {len(violations)} node(s): "
+            + "; ".join(violations.values()),
+            node_name=first_name,
+            op_type=None if first_node is None else first_node.op_type,
+            violations=violations,
+        )
+
     return model
 
 
@@ -1537,23 +1576,50 @@ def generate_empirical_estimate_reports(
 ) -> None:
     """Write empirical (learned) resource and power estimate reports next to the analytical
     ones, if fitted QoR models are available via the FINN_QOR_MODEL_DIR environment variable.
+
+    The feature rows of the hardware nodes (``qor_node_features.json``) are written in any
+    case: they let ci/qor/end2end_models.py evaluate any set of QoR models on the design
+    offline, without the models or their dependencies being present at build time.
     """
+    with (report_dir / f"{NODE_FEATURES_REPORT}{suffix}.json").open("w") as f:
+        json.dump(node_feature_report(model, cfg.synth_clk_period_ns), f, indent=2)
     models = QoRModelSet.load_from_env()
     if models is None:
         log.info("No empirical QoR models available (FINN_QOR_MODEL_DIR), skipping")
         return
     resources: dict[str, dict[str, int | float]] = model.analysis(
-        partial(empirical_res_estimation, fpgapart=cfg._resolve_fpga_part(), models=models)
+        partial(
+            empirical_res_estimation,
+            fpgapart=cfg._resolve_fpga_part(),
+            models=models,
+            clk_period_ns=cfg.synth_clk_period_ns,
+        )
     )
     resources["total"] = aggregate_dict_keys(resources)
     with (report_dir / f"estimate_layer_resources_empirical{suffix}.json").open("w") as f:
         json.dump(resources, f, indent=2)
     power: dict[str, dict[str, float]] = model.analysis(
-        partial(empirical_power_estimation, models=models)
+        partial(empirical_power_estimation, models=models, clk_period_ns=cfg.synth_clk_period_ns)
     )
     power["total"] = aggregate_dict_keys(power)
     with (report_dir / f"estimate_power_empirical{suffix}.json").open("w") as f:
         json.dump(power, f, indent=2)
+
+
+def _estimated_throughput_fps(clock_cycles_per_sec: float, max_cycles: object) -> float | None:
+    """Throughput estimate from the cycles per frame of the slowest node (dataflow_performance).
+
+    Returns None if no node of the model reports an expected cycle count (e.g. a model that
+    only consists of FIFOs or data width converters), as there is nothing to derive it from.
+    """
+    max_cycles = cast("int", max_cycles)
+    if max_cycles <= 0:
+        log.warning(
+            "No node of the model reports its expected cycles per frame, "
+            "skipping the throughput estimate."
+        )
+        return None
+    return clock_cycles_per_sec / max_cycles
 
 
 @register_build_dataflow_step()
@@ -1616,10 +1682,11 @@ def step_generate_estimate_reports(model: ModelWrapper, cfg: DataflowBuildConfig
             )
             # add some more metrics to estimated performance
             n_clock_cycles_per_sec = (10**9) / cfg.synth_clk_period_ns
-            est_fps = n_clock_cycles_per_sec / cast(
-                "int", estimate_network_performance["max_cycles"]
+            est_fps = _estimated_throughput_fps(
+                n_clock_cycles_per_sec, estimate_network_performance["max_cycles"]
             )
-            estimate_network_performance["estimated_throughput_fps"] = est_fps
+            if est_fps is not None:
+                estimate_network_performance["estimated_throughput_fps"] = est_fps
             est_latency_ns = (
                 cast("int", estimate_network_performance["critical_path_cycles"])
                 * cfg.synth_clk_period_ns
@@ -1995,8 +2062,11 @@ def step_out_of_context_synthesis(model: ModelWrapper, cfg: DataflowBuildConfig)
         estimate_network_performance = model.analysis(dataflow_performance)
         # add some more metrics to estimated performance
         n_clock_cycles_per_sec = float(ooc_res_dict["fmax_mhz"]) * (10**6)
-        est_fps = n_clock_cycles_per_sec / cast("int", estimate_network_performance["max_cycles"])
-        ooc_res_dict["estimated_throughput_fps"] = est_fps
+        est_fps = _estimated_throughput_fps(
+            n_clock_cycles_per_sec, estimate_network_performance["max_cycles"]
+        )
+        if est_fps is not None:
+            ooc_res_dict["estimated_throughput_fps"] = est_fps
         with (report_dir / "ooc_synth_and_timing.json").open("w") as f:
             json.dump(ooc_res_dict, f, indent=2)
 

@@ -8,24 +8,42 @@ stages:
   - measure_followup
   - collect_followup
   - qor
+  - cleanup
+
+# Large per-run artifacts (reports, bitstreams) are exchanged between the runners through a
+# directory on the cluster fileshare instead of GitLab artifacts (see
+# src/finn/benchmarking/exchange.py). Every job exports FINN_BENCH_EXCHANGE_DIR from the
+# runner-specific project variable (OTUS_EXCHANGE_DIR, BOARD_EXCHANGE_DIR, LOCAL_EXCHANGE_DIR);
+# the GitLab artifacts only carry small summaries.
 
 variables:
   BENCH_CFG:
     description: "Select config, usually provided by parent pipeline"
     value: ""
-  # Resources of the bench jobs. The parent's trigger jobs set these per config (the large
-  # models need a bigger node) from the pipeline-level BENCH_CPU_CORES / BENCH_FINN_WORKERS /
-  # MEM_BENCH / PARALLEL_JOBS. They have config-scoped names on purpose: a pipeline started
-  # from the web form submits the prefilled defaults as pipeline variables, which the parent
-  # forwards here, and forwarded pipeline variables outrank the trigger job's own values, so
-  # per-config settings under the pipeline-level names would be silently overridden.
-  BENCH_CFG_CPU_CORES: "32"
-  BENCH_CFG_FINN_WORKERS: "32"
-  BENCH_CFG_MEM: "256G"
-  BENCH_CFG_PARALLEL_JOBS: "8"
+  # Subdirectory of the QoR model store this code reads and writes. Stored models are pickles
+  # that reference classes of finn.qor, so code that predates a class cannot load them. Bump
+  # this whenever newly stored models would be unloadable by older checkouts, which keep
+  # using their own directory (models without a subdirectory belong to the first version).
+  QOR_MODEL_SUBDIR: "v2"
+  # Set (to the number in the CI_<id> exchange directory of an earlier bench child pipeline)
+  # to re-run only Result Collection and the QoR jobs on that directory: no builds, no
+  # measurements. Lets a fixed collector process 20 h of builds without repeating them.
+  COLLECT_PIPELINE_ID: ""
+  MEASUREMENT_RUNNER_TAG:
+    description: "Runner tag of the board that runs the Measurement jobs"
+    value: "board"
 
 workflow:
   name: "bench_$BENCH_CFG"
+  rules:
+    # Multi-DNN experiments use dynamic partial reconfiguration, which needs the modified
+    # PYNQ image of the board behind the "rfsoc4x2" runner. The regular "board" runner(s)
+    # lack it. Manual launches carry the config name in MANUAL_CFG_PATH. A MEASUREMENT_RUNNER_TAG
+    # passed in by the parent pipeline takes precedence over this rule.
+    - if: $BENCH_CFG =~ /multi_dnn/ || $MANUAL_CFG_PATH =~ /multi_dnn/
+      variables:
+        MEASUREMENT_RUNNER_TAG: "rfsoc4x2"
+    - when: always
 
 FINN Build:
   id_tokens:
@@ -34,12 +52,27 @@ FINN Build:
   stage: build
   tags:
     - otus
+  rules:
+    - if: $COLLECT_PIPELINE_ID != ""
+      when: never
+    # Microbenchmark builds are single-operator designs (a few GB of memory, one HLS thread,
+    # Vivado synthesis of the stitched IP with as many parallel runs as FINN workers) built
+    # one after another per array task: the small request (MICROBENCH_* pipeline variables)
+    # packs many more tasks on a node and backfills sooner. The regression models keep the
+    # full request (BENCH_CPU_CORES, MEM_BENCH, ...).
+    - if: $BENCH_CFG =~ /^microbenchmark/ || $MANUAL_CFG_PATH =~ /microbenchmark/
+      variables:
+        SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $MICROBENCH_CPU_CORES --mem $MICROBENCH_MEM --array 0-$( expr $PARALLEL_JOBS - 1 ) --open-mode=append"
+        NUM_DEFAULT_WORKERS: "$MICROBENCH_FINN_WORKERS"
+        BUILD_FINN_WORKERS: "$MICROBENCH_FINN_WORKERS"
+    - when: on_success
   needs:
     - job: Build
       pipeline: $PARENT_PIPELINE_ID
   variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $BENCH_CFG_CPU_CORES --mem $BENCH_CFG_MEM --array 0-$( expr $BENCH_CFG_PARALLEL_JOBS - 1 ) --open-mode=append"
-    NUM_DEFAULT_WORKERS: "$BENCH_CFG_FINN_WORKERS"
+    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $BENCH_CPU_CORES --mem $MEM_BENCH --array 0-$( expr $PARALLEL_JOBS - 1 ) --open-mode=append"
+    NUM_DEFAULT_WORKERS: "$BENCH_FINN_WORKERS"
+    BUILD_FINN_WORKERS: "$BENCH_FINN_WORKERS"
   extends: .setup_full_2024_2
   script:
     # Launch additional monitoring
@@ -51,8 +84,12 @@ FINN Build:
       dvc config cache.dir $CI_DVC_CACHE_DIR
       bash ci/retry.sh -n 4 -d 15 -- dvc pull
       # Fitted QoR models (see ci/qor/) for empirical estimate reports, path as seen from this runner
-      export FINN_QOR_MODEL_DIR=$OTUS_QOR_MODEL_DIR_STORE
-      finn bench --dependency-path ./deps --build-path $FINN_BUILD_DIR --num-default-workers $BENCH_CFG_FINN_WORKERS --bench_config $BENCH_CFG
+      export FINN_QOR_MODEL_DIR=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR
+      # Exchange directory for per-run artifacts and the microbenchmark database (for the
+      # novelty check of randomly sampled configurations), paths as seen from this runner
+      export FINN_BENCH_EXCHANGE_DIR=$OTUS_EXCHANGE_DIR
+      export FINN_MICROBENCHMARK_DATABASE=$OTUS_BENCHMARK_DIR_STORE
+      finn bench --dependency-path ./deps --build-path $FINN_BUILD_DIR --num-default-workers $BUILD_FINN_WORKERS --bench_config $BENCH_CFG
   cache:
     key:
       files:
@@ -72,8 +109,10 @@ Measurement:
       aud: https://git.uni-paderborn.de
   stage: measure
   tags:
-    - board
+    - $MEASUREMENT_RUNNER_TAG
   rules:
+    - if: $COLLECT_PIPELINE_ID != ""
+      when: never
     # Also run on failure of previous tasks to measure partial results
     - when: always
   script:
@@ -87,12 +126,32 @@ Measurement:
     # versions, which would otherwise surface hours into a measurement.
     - sudo bash -c "source /etc/profile.d/pynq_venv.sh && python -m pytest driver/tests -q"
     # Run as root and activate the PYNQ venv manually to use PYNQ outside of the typical Jupyter environment
-    - sudo bash -c "source /etc/profile.d/pynq_venv.sh && export DATASET_DIR=$DATASET_DIR && export XILINX_XRT=/usr && python ci/measure.py"
+    # (environment variables have to be forwarded through sudo explicitly)
+    - sudo bash -c "source /etc/profile.d/pynq_venv.sh && export DATASET_DIR=$DATASET_DIR && export XILINX_XRT=/usr && export FINN_BENCH_EXCHANGE_DIR=$BOARD_EXCHANGE_DIR && export CI_PIPELINE_ID=$CI_PIPELINE_ID && python ci/measure.py"
   artifacts:
     name: "measurement_artifacts"
     when: always
     paths:
+      - measurement_summary.json
+      # only populated if no exchange directory is configured
       - measurement_artifacts/
+
+# The collection jobs run outside the cluster and need only dvc/dvclive, matplotlib and yaml
+# (ci/collect/ imports finn.benchmarking.exchange from src/, which is pure stdlib). They get an
+# isolated venv instead of relying on the runner's system packages, which an OS upgrade can
+# break silently. LOCAL_QOR_PYTHON (project variable) selects the interpreter, see the QoR jobs.
+# The directory name matches the .venv*/ pattern of .gitignore: dvclive saves an experiment per
+# run and would otherwise list every untracked venv file in a warning each time (MBs of log).
+.collect_venv:
+  script:
+    - ${LOCAL_QOR_PYTHON:-python3.10} -m venv .venv-collect
+    - .venv-collect/bin/pip install --quiet 'dvc[webdav]~=3.67.0' 'dvclive[image]~=3.49.0' 'matplotlib~=3.10.9' 'pyyaml~=6.0'
+    # the dvc CLI calls below must come from the same environment
+    - export PATH=$PWD/.venv-collect/bin:$PATH
+    # dvc/dulwich keep git pack files open across the per-run experiment saves of the
+    # regression configs; with the default soft limit (1024) a long collection died with
+    # "Too many open files" (first pipeline of 174 runs failed at run 85 resp. 129)
+    - ulimit -n $(ulimit -Hn) || true
 
 Result Collection:
   id_tokens:
@@ -106,19 +165,44 @@ Result Collection:
     # Also run on failure of previous tasks to collect partial results
     - when: always
   script:
+    - !reference [.collect_venv, script]
+    # Microbenchmarks write their results to the database on the share and run without DVC
+    # experiments (store_results_in_dvc_experiment: false), so the models (dvc pull, needed by
+    # dvclive), the reference experiments and the push are only fetched for regression configs.
     # pulling models seems to be needed for dvclive to save experiments, even though they are not used or modified
     # All network operations are retried with backoff (ci/retry.sh) to ride out transient errors
-    - bash ci/retry.sh -n 4 -d 15 -- dvc pull
-    - bash ci/retry.sh -n 4 -d 10 -- git fetch origin +refs/tags/*:refs/tags/*
-    - bash ci/retry.sh -n 4 -d 10 -- git fetch git@github.com:eki-project/finn-plus.git +refs/exps/*:refs/exps/*
+    - |
+      # The distributed-arithmetic grids are the exception among the microbenchmarks: they
+      # stay out of the database (store_results_in_dvc_data: false) and keep their results as
+      # DVC experiments. No microbenchmark has a known-good reference to be held against, so
+      # their comparison is informational only.
+      case "$BENCH_CFG:$MANUAL_CFG_PATH" in
+        *microbenchmark_da*) DVC_EXPERIMENTS=1; COLLECT_ARGS="--no-enforce-comparison" ;;
+        *microbenchmark*) DVC_EXPERIMENTS=0; COLLECT_ARGS="--no-dvc-experiments" ;;
+        *) DVC_EXPERIMENTS=1; COLLECT_ARGS="" ;;
+      esac
+      if [ "$DVC_EXPERIMENTS" = 1 ]; then
+        bash ci/retry.sh -n 4 -d 15 -- dvc pull
+        bash ci/retry.sh -n 4 -d 10 -- git fetch origin +refs/tags/*:refs/tags/*
+        bash ci/retry.sh -n 4 -d 10 -- git fetch git@github.com:eki-project/finn-plus.git +refs/exps/*:refs/exps/*
+      fi
     - |
       collect_status=0
       push_status=0
 
-      python3.10 ci/collect/collect.py || collect_status=$?
+      export FINN_BENCH_EXCHANGE_DIR=$LOCAL_EXCHANGE_DIR
+      if [ -n "$COLLECT_PIPELINE_ID" ]; then
+        export FINN_BENCH_EXCHANGE_PIPELINE=CI_$COLLECT_PIPELINE_ID
+      fi
+      # --no-dvc-experiments also covers runs built before microbenchmarks stopped tracking
+      # experiments (re-collections): without it each run would still save an experiment
+      # and retry the reference lookup against refs that were never fetched (70 s per run)
+      .venv-collect/bin/python ci/collect/collect.py $COLLECT_ARGS || collect_status=$?
       # Re-running the push is safe: experiments already on the Git remote are reported as
       # up to date and only cache objects still missing on the DVC remote are uploaded again
-      bash ci/retry.sh -n 5 -d 30 -- dvc exp push -f -j 4 -r push git@github.com:eki-project/finn-plus.git || push_status=$?
+      if [ "$DVC_EXPERIMENTS" = 1 ]; then
+        bash ci/retry.sh -n 5 -d 30 -- dvc exp push -f -j 4 -r push git@github.com:eki-project/finn-plus.git || push_status=$?
+      fi
 
       if [ "$collect_status" -ne 0 ]; then
         exit "$collect_status"
@@ -131,6 +215,8 @@ Result Collection:
       - build_artifacts/
       - measurement_artifacts/
       - followup_bench_config.json
+      - followup_inputs/
+      - run_index.json
       - metric_report_plots.png
       - metric_report.json
 
@@ -144,6 +230,8 @@ Result Collection:
 # pipeline. Configs without live FIFO sizing do not get these jobs at all.
 .live_fifo_only:
   rules:
+    - if: $COLLECT_PIPELINE_ID != ""
+      when: never
     # Also run on failure of previous tasks to process partial results
     - if: $RUN_FOLLOWUP == "true"
       when: always
@@ -165,8 +253,8 @@ FINN Build (Follow-up):
       pipeline: $PARENT_PIPELINE_ID
     - job: Result Collection
   variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $BENCH_CFG_CPU_CORES --mem $BENCH_CFG_MEM --array 0-$( expr $BENCH_CFG_PARALLEL_JOBS - 1 ) --open-mode=append"
-    NUM_DEFAULT_WORKERS: "$BENCH_CFG_FINN_WORKERS"
+    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $BENCH_CPU_CORES --mem $MEM_BENCH --array 0-$( expr $PARALLEL_JOBS - 1 ) --open-mode=append"
+    NUM_DEFAULT_WORKERS: "$BENCH_FINN_WORKERS"
   extends: .setup_full_2024_2
   script:
     # Check if follow-up config exists, exit gracefully if not
@@ -183,8 +271,10 @@ FINN Build (Follow-up):
       source finn-plus-venv/bin/activate
       dvc config cache.dir $CI_DVC_CACHE_DIR
       bash ci/retry.sh -n 4 -d 15 -- dvc pull
-      export FINN_QOR_MODEL_DIR=$OTUS_QOR_MODEL_DIR_STORE
-      finn bench --dependency-path ./deps --build-path $FINN_BUILD_DIR --num-default-workers $BENCH_CFG_FINN_WORKERS --bench_config followup
+      export FINN_QOR_MODEL_DIR=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR
+      export FINN_BENCH_EXCHANGE_DIR=$OTUS_EXCHANGE_DIR
+      export FINN_MICROBENCHMARK_DATABASE=$OTUS_BENCHMARK_DIR_STORE
+      finn bench --dependency-path ./deps --build-path $FINN_BUILD_DIR --num-default-workers $BENCH_FINN_WORKERS --bench_config followup
   cache:
     key:
       files:
@@ -207,25 +297,21 @@ Measurement (Follow-up):
   needs:
     - job: FINN Build (Follow-up)
   tags:
-    - board
+    - $MEASUREMENT_RUNNER_TAG
   script:
-    # Check if follow-up build artifacts exist, exit gracefully if not
-    - |
-      if [ ! -d build_artifacts_followup ]; then
-        echo "No follow-up build artifacts found, skipping follow-up measurement"
-        exit 0
-      fi
+    # (measure.py exits gracefully if no follow-up build artifacts exist)
     # Build power measurement driver (TODO: support other boards)
     - make -C ci/power_measurement/boards/rfsoc2x2 shared
     - make -C ci/power_measurement/boards/rfsoc4x2 shared
     # Install dependencies for FINN driver
     - sudo bash -c "source /etc/profile.d/pynq_venv.sh && chmod +x scripts/driver_install_dependencies.sh && scripts/driver_install_dependencies.sh"
     # Run as root and activate the PYNQ venv manually to use PYNQ outside of the typical Jupyter environment
-    - sudo bash -c "source /etc/profile.d/pynq_venv.sh && export DATASET_DIR=$DATASET_DIR && export XILINX_XRT=/usr && python ci/measure.py --followup"
+    - sudo bash -c "source /etc/profile.d/pynq_venv.sh && export DATASET_DIR=$DATASET_DIR && export XILINX_XRT=/usr && export FINN_BENCH_EXCHANGE_DIR=$BOARD_EXCHANGE_DIR && export CI_PIPELINE_ID=$CI_PIPELINE_ID && python ci/measure.py --followup"
   artifacts:
     name: "measurement_artifacts_followup"
     when: always
     paths:
+      - measurement_summary_followup.json
       - measurement_artifacts_followup/
 
 Result Collection (Follow-up):
@@ -248,6 +334,7 @@ Result Collection (Follow-up):
         echo "No follow-up config found, skipping follow-up result collection"
         exit 0
       fi
+    - !reference [.collect_venv, script]
     # pulling models seems to be needed for dvclive to save experiments, even though they are not used or modified
     # All network operations are retried with backoff (ci/retry.sh) to ride out transient errors
     - bash ci/retry.sh -n 4 -d 15 -- dvc pull
@@ -257,7 +344,11 @@ Result Collection (Follow-up):
       collect_status=0
       push_status=0
 
-      python3.10 ci/collect/collect.py --followup || collect_status=$?
+      export FINN_BENCH_EXCHANGE_DIR=$LOCAL_EXCHANGE_DIR
+      if [ -n "$COLLECT_PIPELINE_ID" ]; then
+        export FINN_BENCH_EXCHANGE_PIPELINE=CI_$COLLECT_PIPELINE_ID
+      fi
+      .venv-collect/bin/python ci/collect/collect.py --followup || collect_status=$?
       # Re-running the push is safe: experiments already on the Git remote are reported as
       # up to date and only cache objects still missing on the DVC remote are uploaded again
       bash ci/retry.sh -n 5 -d 30 -- dvc exp push -f -j 4 -r push git@github.com:eki-project/finn-plus.git || push_status=$?
@@ -273,8 +364,11 @@ Result Collection (Follow-up):
       - build_artifacts/
       - measurement_artifacts/
       - followup_bench_config.json
+      - followup_inputs/
+      - run_index.json
       - build_artifacts_followup/
       - measurement_artifacts_followup/
+      - run_index_followup.json
       - metric_report_plots_followup.png
       - metric_report_followup.json
 
@@ -297,23 +391,219 @@ QoR Model Fitting:
       when: always
   needs:
     - job: Result Collection
+  timeout: 4h
   script:
     # Isolated venv: the runner's system packages are outdated (e.g. jinja2) and the
     # scikit-learn version must match pyproject.toml so the pickled models load in builds.
     # LOCAL_QOR_PYTHON (project variable) selects the interpreter of the QoR jobs: the
     # runner's system python3.10 cannot be relied on to create a venv (no working ensurepip
-    # since the runner's OS upgrade), so the variable points to a standalone build there.
+    # since the runner's OS upgrade), so the variable points to a standalone build there. The
+    # symbolic regression job needs one with a shared libpython (PySR embeds Julia, which
+    # loads it), e.g. a standalone build installed with `uv python install 3.10`.
+    # The tabular transformer and symbolic regression run in the separate manual jobs below
+    # because of their runtime (CPU hours per target), so neither torch nor PySR is needed.
     - ${LOCAL_QOR_PYTHON:-python3.10} -m venv qor-venv
-    - qor-venv/bin/pip install --quiet 'scikit-learn~=1.7.2' 'pandas~=2.3.1' 'matplotlib~=3.10.9'
+    - qor-venv/bin/pip install --quiet 'scikit-learn~=1.7.2' 'pandas~=2.3.1' 'matplotlib~=3.10.9' 'sympy~=1.14'
     - |
       export FINN_MICROBENCHMARK_DATABASE=$LOCAL_BENCHMARK_DIR_STORE
-      export FINN_QOR_MODEL_DIR=$LOCAL_QOR_MODEL_DIR_STORE
-      qor-venv/bin/python ci/qor/fit_estimators.py --output-dir qor_fit_artifacts
+      export FINN_QOR_MODEL_DIR=$LOCAL_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR
+      qor-venv/bin/python ci/qor/fit_estimators.py --output-dir qor_fit_artifacts --skip-regressors SymbolicRegressor,TabTransformerRegressor
   artifacts:
     name: "qor_fit_artifacts"
     when: always
     paths:
       - qor_fit_artifacts/
+
+# Tabular transformer for the QoR targets: evaluated for the model comparison, not stored as
+# a model. Manual because of the runtime: one fit takes minutes on a CPU core and the grid
+# search needs 80 of them per target (about 10 CPU hours per target for ~8000 samples).
+QoR Transformer:
+  id_tokens:
+    CI_JOB_JWT:
+      aud: https://git.uni-paderborn.de
+  stage: qor
+  tags:
+    - image_build
+  rules:
+    - if: $BENCH_CFG =~ /^microbenchmark/ || $MANUAL_CFG_PATH =~ /microbenchmark/
+      when: manual
+      allow_failure: true
+  needs:
+    - job: Result Collection
+  timeout: 8h
+  script:
+    - ${LOCAL_QOR_PYTHON:-python3.10} -m venv qor-venv
+    - qor-venv/bin/pip install --quiet 'scikit-learn~=1.7.2' 'pandas~=2.3.1' 'matplotlib~=3.10.9' 'sympy~=1.14'
+    # extra index (not --index-url): torch's own dependencies must still come from PyPI
+    - qor-venv/bin/pip install --quiet 'torch==2.12.0+cpu' --extra-index-url https://download.pytorch.org/whl/cpu
+    - |
+      export FINN_MICROBENCHMARK_DATABASE=$LOCAL_BENCHMARK_DIR_STORE
+      # stored in its own model set (never read by builds, see QoR End2End Models)
+      qor-venv/bin/python ci/qor/fit_estimators.py --output-dir qor_transformer_artifacts --regressors TabTransformerRegressor --model-dir $LOCAL_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR/transformer --force
+  artifacts:
+    name: "qor_transformer_artifacts"
+    when: always
+    paths:
+      - qor_transformer_artifacts/
+
+# Symbolic regression (PySR) of the QoR targets: interpretable formulas for the paper, stored
+# as their own model set (predicting needs only sympy). Manual because of the runtime (hours)
+# and the Julia dependency; the Julia depot is kept on the runner (LOCAL_QOR_JULIA_DEPOT) so
+# only the first run installs it.
+QoR Symbolic Regression:
+  id_tokens:
+    CI_JOB_JWT:
+      aud: https://git.uni-paderborn.de
+  stage: qor
+  tags:
+    - image_build
+  rules:
+    - if: $BENCH_CFG =~ /^microbenchmark/ || $MANUAL_CFG_PATH =~ /microbenchmark/
+      when: manual
+      allow_failure: true
+  needs:
+    - job: Result Collection
+  timeout: 8h
+  script:
+    - ${LOCAL_QOR_PYTHON:-python3.10} -m venv qor-venv
+    - qor-venv/bin/pip install --quiet 'scikit-learn~=1.7.2' 'pandas~=2.3.1' 'matplotlib~=3.10.9' 'sympy~=1.14' 'pysr~=2.4'
+    - |
+      export FINN_MICROBENCHMARK_DATABASE=$LOCAL_BENCHMARK_DIR_STORE
+      export JULIA_DEPOT_PATH=$LOCAL_QOR_JULIA_DEPOT
+      # juliapkg resolves PySR's Julia requirements into a project (Manifest.toml) under
+      # PYTHON_JULIAPKG_PROJECT. The requirements depend on the interpreter (the OpenSSL_jll
+      # compat follows the Python's OpenSSL) and on the PySR version, and a manifest written
+      # for another combination cannot be re-resolved ("empty intersection"), so the project
+      # is keyed by both. Downloaded packages and compile caches live in the shared depot.
+      PYSR_VERSION=$(qor-venv/bin/python -c "from importlib.metadata import version; print(version('pysr'))")
+      PY_TAG=$(qor-venv/bin/python -c "import hashlib, ssl, sys; print(hashlib.sha1((sys.base_prefix + ssl.OPENSSL_VERSION).encode()).hexdigest()[:8])")
+      export PYTHON_JULIAPKG_PROJECT=$LOCAL_QOR_JULIA_DEPOT/pyjuliapkg-pysr$PYSR_VERSION-py$PY_TAG
+      echo "PySR $PYSR_VERSION, Julia project $PYTHON_JULIAPKG_PROJECT"
+      export PYTHON_JULIACALL_THREADS=auto
+      # tell Julia's PythonCall where the interpreter's shared library is instead of
+      # relying on its search (fails e.g. for a libpython outside the system paths)
+      export JULIA_PYTHONCALL_LIB=$(qor-venv/bin/python -c "import os, sysconfig; print(os.path.join(sysconfig.get_config_var('LIBDIR'), sysconfig.get_config_var('INSTSONAME')))")
+      test -f "$JULIA_PYTHONCALL_LIB" || { echo "ERROR: shared libpython not found at $JULIA_PYTHONCALL_LIB (set LOCAL_QOR_PYTHON to an interpreter with a shared library)"; exit 1; }
+      mkdir -p $LOCAL_QOR_JULIA_DEPOT
+      # the first import installs Julia and SymbolicRegression.jl into the depot
+      qor-venv/bin/python -c "import pysr; print(pysr.__version__)"
+      # Julia embedded in Python ends up with the libstdc++ the process loaded first (the
+      # system's, via numpy & co.), which on an old runner is too old for Julia's own
+      # libraries ("GLIBCXX_x.y.z not found"). Preload the libstdc++ bundled with Julia.
+      JULIA_LIBSTDCXX=$PYTHON_JULIAPKG_PROJECT/pyjuliapkg/install/lib/julia/libstdc++.so.6
+      if [ -f "$JULIA_LIBSTDCXX" ]; then export LD_PRELOAD=$JULIA_LIBSTDCXX${LD_PRELOAD:+:$LD_PRELOAD}; fi
+      qor-venv/bin/python ci/qor/fit_estimators.py --output-dir qor_symbolic_artifacts --regressors SymbolicRegressor --model-dir $LOCAL_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR/symbolic --force
+      for backend in hls rtl; do
+        qor-venv/bin/python ci/qor/fit_estimators.py --output-dir qor_symbolic_artifacts --regressors SymbolicRegressor --operators mvau --targets metrics.synth.resources.LUT --subset params.backend=$backend || true
+      done
+  artifacts:
+    name: "qor_symbolic_artifacts"
+    when: always
+    paths:
+      - qor_symbolic_artifacts/
+
+# Pre-trained TabPFN-3.5 (Prior Labs tabular foundation model) as a further QoR regressor:
+# stored as its own model set for the model comparison only (the pickles hold the context
+# rows, predicting needs the 876 MB checkpoint, whose 3.5 weights are licensed for research
+# only, so builds never load this set). Manual, and runs on the cluster: a CPU evaluation
+# takes a day, one GPU does it in well under an hour. The weights are staged by hand in TABPFN_MODEL_DIR
+# (see src/finn/qor/README.md); the job refuses to run without them and never downloads.
+QoR TabPFN:
+  id_tokens:
+    CI_JOB_JWT:
+      aud: https://git.uni-paderborn.de
+  stage: qor
+  tags:
+    - otus
+  rules:
+    - if: $BENCH_CFG =~ /^microbenchmark/ || $MANUAL_CFG_PATH =~ /microbenchmark/
+      when: manual
+      allow_failure: true
+  needs:
+    - job: Result Collection
+  # The GitLab timer also runs while the job waits in the GPU queue (a full A40 partition cost
+  # 3 h of waiting on 2026-11-24), so it is far above the Slurm wall time below, which alone
+  # bounds the fitting itself.
+  timeout: 24h
+  variables:
+    # One GPU (--gres=gpu:TYPE:COUNT per the PC2 docs) with the CPU share the docs pair with a
+    # GPU (16 cores) and memory for the venv on the RAM disk plus TabPFN's host memory (8 GB
+    # peak measured). Wall time hours:minutes:seconds; no array, one task.
+    QOR_GPU_SLURM_TIMEOUT: "2:00:00"
+    QOR_GPU_CPU_CORES: "16"
+    QOR_GPU_MEM: "64G"
+    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $QOR_GPU_SLURM_PARTITION --gres=$QOR_GPU_SLURM_GRES -t $QOR_GPU_SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --cpus-per-task $QOR_GPU_CPU_CORES --mem $QOR_GPU_MEM --open-mode=append"
+  # modules of the cluster nodes (Python 3.14 etc.), no Xilinx tools needed
+  extends: .n2_setup_general
+  script:
+    - 'nvidia-smi || echo "WARNING - nvidia-smi not found, TabPFN will run on the CPU"'
+    # Venv on the node's RAM disk like FINN Build, but without the FINN wheel: the fitting
+    # script only needs scikit-learn & co. and imports finn.qor from src/. torch comes from
+    # the PyTorch index with the CUDA 12.6 runtime (same torch version as the FINN venv; the
+    # CUDA 13 build that PyPI's wheel of this version carries needs a newer driver), tabpfn
+    # pulls its own dependencies (lightgbm, skrub, huggingface-hub, pydantic) from PyPI.
+    - |
+      VENV=$PATH_WORKDIR/qor-tabpfn-venv
+      rm -rf "$VENV"
+      trap 'rm -rf "$VENV"' EXIT
+      python3 -m venv "$VENV"
+      "$VENV"/bin/pip install --quiet 'scikit-learn~=1.7.2' 'pandas~=2.3.1' 'matplotlib~=3.10.9' 'sympy~=1.14'
+      "$VENV"/bin/pip install --quiet 'torch==2.12.1+cu126' --extra-index-url https://download.pytorch.org/whl/cu126
+      "$VENV"/bin/pip install --quiet 'tabpfn~=9.2.0'
+      export FINN_MICROBENCHMARK_DATABASE=$OTUS_BENCHMARK_DIR_STORE
+      # the tabpfn package resolves bare checkpoint names against this directory
+      export TABPFN_MODEL_CACHE_DIR=$TABPFN_MODEL_DIR
+      # never start the license/download flow, even if a checkpoint name does not resolve
+      export TABPFN_NO_BROWSER=1
+      "$VENV"/bin/python - <<'PY'
+      import sys, torch, tabpfn
+      sys.path.insert(0, "src")
+      from finn.qor.models.tabpfn import DEFAULT_MODEL_FILE, resolve_device, resolve_model_path
+      path = resolve_model_path(DEFAULT_MODEL_FILE)
+      print(f"tabpfn {tabpfn.__version__}, torch {torch.__version__}, CUDA available: {torch.cuda.is_available()}")
+      if torch.cuda.is_available():
+          print("GPU:", torch.cuda.get_device_name(0))
+      print("device:", resolve_device("auto"), "checkpoint:", path)
+      if path is None:
+          sys.exit(f"ERROR: {DEFAULT_MODEL_FILE} not staged in $TABPFN_MODEL_CACHE_DIR (TABPFN_MODEL_DIR)")
+      PY
+      # The model store is read-only on the compute nodes: the models go into the job
+      # artifacts and QoR TabPFN Store copies them into the set tabpfn/ from the login node.
+      "$VENV"/bin/python ci/qor/fit_estimators.py --output-dir qor_tabpfn_artifacts --regressors TabPFNRegressor --model-dir qor_tabpfn_artifacts/model_set --force
+  artifacts:
+    name: "qor_tabpfn_artifacts"
+    when: always
+    paths:
+      - qor_tabpfn_artifacts/
+
+# The group share is mounted read-only on the compute nodes (like the NAS result store), so
+# the GPU jobs leave their outputs in job artifacts and these login-node jobs store them.
+.qor_login_store:
+  id_tokens:
+    CI_JOB_JWT:
+      aud: https://git.uni-paderborn.de
+  stage: qor
+  tags:
+    - otus_login
+
+QoR TabPFN Store:
+  extends: .qor_login_store
+  rules:
+    - if: $BENCH_CFG =~ /^microbenchmark/ || $MANUAL_CFG_PATH =~ /microbenchmark/
+      when: on_success
+  needs:
+    - job: QoR TabPFN
+  script:
+    - |
+      TARGET=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR/tabpfn
+      if [ ! -d qor_tabpfn_artifacts/model_set ]; then
+        echo "No TabPFN models to store"
+        exit 1
+      fi
+      mkdir -p "$TARGET"
+      cp -r qor_tabpfn_artifacts/model_set/. "$TARGET/"
+      echo "TabPFN model set stored under $TARGET"
+      ls -la "$TARGET"
 
 QoR End2End Report:
   id_tokens:
@@ -334,6 +624,7 @@ QoR End2End Report:
     - ${LOCAL_QOR_PYTHON:-python3.10} -m venv qor-venv
     - qor-venv/bin/pip install --quiet 'pandas~=2.3.1' 'matplotlib~=3.10.9' 'jinja2>=3.1.2'
     - |
+      export FINN_BENCH_EXCHANGE_DIR=$LOCAL_EXCHANGE_DIR
       qor-venv/bin/python ci/qor/end2end_report.py --output-dir qor_e2e_artifacts \
         --persist-to $LOCAL_BENCHMARK_DIR_STORE/end2end_evaluation/$(date +%Y-%m-%d)_${CI_COMMIT_SHORT_SHA}_${CI_PIPELINE_ID}_${MANUAL_CFG_PATH:-$BENCH_CFG}
   artifacts:
@@ -341,3 +632,102 @@ QoR End2End Report:
     when: always
     paths:
       - qor_e2e_artifacts/
+
+# Offline evaluation of every QoR model set on the end2end builds of a regression pipeline:
+# the default set builds use ($QOR_MODEL_SUBDIR) and the transformer / symbolic / TabPFN sets
+# of the manual fitting jobs, predicted from the node feature rows the builds wrote
+# (qor_node_features.json). Manual: play it after the fitting jobs of interest have finished,
+# it evaluates whatever the model store holds at that moment (the report lists the fit date
+# of every model). Runs on the cluster like QoR TabPFN because the TabPFN checkpoint lives
+# there; works on re-collection pipelines (COLLECT_PIPELINE_ID) for older builds.
+QoR End2End Models:
+  id_tokens:
+    CI_JOB_JWT:
+      aud: https://git.uni-paderborn.de
+  stage: qor
+  tags:
+    - otus
+  rules:
+    - if: $BENCH_CFG =~ /^regression/ || $MANUAL_CFG_PATH =~ /regression/
+      when: manual
+      allow_failure: true
+  needs:
+    - job: Result Collection
+  # see QoR TabPFN: the GitLab timer includes the GPU queue wait
+  timeout: 24h
+  variables:
+    QOR_GPU_SLURM_TIMEOUT: "2:00:00"
+    QOR_GPU_CPU_CORES: "16"
+    QOR_GPU_MEM: "64G"
+    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $QOR_GPU_SLURM_PARTITION --gres=$QOR_GPU_SLURM_GRES -t $QOR_GPU_SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --cpus-per-task $QOR_GPU_CPU_CORES --mem $QOR_GPU_MEM --open-mode=append"
+  extends: .n2_setup_general
+  script:
+    - 'nvidia-smi || echo "WARNING - nvidia-smi not found, TabPFN will run on the CPU"'
+    # venv like QoR TabPFN (torch for the transformer and TabPFN sets, sympy for the symbolic one)
+    - |
+      VENV=$PATH_WORKDIR/qor-e2e-venv
+      rm -rf "$VENV"
+      trap 'rm -rf "$VENV"' EXIT
+      python3 -m venv "$VENV"
+      "$VENV"/bin/pip install --quiet 'scikit-learn~=1.7.2' 'pandas~=2.3.1' 'matplotlib~=3.10.9' 'sympy~=1.14' 'jinja2>=3.1.2'
+      "$VENV"/bin/pip install --quiet 'torch==2.12.1+cu126' --extra-index-url https://download.pytorch.org/whl/cu126
+      "$VENV"/bin/pip install --quiet 'tabpfn~=9.2.0'
+      export FINN_BENCH_EXCHANGE_DIR=$OTUS_EXCHANGE_DIR
+      if [ -n "$COLLECT_PIPELINE_ID" ]; then
+        export FINN_BENCH_EXCHANGE_PIPELINE=CI_$COLLECT_PIPELINE_ID
+      fi
+      export TABPFN_MODEL_CACHE_DIR=$TABPFN_MODEL_DIR
+      export TABPFN_NO_BROWSER=1
+      MODELS=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR
+      # the report is persisted by QoR End2End Models Store (the data store is read-only here)
+      "$VENV"/bin/python ci/qor/end2end_models.py --output-dir qor_e2e_models_artifacts \
+        --model-sets default=$MODELS,transformer=$MODELS/transformer,symbolic=$MODELS/symbolic,tabpfn=$MODELS/tabpfn
+  artifacts:
+    name: "qor_e2e_models_artifacts"
+    when: always
+    paths:
+      - qor_e2e_models_artifacts/
+
+QoR End2End Models Store:
+  extends: .qor_login_store
+  rules:
+    - if: $BENCH_CFG =~ /^regression/ || $MANUAL_CFG_PATH =~ /regression/
+      when: on_success
+  needs:
+    - job: QoR End2End Models
+  script:
+    - |
+      TARGET=$OTUS_BENCHMARK_DIR_STORE/end2end_models/${CI_PIPELINE_CREATED_AT:0:10}_${CI_COMMIT_SHORT_SHA}_${CI_PIPELINE_ID}_${MANUAL_CFG_PATH:-$BENCH_CFG}
+      if [ ! -f qor_e2e_models_artifacts/summary.json ]; then
+        echo "No evaluation report to store"
+        exit 1
+      fi
+      mkdir -p "$TARGET"
+      cp -r qor_e2e_models_artifacts/. "$TARGET/"
+      echo "Evaluation report stored under $TARGET"
+      du -sh "$TARGET"
+# Retention for the exchange directory: remove this pipeline's deployment packages (the
+# reports are kept) and pipeline directories older than EXCHANGE_RETENTION_DAYS. Runs as the
+# cluster user, which owns the large files. The packages are only removed once the
+# measurements have passed: a failed or cancelled Measurement job can then still be retried
+# on them, and the stale sweep of a later pipeline removes them eventually. (In a
+# re-collection pipeline neither measurement job exists and only the stale sweep runs.)
+Exchange Cleanup:
+  id_tokens:
+    CI_JOB_JWT:
+      aud: https://git.uni-paderborn.de
+  stage: cleanup
+  tags:
+    - otus_login
+  rules:
+    - when: on_success
+  needs:
+    - job: Measurement
+      optional: true
+    - job: Measurement (Follow-up)
+      optional: true
+  extends: .n2_setup_general
+  script:
+    - |
+      export FINN_BENCH_EXCHANGE_DIR=$OTUS_EXCHANGE_DIR
+      python3 ci/exchange_cleanup.py --pipeline --stale-days ${EXCHANGE_RETENTION_DAYS:-14}
