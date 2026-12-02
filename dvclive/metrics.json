@@ -1,0 +1,59 @@
+{
+    "status": "ok",
+    "hls_estimate": {
+        "resources": {
+            "LUT": 94119.0,
+            "FF": 33413.0,
+            "DSP": 90.0,
+            "DSP48E": 0.0,
+            "BRAM_18K": 723.0,
+            "URAM": 0.0
+        }
+    },
+    "synth": {
+        "resources": {
+            "LUT": 40796,
+            "FF": 41310,
+            "SRL": 78,
+            "DSP": 0,
+            "BRAM_18K": 0,
+            "BRAM_36K": 1,
+            "URAM": 0
+        }
+    },
+    "measurement": {
+        "power": {
+            "avg_0V85_power": 2170.9467248743604,
+            "avg_3V3_power": 937.6624744555965,
+            "avg_total_power": 3108.6091993299256,
+            "min_0V85_power": 2170.9467248743604,
+            "min_3V3_power": 937.6624744555965,
+            "min_total_power": 3108.6091993299256,
+            "max_0V85_power": 2170.9467248743604,
+            "max_3V3_power": 937.6624744555965,
+            "max_total_power": 3108.6091993299256
+        }
+    },
+    "time": {
+        "export": 0,
+        "step_qonnx_to_finn": 0,
+        "step_tidy_up": 6,
+        "step_streamline": 11,
+        "step_convert_to_hw": 2,
+        "step_minimize_bit_width_initial": 5,
+        "step_create_dataflow_partition": 0,
+        "step_specialize_layers": 0,
+        "step_set_folding": 0,
+        "step_minimize_bit_width": 5,
+        "step_generate_estimate_reports": 0,
+        "step_generate_hardware": 84,
+        "step_create_stitched_ip": 43,
+        "step_measure_rtlsim_performance": 0,
+        "step_out_of_context_synthesis": 0,
+        "step_prepare_synthesis": 0,
+        "step_synthesize_bitfile": 1421,
+        "step_make_driver": 1,
+        "step_deployment_package": 0,
+        "total_build_time": 1578
+    }
+}
