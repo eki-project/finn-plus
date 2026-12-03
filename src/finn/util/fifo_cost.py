@@ -38,8 +38,9 @@ cheaper) and one documented way of collapsing the vector into a scalar (:func:`s
 
 Sources
 -------
-The storage style and the implemented capacity are read off ``fifo.sv`` (``RAM_STYLE_EFF``,
-``INIT_ABITS``, ``MEM_IMPL``, ``PIPE_DEPTH``, ``QDEPTH`` and ``DEPTH_ACTUAL``); the Python mirror
+The storage style and the memory geometry are read off ``fifo.sv`` (``RAM_STYLE_EFF``,
+``INIT_ABITS``, ``MEM_IMPL``, ``PIPE_DEPTH``, ``QDEPTH`` and ``DEPTH_ACTUAL``), the capacity is
+what the RTL holds in simulation (see :func:`geometry`); the Python mirror
 of the style ladder lives in :mod:`finn.util.resource_models` (``_resolve``, guarded against the
 RTL by ``tests/fpgadataflow/test_fifo_ram_style_mirror.py``) and is reused here, not restated.
 The LUT, RAMB18 and URAM288 counts are the fitted model of ``resource_models._fifo_cost``
@@ -145,7 +146,9 @@ class FIFOGeometry:
     All fields are the module's localparams of the same name:
 
     - ``style``: ``RAM_STYLE_EFF`` in FINN vocabulary (srl, distributed, block, ultra).
-    - ``capacity``: ``DEPTH_ACTUAL``, the implemented capacity, which exceeds ``depth`` for
+    - ``capacity``: the number of items the FIFO holds while its output is stalled, which
+      is what a sizing oracle has to model and what the reports call realized capacity. It
+      exceeds ``depth`` for
       shift registers below four stages and for memory backings rounded up to primitives.
     - ``count_width``: ``COUNT_WIDTH`` of the occupancy counter.
     - ``srl_depth`` / ``srl_stages``: ``DEPTH_IMPL`` of the shift path and the SRLC32E stages
@@ -159,6 +162,8 @@ class FIFOGeometry:
     depth: int
     width: int
     capacity: int
+    #: ``DEPTH_ACTUAL`` of the RTL: the bound the occupancy counter is sized for (see below)
+    depth_actual: int
     count_width: int
     srl_depth: int = 0
     srl_stages: int = 0
@@ -173,25 +178,6 @@ class FIFOGeometry:
     def is_memory(self) -> bool:
         """Whether the FIFO is backed by BRAM or URAM."""
         return self.style in ("block", "ultra")
-
-    @property
-    def holding_capacity(self) -> int:
-        """Items the FIFO holds while its output is stalled: what a sizing oracle must model.
-
-        ``capacity`` (``DEPTH_ACTUAL``) sizes the occupancy counter and is an upper bound for
-        the memory styles. A block RAM FIFO has no register behind its two read pipeline
-        stages (``odat = ODatLo[0]``), so it holds ``MEM_IMPL + PIPE_DEPTH`` items, one less.
-        The read pipeline of a URAM FIFO runs freely and only forwards what the output queue
-        has credit for, so stalled items sit in the memory and the queue only:
-        ``MEM_IMPL + QDEPTH + 1``, ``PIPE_DEPTH`` less. Measured in XSI with the output stalled
-        from reset and in mid-flow (``tests/fpgadataflow/teg/test_teg_fifo_capacity.py``).
-        Shift registers and LUTRAM hold exactly ``capacity``.
-        """
-        if self.style == "block":
-            return self.mem_impl + self.pipe_depth
-        if self.style == "ultra":
-            return self.mem_impl + self.qdepth + 1
-        return self.capacity
 
 
 def _check(depth: int, width: int, style: str) -> None:
@@ -234,6 +220,15 @@ def geometry(depth: int, width: int, style: str = "auto", versal: bool = False) 
     ``2**lo`` rows, optionally a hi space of ``2**hi`` rows when that saves a primitive),
     ``PIPE_DEPTH = 2`` for BRAM and ``3 + (2**lo - 1) // 8192`` for URAM, and
     ``DEPTH_ACTUAL = MEM_IMPL + PIPE_DEPTH + QDEPTH + 1``.
+
+    ``DEPTH_ACTUAL`` sizes the occupancy counter and is an upper bound of what the memory
+    styles hold, not their capacity. A block RAM FIFO has no register behind its two read
+    pipeline stages (``odat = ODatLo[0]``), so it holds ``MEM_IMPL + PIPE_DEPTH`` items, one
+    less. The read pipeline of a URAM FIFO runs freely and only forwards what the output queue
+    has credit for, so stalled items sit in the memory and the queue:
+    ``MEM_IMPL + QDEPTH + 1``, ``PIPE_DEPTH`` less. Both were measured in XSI with the output
+    stalled from reset and in mid-flow (``tests/fpgadataflow/teg/test_teg_fifo_capacity.py``);
+    ``capacity`` is that number, for the shift register and LUTRAM it equals ``DEPTH_ACTUAL``.
     """
     _check(depth, width, style)
     eff = resolve_style(depth, width, style, versal)
@@ -245,6 +240,7 @@ def geometry(depth: int, width: int, style: str = "auto", versal: bool = False) 
             depth=depth,
             width=width,
             capacity=depth if depth > 4 else 5,
+            depth_actual=depth if depth > 4 else 5,
             count_width=count_width,
             srl_depth=srl_depth,
             srl_stages=math.ceil(srl_depth / 32),
@@ -255,6 +251,7 @@ def geometry(depth: int, width: int, style: str = "auto", versal: bool = False) 
             depth=depth,
             width=width,
             capacity=depth,
+            depth_actual=depth,
             count_width=count_width,
             lutram_rows=2 ** _clog2(depth - 1),
         )
@@ -267,7 +264,8 @@ def geometry(depth: int, width: int, style: str = "auto", versal: bool = False) 
         style=eff,
         depth=depth,
         width=width,
-        capacity=mem_impl + pipe_depth + qdepth + 1,
+        capacity=mem_impl + (qdepth + 1 if is_uram else pipe_depth),
+        depth_actual=mem_impl + pipe_depth + qdepth + 1,
         count_width=count_width,
         abits_lo=lo,
         abits_hi=hi,
@@ -424,7 +422,7 @@ def capacity_steps(
 ) -> list[tuple[int, int]]:
     """Return the capacity ladder up to ``max_depth``: ``(largest depth of the plateau, capacity)``.
 
-    Consecutive depths that ``fifo.sv`` builds with the same capacity (``DEPTH_ACTUAL``) form
+    Consecutive depths that ``fifo.sv`` builds with the same capacity form
     one plateau: the shift-register floor (depths 2 to 5 hold five items) and, for block RAM
     and URAM, all depths that share an address-space decomposition. Shift registers above the
     floor and LUTRAM build exactly the requested depth, so every such depth is its own plateau.

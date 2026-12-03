@@ -174,17 +174,9 @@ class FIFOLadder:
     def capacity(self, depth: int) -> int:
         """Return the number of items the built FIFO holds with its output stalled.
 
-        This is the capacity an oracle evaluates (``FIFOGeometry.holding_capacity``).
+        This is the capacity an oracle evaluates and the realized capacity of the reports
+        (``FIFOGeometry.capacity``; below ``DEPTH_ACTUAL`` of the RTL for the memory styles).
         """
-        if depth < MIN_DEPTH:
-            return max(depth, 0)
-        return geometry(
-            depth, self.padded_width, self.requested_style(depth), self.versal
-        ).holding_capacity
-
-    def realized_capacity(self, depth: int) -> int:
-        """Return ``DEPTH_ACTUAL`` of ``fifo.sv``, the capacity the reports and the ``bits``
-        cost refer to (as in the build's FIFO report and the live sizing)."""
         if depth < MIN_DEPTH:
             return max(depth, 0)
         return geometry(depth, self.padded_width, self.requested_style(depth), self.versal).capacity
@@ -196,7 +188,7 @@ class FIFOLadder:
     def cost(self, depth: int) -> float:
         """Return the scalar cost the searches minimise."""
         if self.cost_model == "bits":
-            return float(self.realized_capacity(depth) * self.width)
+            return float(self.capacity(depth) * self.width)
         return scalarize(self.primitives(depth), self.weights)
 
     def _tops(self, upper: int) -> list[int]:
@@ -371,9 +363,9 @@ def configuration_report(
 ) -> dict[str, object]:
     """Return the cost summary of a sized configuration, identical for every sizing strategy.
 
-    Per FIFO: depth, the capacity the oracle evaluated (``capacity``), ``DEPTH_ACTUAL``
-    (``realized_capacity``), storage style, scalar cost and primitive vector. In total: the
-    scalar cost the search minimised, the primitive vector, and the requested and realized bits.
+    Per FIFO: depth, the capacity ``fifo.sv`` builds for it (which the oracle evaluated),
+    storage style, scalar cost and primitive vector. In total: the scalar cost the search
+    minimised, the primitive vector, and the requested and realized bits.
     """
     names = list(depths)
     first = ladders[names[0]] if names else None
@@ -385,7 +377,6 @@ def configuration_report(
             "width": ladder.width,
             "style": ladder.resolved_style(depth) if depth >= MIN_DEPTH else "none",
             "capacity": ladder.capacity(depth),
-            "realized_capacity": ladder.realized_capacity(depth),
             "cost": ladder.cost(depth),
             "primitives": ladder.primitives(depth).as_dict(),
         }
@@ -398,9 +389,7 @@ def configuration_report(
         "total_cost": total_cost(seq, dseq),
         "total_primitives": total_primitives(seq, dseq).as_dict(),
         "requested_bits": sum(depths[n] * ladders[n].width for n in names),
-        "realized_bits": sum(
-            ladders[n].realized_capacity(depths[n]) * ladders[n].width for n in names
-        ),
+        "realized_bits": sum(ladders[n].capacity(depths[n]) * ladders[n].width for n in names),
         "fifos": fifos,
     }
 

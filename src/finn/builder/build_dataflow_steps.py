@@ -938,12 +938,12 @@ def step_set_fifo_depths(
                 node_inst.set_nodeattr("ram_style", cfg.large_fifo_mem_style.value)
 
     # Generate a dedicated report about final FIFO sizes: the storage of the requested depths
-    # and the "effective" storage, the capacity fifo.sv really builds for a depth (its
-    # DEPTH_ACTUAL: at least five slots for a shift register, whole address spaces plus the
-    # read pipeline for BRAM/URAM) times the data width. The FPGA primitives of every FIFO
-    # and their scalar cost (LUT equivalents of the target device, finn.util.fifo_cost) are
-    # reported for every sizing strategy, whichever cost its search minimised, so that the
-    # strategies can be compared on the FIFOs that are built.
+    # and the "effective" storage, the capacity fifo.sv really builds for a depth (the items
+    # it holds: at least five for a shift register, whole address spaces plus the read
+    # pipeline for block RAM or the output queue for URAM) times the data width. The FPGA
+    # primitives of every FIFO and their scalar cost (LUT equivalents of the target device,
+    # finn.util.fifo_cost) are reported for every sizing strategy, whichever cost its search
+    # minimised, so that the strategies can be compared on the FIFOs that are built.
     ladder_opts = ladder_options(cfg)
     ladder_opts.update(cost_model="primitives", large_style="auto")
     total_primitives = FIFOCost()

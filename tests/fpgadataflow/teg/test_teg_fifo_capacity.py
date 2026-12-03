@@ -30,10 +30,11 @@
 
 A FIFO of each storage tier (and of both sides of the tier thresholds and of a lo/hi address
 space split) is filled against a stalled output, once from reset and once in mid-flow. The
-number of items it takes must be ``finn.util.fifo_cost.geometry().holding_capacity``, which is
-what the distributed simulation, the TEG simulation and the TEG MILP evaluate for a depth.
-For block RAM and URAM this is below ``DEPTH_ACTUAL`` (``geometry().capacity``), the bound
-the RTL sizes its occupancy counter for.
+number of items it takes must be ``finn.util.fifo_cost.geometry().capacity``, which is what
+every FIFO sizing strategy evaluates for a depth (the simulations and the MILP directly, the
+live sizing through the driver's mirror of the same rules). For block RAM and URAM this is
+below ``DEPTH_ACTUAL`` (``geometry().depth_actual``), the bound the RTL sizes its occupancy
+counter for.
 """
 
 import pytest
@@ -100,7 +101,7 @@ CONFIGS = [
 
 @pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: f"depth{c[0]}_w{c[1] * 4}")
 def test_fifo_holding_capacity(cfg: tuple[int, int]) -> None:
-    """``fifo.sv`` holds exactly ``holding_capacity`` items while its output is stalled."""
+    """``fifo.sv`` holds exactly ``geometry().capacity`` items while its output is stalled."""
     depth, elems = cfg
     n_tokens = 2 * depth + 4200
     model = prepare_node_rtlsim(
@@ -111,7 +112,7 @@ def test_fifo_holding_capacity(cfg: tuple[int, int]) -> None:
     assert geom.style == inst.resolve_ram_style()
     held = {}
     for name, start in (("from_reset", 0), ("mid_flow", 30)):
-        stall = geom.capacity + 80
+        stall = geom.depth_actual + 80
         trace = run_xsi(
             model,
             1,
@@ -122,6 +123,7 @@ def test_fifo_holding_capacity(cfg: tuple[int, int]) -> None:
         t_in, t_out = trace.relative()
         end = start + stall
         held[name] = sum(t < end for t in t_in["in0"]) - sum(t < end for t in t_out["out0"])
-    print(f"\ndepth {depth} {geom.style}: DEPTH_ACTUAL {geom.capacity}, held {held}")
-    assert held == {"from_reset": geom.holding_capacity, "mid_flow": geom.holding_capacity}
-    assert geom.holding_capacity <= geom.capacity
+    print(f"\ndepth {depth} {geom.style}: DEPTH_ACTUAL {geom.depth_actual}, held {held}")
+    assert held == {"from_reset": geom.capacity, "mid_flow": geom.capacity}
+    slack = {"block": 1, "ultra": geom.pipe_depth}.get(geom.style, 0)
+    assert geom.depth_actual - geom.capacity == slack

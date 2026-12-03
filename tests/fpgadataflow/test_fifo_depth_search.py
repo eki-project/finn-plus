@@ -92,17 +92,17 @@ def test_capacity_steps_match_scan_and_driver_mirror(width: int, style: str) -> 
 
 
 @pytest.mark.fpgadataflow
-def test_holding_capacity_of_memory_styles() -> None:
-    """The capacity an oracle evaluates excludes the read pipeline slots that never hold a
-    stalled item (measured in XSI, see ``teg/test_teg_fifo_capacity.py``)."""
-    assert geometry(33, 8).holding_capacity == geometry(33, 8).capacity == 33
-    assert geometry(200, 8).holding_capacity == 200
+def test_capacity_of_memory_styles() -> None:
+    """The capacity excludes the read pipeline slots that never hold a stalled item, which
+    ``DEPTH_ACTUAL`` counts (measured in XSI, see ``teg/test_teg_fifo_capacity.py``)."""
+    assert geometry(33, 8).depth_actual == geometry(33, 8).capacity == 33
+    assert geometry(200, 8).depth_actual == geometry(200, 8).capacity == 200
     block = geometry(512, 24)
-    assert (block.style, block.capacity, block.holding_capacity) == ("block", 515, 514)
+    assert (block.style, block.depth_actual, block.capacity) == ("block", 515, 514)
     ultra = geometry(4096, 64)
-    assert (ultra.style, ultra.capacity, ultra.holding_capacity) == ("ultra", 4116, 4113)
+    assert (ultra.style, ultra.depth_actual, ultra.capacity) == ("ultra", 4116, 4113)
     ladder = FIFOLadder(24)
-    assert ladder.capacity(512) == 514 and ladder.realized_capacity(512) == 515
+    assert ladder.capacity(512) == 514
     assert ladder.capacity(2) == 5 and ladder.capacity(0) == 0
 
 
@@ -237,6 +237,6 @@ def test_configuration_report_totals() -> None:
     assert report["cost_model"] == "primitives" and report["weights_source"] == "default"
     assert report["total_cost"] == pytest.approx(ladders["a"].cost(33) + ladders["b"].cost(513))
     assert report["requested_bits"] == 33 * 8 + 513 * 64
-    assert report["realized_bits"] == 33 * 8 + 515 * 64
+    assert report["realized_bits"] == 33 * 8 + 514 * 64
     assert report["fifos"]["b"]["capacity"] == 514 and report["fifos"]["b"]["style"] == "block"
     assert report["total_primitives"]["bram18"] == ladders["b"].primitives(513).bram18
