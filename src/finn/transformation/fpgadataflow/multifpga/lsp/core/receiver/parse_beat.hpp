@@ -250,7 +250,8 @@ namespace lsp {
             // Counter that decrements per beat. Decrementing is done in decode()
             static ap_uint<header_t::PAYLOAD_WIDTH> frameChunksLeft;
 
-            // Everything to report to the controller_tx, sent as one status while no frame is in progress
+            // Everything to report to the controller_tx, sent as one status while no frame is in progress.
+            // Static: it keeps what was collected during a frame, and a status whose send failed
             static pending_ctrl_status_t<sizeof...(Ws)> ctrlStatus;
 
             // Pipeline stage states
@@ -259,6 +260,16 @@ namespace lsp {
             static walked_beat_t walked;
             static bool previousBeatLastWasInFrame = true;
             static ap_uint<FRAME_TYPE_WIDTH> frameType;
+
+            // Send what was collected up to the previous call. It sends the register as is, so no logic
+            // lies in front of the FIFO write. The only write to controlStream
+            if (state != connection_state::EXPECT_BEAT) {
+                ctrlStatus.trySend(controlStream);
+            }
+
+            // Statuses of this call. Local, so their merges stay out of the recurrence on ctrlStatus;
+            // they are added to it once at the end of the call
+            pending_ctrl_status_t<sizeof...(Ws)> callStatus;
 
             // Commit beat. Pipeline is: beat_t -> decoded_beat_t -> walked_beat_t -> commit
             // Updates state, expected FSN, credits, etc.
@@ -279,7 +290,7 @@ namespace lsp {
 
                 // On a bad FCS send a NACK and discard the rest of the frame
                 if (beat.user) {
-                    ctrlStatus.add(ctrl_status_t::makeNACKImmediately(expectedFSN));
+                    callStatus.add(ctrl_status_t::makeNACKImmediately(expectedFSN));
                     state = !beat.last ? connection_state::DISCARDING_INVALID_FRAME : connection_state::EXPECT_FRAME_START;
                     return;
                 }
@@ -295,23 +306,23 @@ namespace lsp {
                         return;
                     }
                     if (helpers::serialBefore(expectedFSN, beat.fsn)) {
-                        ctrlStatus.add(ctrl_status_t::makeNACKImmediately(expectedFSN));
+                        callStatus.add(ctrl_status_t::makeNACKImmediately(expectedFSN));
                         state = beat.last ? connection_state::EXPECT_FRAME_START : connection_state::DISCARDING_INVALID_FRAME;
                         return;
                     }
                     if (beat.frameType == FRAME_DATA && helpers::serialBefore(beat.fsn, expectedFSN)) {
-                        ctrlStatus.add(ctrl_status_t::makeACKImmediately(expectedFSN));
+                        callStatus.add(ctrl_status_t::makeACKImmediately(expectedFSN));
                         state = !beat.last ? connection_state::DISCARDING_INVALID_FRAME : connection_state::EXPECT_FRAME_START;
                         return;
                     }
                     if (beat.frameType == FRAME_PROBE) {
-                        ctrlStatus.add(ctrl_status_t::makeACKImmediately(expectedFSN));
+                        callStatus.add(ctrl_status_t::makeACKImmediately(expectedFSN));
                     }
                 }
 
                 // Handle blocked entries
                 if (beat.anyBlocked) {
-                    ctrlStatus.add(ctrl_status_t::template makeACK<true>(expectedFSN, beat.isBlocked, buffers));
+                    callStatus.add(ctrl_status_t::template makeACK<true>(expectedFSN, beat.isBlocked, buffers));
                 }
 
                 // Write data into ring
@@ -325,7 +336,7 @@ namespace lsp {
                 if (beat.last) {
                     if (beat.frameType == FRAME_DATA) {
                         expectedFSN++;
-                        ctrlStatus.add(ctrl_status_t::makeFSNUpdate(expectedFSN));
+                        callStatus.add(ctrl_status_t::makeFSNUpdate(expectedFSN));
                     }
                     state = connection_state::EXPECT_FRAME_START;
                 } else {
@@ -333,23 +344,16 @@ namespace lsp {
                 }
             };
 
-            // Try to empty streams
-            buffers.pop(outStreams...);
 
             // Credit check on every call, beat or not: report the limits of all streams whose credit update is due
             auto currentCreditStatus = ctrl_status_t::template makeACK<false>(expectedFSN, buffers);
             if (currentCreditStatus.changed != 0) {
-                ctrlStatus.add(currentCreditStatus);
+                callStatus.add(currentCreditStatus);
             }
 
             // Call reverse to shift all pipeline stages one step
-            // Commit data into ring buffer, send status update
+            // Commit data into ring buffer, collect its statuses in callStatus
             commitBeat(walked);
-
-            // Send any status updates accumulated
-            if (state != connection_state::EXPECT_BEAT) {
-                ctrlStatus.trySend(controlStream);
-            }
 
             // Walk decoded beat, figuring out which chunks contain payload data and blocked entries
             walked = walked_beat_t::walk(decoded);
@@ -371,6 +375,15 @@ namespace lsp {
                 frameType = decoded.frameType;
                 frameChunksLeft = decoded.chunksLeftAfter;
             }
+
+            // One merge of this call's statuses into the collected one, sent from the next call on
+            if (callStatus.pending) {
+                ctrlStatus.add(callStatus.status);
+            }
+
+            // Try to empty streams
+            buffers.pop(outStreams...);
+
         }
     } // namespace receiver
 } // namespace lsp
