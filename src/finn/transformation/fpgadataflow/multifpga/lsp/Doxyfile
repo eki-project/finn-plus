@@ -1,0 +1,12 @@
+PROJECT_NAME           = "LSP"
+INPUT                  = README.md core
+USE_MDFILE_AS_MAINPAGE = README.md
+RECURSIVE              = YES
+FILE_PATTERNS          = *.hpp *.cpp
+EXCLUDE_PATTERNS       = */build/* */tb/* */synth/*
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+JAVADOC_AUTOBRIEF      = YES
+OUTPUT_DIRECTORY       = docs
+GENERATE_LATEX         = NO
