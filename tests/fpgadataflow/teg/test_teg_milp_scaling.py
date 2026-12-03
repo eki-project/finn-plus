@@ -46,6 +46,16 @@ through environment variables (the pipeline variables of the CI):
 * results go to ``$CI_PROJECT_DIR/reports/milp_scaling`` (archived by the CI) or the FINN
   build directory.
 
+The plan can be split over the tasks of a Slurm job array (``MILP_SCALING_TASKS`` in the CI,
+which runs one task per exclusive node, so that the solve times stay comparable with a
+sequential run). Every task runs this test; the task index and count come from
+``SLURM_ARRAY_TASK_ID``/``SLURM_ARRAY_TASK_COUNT`` (``MILP_SCALING_TASK_ID``/
+``MILP_SCALING_TASK_COUNT`` override them, e.g. for a local test). The tasks share the results
+directory and take the instances one by one, longest expected solve first: an instance is
+taken by creating its claim file there exclusively. Each task appends its rows to
+``results_task<k>.jsonl`` and marks its end with ``task<k>.done``; the summary is rebuilt after
+every instance and is complete once all tasks have finished.
+
 The regression models are built without Vivado up to their folding/bit-width step (the
 ``dut`` recipes of the bench flow), which gives the exact instance structure; HLS latencies
 of the templates then take their defaults.
@@ -334,6 +344,94 @@ def dry_run_graph(name: str) -> ModelWrapper:
     return model
 
 
+#: Solve times of pipeline 154066 (seconds, rounded; 2 h = time limit) of the instances that took
+#: a minute or more. Only used to hand out the long instances first when the plan is split
+#: over several tasks; unknown instances get a default by kind (:func:`expected_seconds`).
+SOLVE_TIME_HINTS: dict[str, float] = {
+    "vgg10 prefix 32 nodes": 90,
+    "vgg10 prefix 48 nodes": 180,
+    "cnv-w1a1 prefix 5 nodes": 70,
+    "cnv-w1a1 prefix 7 nodes": 660,
+    "cnv-w1a1 prefix 9 nodes": 7200,
+    "cnv-w1a1 prefix 12 nodes": 6950,
+    "cnv-w1a1 prefix 16 nodes": 7200,
+    "cnv-w1a1 prefix 20 nodes": 7200,
+    "cnv-w1a1 prefix 26 nodes": 7200,
+    "transformer-benchmark prefix 8 nodes": 90,
+    "transformer-benchmark prefix 16 nodes": 7200,
+    "transformer-benchmark prefix 20 nodes": 7210,
+    "transformer-radioml prefix 16 nodes": 150,
+    "transformer-radioml prefix 24 nodes": 330,
+    "transformer-radioml prefix 32 nodes": 70,
+    "transformer-radioml prefix 48 nodes": 7200,
+    "transformer-vision prefix 8 nodes": 2960,
+    "transformer-vision prefix 16 nodes": 700,
+    "transformer-vision prefix 24 nodes": 7200,
+    "transformer-vision prefix 32 nodes": 7200,
+    "vgg10": 270,
+    "transformer-radioml": 7200,
+    "cnv-w1a1": 7200,
+    "gtsrb": 7200,
+    "transformer-benchmark": 7210,
+}
+
+#: Models whose size-only entry still takes long: the candidate box needs the abstract
+#: simulation search and the per-FIFO lower bounds on the complete model.
+LARGE_SIZE_ENTRIES = {
+    "mobilenetv1",
+    "resnet18",
+    "transformer-vision",
+    "transformer-language",
+    "transformer-benchmark",
+    "transformer-radioml",
+}
+
+
+def instance_label(spec: dict) -> str:
+    """Label of a plan entry, as ``ScalingInstance.label`` will be."""
+    if spec["kind"] == "chain":
+        return f"chain n={int(spec['n'])}"
+    nodes = int(spec["nodes"]) if spec["kind"] == "prefix" else None
+    return spec["name"] + (f" prefix {nodes} nodes" if nodes else "")
+
+
+def expected_seconds(spec: dict) -> float:
+    """Rough duration of a plan entry, to start the long ones first."""
+    label = instance_label(spec)
+    if spec["kind"] != "size" and label in SOLVE_TIME_HINTS:
+        return SOLVE_TIME_HINTS[label]
+    if spec["kind"] == "size":
+        return 1800.0 if spec["name"] in LARGE_SIZE_ENTRIES else 60.0
+    if spec["kind"] == "chain":
+        return 1.0 + int(spec["n"]) / 1000.0
+    return 120.0
+
+
+def task_identity() -> tuple[int, int]:
+    """Index and count of this task when the plan is split (``(0, 1)`` otherwise)."""
+    task = int(os.environ.get("MILP_SCALING_TASK_ID", os.environ.get("SLURM_ARRAY_TASK_ID", "0")))
+    count = int(
+        os.environ.get("MILP_SCALING_TASK_COUNT", os.environ.get("SLURM_ARRAY_TASK_COUNT", "1"))
+    )
+    if count < 1 or not 0 <= task < count:
+        raise ValueError(f"invalid task {task} of {count}")
+    return task, count
+
+
+def claim(claims: Path, index: int, task: int) -> bool:
+    """Take plan entry ``index`` for this task; False if another task already has it.
+
+    Exclusive creation is atomic on the cluster file systems, so exactly one task wins.
+    """
+    try:
+        fd = os.open(claims / f"{index:04d}", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{task}\n")
+    return True
+
+
 def load_plan() -> dict:
     """Load the experiment plan from ``MILP_SCALING_PLAN`` (preset name or file)."""
     spec = os.environ.get("MILP_SCALING_PLAN", "smoke")
@@ -369,7 +467,13 @@ def test_milp_scaling_plan() -> None:
     solver_params = json.loads(os.environ.get("MILP_SCALING_SOLVER_PARAMS") or "{}")
     out = results_dir()
     out.mkdir(parents=True, exist_ok=True)
-    (out / "plan.json").write_text(
+    task, tasks = task_identity()
+    claims = out / "claims"
+    claims.mkdir(exist_ok=True)
+    results_name = scaling.task_results_name(task)
+    failures_path = out / f"failures_task{task:03d}.json"
+    scaling.write_atomic(
+        out / "plan.json",
         json.dumps(
             {
                 "plan": plan,
@@ -379,13 +483,22 @@ def test_milp_scaling_plan() -> None:
                 "mem_limit_gb": mem_limit,
                 "max_constraints": max_rows,
                 "solver_params": solver_params,
+                "tasks": tasks,
             },
             indent=2,
-        )
+        ),
     )
-    log.info(f"milp scaling: {len(plan['instances'])} instances, results in {out}")
+    instances = plan["instances"]
+    order = sorted(range(len(instances)), key=lambda i: -expected_seconds(instances[i]))
+    log.info(
+        f"milp scaling: task {task} of {tasks}, {len(instances)} instances in the plan, "
+        f"results in {out}"
+    )
     failures = []
-    for spec in plan["instances"]:
+    for index in order:
+        spec = instances[index]
+        if not claim(claims, index, task):
+            continue
         kind = spec["kind"]
         t0 = time.time()
         try:
@@ -394,12 +507,12 @@ def test_milp_scaling_plan() -> None:
             else:
                 graph = dry_run_graph(spec["name"])
                 nodes = int(spec["nodes"]) if kind == "prefix" else None
-                label = spec["name"] + (f" prefix {nodes} nodes" if nodes else "")
-                inst = scaling.model_instance(label, graph, nodes)
+                inst = scaling.model_instance(instance_label(spec), graph, nodes)
                 if kind == "size":
                     inst.kind = "size"
+            inst.notes.update({"plan_index": index, "task": task})
             if kind == "size":
-                row = scaling.record_size(inst, out)
+                row = scaling.record_size(inst, out, results_name)
             else:
                 size = scaling.size_row(inst)
                 if max_rows and size["size_constraints"] > max_rows:
@@ -407,7 +520,7 @@ def test_milp_scaling_plan() -> None:
                         f"{inst.label}: {size['size_constraints']} rows exceed "
                         f"MILP_SCALING_MAX_CONSTRAINTS = {max_rows}; size only"
                     )
-                    row = scaling.record_size(inst, out)
+                    row = scaling.record_size(inst, out, results_name)
                 else:
                     row = scaling.run_instance(
                         inst,
@@ -417,6 +530,7 @@ def test_milp_scaling_plan() -> None:
                         threads=threads,
                         mem_limit_gb=float(mem_limit) if mem_limit else None,
                         solver_params=solver_params,
+                        results_name=results_name,
                     )
             log.info(
                 f"{inst.label}: {row['size_constraints']} rows, "
@@ -428,14 +542,23 @@ def test_milp_scaling_plan() -> None:
         except Exception as exc:  # keep going: one failed instance must not lose the others
             log.error(f"instance {spec} failed: {exc!r}")
             failures.append((spec, repr(exc)))
-            (out / "failures.json").write_text(json.dumps(failures, indent=2))
+            scaling.write_atomic(failures_path, json.dumps(failures, indent=2))
         except BaseException as exc:  # a skip or interrupt must still leave the summary behind
             failures.append((spec, repr(exc)))
-            (out / "failures.json").write_text(json.dumps(failures, indent=2))
-            if (out / "results.jsonl").exists():
+            scaling.write_atomic(failures_path, json.dumps(failures, indent=2))
+            if scaling.load_rows(out):
                 scaling.summarize(out)
             raise
+    (out / f"task{task:03d}.done").write_text(f"{time.time()}\n")
+    finished = len(list(out.glob("task*.done")))
+    if not scaling.load_rows(out):
+        assert tasks > 1 and finished < tasks, "no instance produced a result"
+        return
     summary = scaling.summarize(out)
-    print((out / "table.md").read_text())
+    if finished >= tasks:
+        print((out / "table.md").read_text())
+    else:
+        log.info(f"milp scaling: task {task} done, {finished} of {tasks} tasks finished")
+
     assert summary["rows"], "no instance produced a result"
-    assert not failures, f"{len(failures)} instances failed: {failures}"
+    assert not failures, f"{len(failures)} instances of task {task} failed: {failures}"

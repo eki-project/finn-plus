@@ -38,14 +38,17 @@ Three kinds of instances share one measurement path:
 ``size`` entries only count the instance (equation 6 of the paper). Every solve writes its
 improved solutions to ``<label>_incumbent.json`` as they are found (the depths of a solve that
 takes days must survive a cut-short job), a progress heartbeat to ``<label>_progress.json``
-and the solver log to ``<label>_solver.log``; the finished row goes to ``<label>.json`` and
-``results.jsonl``. :func:`summarize` fits the power law and extrapolates to the full models.
+and the solver log to ``<label>_solver.log``; the finished row goes to ``<label>.json`` and a
+results file (``results.jsonl``, or one ``results_task<k>.jsonl`` per task when the plan is
+split over several processes, e.g. a Slurm job array). :func:`summarize` merges the results
+files into ``results.jsonl``, fits the power law and extrapolates to the full models.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -83,6 +86,15 @@ if TYPE_CHECKING:
 CHAIN_DEPTHS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128]
 
 
+#: results file of a plan run by a single process (and the merged file of a split run)
+RESULTS_NAME = "results.jsonl"
+
+
+def _slug(label: str) -> str:
+    """File-name stem of an instance label."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", label)
+
+
 @dataclass
 class ScalingInstance:
     """One instance of the experiment: model, target interval and candidate depths."""
@@ -99,7 +111,7 @@ class ScalingInstance:
     @property
     def slug(self) -> str:
         """File-name stem of the instance."""
-        return re.sub(r"[^A-Za-z0-9._-]+", "_", self.label)
+        return _slug(self.label)
 
 
 def synthetic_chain(n: int, burst: int = 8) -> TEGModel:
@@ -259,8 +271,12 @@ def run_instance(
     progress_interval: float = 60.0,
     verify_frames: int = 16,
     solver_params: dict[str, object] | None = None,
+    results_name: str = RESULTS_NAME,
 ) -> dict[str, object]:
-    """Solve one instance, keeping every incumbent on disk, and record the result row."""
+    """Solve one instance, keeping every incumbent on disk, and record the result row.
+
+    The row is appended to ``out_dir / results_name`` (see :func:`append_row`).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     row = size_row(inst)
     slug = inst.slug
@@ -349,20 +365,62 @@ def run_instance(
             "fifo_depths": res.depths,
         }
     )
-    (out_dir / f"{slug}.json").write_text(json.dumps(row, indent=2))
-    with (out_dir / "results.jsonl").open("a") as f:
-        f.write(json.dumps(row) + "\n")
+    append_row(out_dir, row, results_name)
     return row
 
 
-def record_size(inst: ScalingInstance, out_dir: Path) -> dict[str, object]:
+def record_size(
+    inst: ScalingInstance, out_dir: Path, results_name: str = RESULTS_NAME
+) -> dict[str, object]:
     """Record the size of an instance that is not solved."""
     out_dir.mkdir(parents=True, exist_ok=True)
     row = {**size_row(inst), "solved": None}
-    (out_dir / f"{inst.slug}.json").write_text(json.dumps(row, indent=2))
-    with (out_dir / "results.jsonl").open("a") as f:
-        f.write(json.dumps(row) + "\n")
+    append_row(out_dir, row, results_name)
     return row
+
+
+def append_row(out_dir: Path, row: dict[str, object], results_name: str = RESULTS_NAME) -> None:
+    """Write a finished row to ``<label>.json`` and append it to the results file."""
+    write_atomic(out_dir / f"{_slug(str(row['label']))}.json", json.dumps(row, indent=2))
+    with (out_dir / results_name).open("a") as f:
+        f.write(json.dumps(row) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` in one step: concurrent readers and writers (the tasks
+    of a job array on a shared file system) never see a partial file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
+def task_results_name(task: int) -> str:
+    """Results file of task ``task`` of a plan split over several processes."""
+    return f"results_task{task:03d}.jsonl"
+
+
+def load_rows(out_dir: Path) -> list[dict[str, object]]:
+    """Return the rows of all results files of ``out_dir``.
+
+    The per-task files (``results_task*.jsonl``) when there are any, ``results.jsonl``
+    otherwise. Rows are ordered by their plan index where recorded. A line that is cut short
+    (a task killed while writing) is skipped.
+    """
+    files = sorted(out_dir.glob("results_task*.jsonl")) or [out_dir / RESULTS_NAME]
+    rows = []
+    for path in files:
+        if not path.exists():
+            continue
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                log.warning(f"{path.name}: skipping an incomplete line")
+    return sorted(rows, key=lambda r: r.get("plan_index", math.inf))
 
 
 def _human_time(t: float) -> str:
@@ -380,9 +438,14 @@ def _human_time(t: float) -> str:
 def summarize(out_dir: Path, default_fit: tuple[float, float] = (1.2e-7, 1.7)) -> dict[str, object]:
     """Fit the power law on the finished solves and extrapolate to every recorded size.
 
-    Writes ``summary.json`` and ``table.md`` into ``out_dir`` and returns the summary.
+    Reads every results file (:func:`load_rows`), writes the merged rows to ``results.jsonl``
+    when the plan was split over several tasks, and ``summary.json`` and ``table.md``; all
+    three are replaced atomically, so tasks of a job array can call this concurrently.
+    Returns the summary.
     """
-    rows = [json.loads(line) for line in (out_dir / "results.jsonl").open()]
+    rows = load_rows(out_dir)
+    if any(out_dir.glob("results_task*.jsonl")):
+        write_atomic(out_dir / RESULTS_NAME, "".join(json.dumps(r) + "\n" for r in rows))
     solved = [
         r
         for r in rows
@@ -425,7 +488,7 @@ def summarize(out_dir: Path, default_fit: tuple[float, float] = (1.2e-7, 1.7)) -
         "fit": {"a": a, "b": b, "points": len(pts), "unit": "constraint rows"},
         "rows": table,
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    write_atomic(out_dir / "summary.json", json.dumps(summary, indent=2))
     lines = [
         f"fit on {len(pts)} optimal solves: t = {a:.3g} * n^{b:.2f} (n = constraint rows)",
         "",
@@ -442,5 +505,5 @@ def summarize(out_dir: Path, default_fit: tuple[float, float] = (1.2e-7, 1.7)) -
             f"{r['binaries']:,} | "
             f"{r['events']:,} | {solve} | {r['status']} | {r['verified']} | {r['extrapolated']} |"
         )
-    (out_dir / "table.md").write_text("\n".join(lines) + "\n")
+    write_atomic(out_dir / "table.md", "\n".join(lines) + "\n")
     return summary

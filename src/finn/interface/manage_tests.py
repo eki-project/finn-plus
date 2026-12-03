@@ -195,12 +195,16 @@ def run_test(variant: str, num_workers: str, tests_dir: Path, args: str = "") ->
         case "milp_scaling":
             # The MILP solver scaling experiments (marker milp_scaling): one long-running
             # process (the solvers are multi-threaded themselves), configured through the
-            # MILP_SCALING_* environment variables, results under reports/milp_scaling
+            # MILP_SCALING_* environment variables, results under reports/milp_scaling. In a
+            # Slurm job array every task runs this and takes its share of the plan, so the
+            # reports get one name per task.
+            task = os.environ.get("SLURM_ARRAY_TASK_ID")
+            suffix = f"_task{int(task):03d}" if task is not None else ""
             scaling_rc = subprocess.run(
                 shlex.split(
                     f"{sys.executable} -m pytest -q -rf --tb=short -m 'milp_scaling' "
-                    f"--junitxml={ci_project_dir}/reports/milp_scaling.xml "
-                    f"--html={ci_project_dir}/reports/milp_scaling.html "
+                    f"--junitxml={ci_project_dir}/reports/milp_scaling{suffix}.xml "
+                    f"--html={ci_project_dir}/reports/milp_scaling{suffix}.html "
                     f"-p no:xdist -s",
                     posix=IS_POSIX,
                 )

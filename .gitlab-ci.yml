@@ -87,6 +87,9 @@ variables:
   MILP_SCALING_MAX_CONSTRAINTS:
     description: "TEST_SUITE = milp_scaling: instances with more constraint rows are only sized, not solved (0: no limit)"
     value: "0"
+  MILP_SCALING_TASKS:
+    description: "TEST_SUITE = milp_scaling: Slurm array tasks (one exclusive node each) that share the plan, longest instances first; 1: one node runs the whole plan"
+    value: "16"
   SAMPLE_COUNT:
     description: "Override the number of samples of every 'mode: sample' entry of the benchmarking config (empty = as configured)"
     value: ""
@@ -206,6 +209,12 @@ FINN Test Suite 2024.2:
     # Do not run if test suite has been deselected
     - if: $TEST_SUITE == "none"
       when: never
+    # The MILP scaling experiments are split over a Slurm job array: every task gets an
+    # exclusive node (comparable solve times) and takes the next instance of the plan
+    - if: $TEST_SUITE == "milp_scaling"
+      variables:
+        SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $PYTEST_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclusive --exclude $SLURM_EXCLUDE_NODES --array 0-$( expr $MILP_SCALING_TASKS - 1 ) --open-mode=append"
+      when: on_success
     # Always run, as long as there was no prior failure
     - when: on_success
   cache:
