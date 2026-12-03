@@ -110,6 +110,16 @@ class AutoFIFOSizingMethod(str, Enum):
     FORCE_MINIMAL_FIFOS = "force_minimal_fifos"
 
 
+class FIFOCostModel(str, Enum):
+    """Cost that the simulation- and model-based FIFO sizing strategies minimise."""
+
+    #: FPGA primitives of fifo.sv (LUTs, flip-flops, RAMB18, URAM288) weighted by the
+    #: capacity of the target device (finn.util.fifo_cost)
+    PRIMITIVES = "primitives"
+    #: Realized storage: the capacity fifo.sv builds for a depth times the stream width
+    BITS = "bits"
+
+
 class LargeFIFOMemStyle(str, Enum):
     """Memory resource for the large (memory-backed) FIFOs of a build."""
 
@@ -740,6 +750,13 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     #: recorded in the fifo_sizing.json report / fifo_config_file per FIFO.
     large_fifo_mem_style: LargeFIFOMemStyle = LargeFIFOMemStyle.AUTO
 
+    #: (Only relevant when auto_fifo_strategy is distributed_sim, abstract_sim or milp)
+    #: Cost the FIFO sizing minimises and the candidate depths it considers, both derived
+    #: from what fifo.sv builds for a depth, width and memory style: PRIMITIVES (default)
+    #: or BITS. The live sizing on the board has the same choice in its experiment config
+    #: (cost_model), so that all strategies can be compared under one cost.
+    fifo_cost_model: FIFOCostModel = FIFOCostModel.PRIMITIVES
+
     #: Enable saving waveforms from simulation-based FIFO sizing.
     fifosim_save_waveform: bool = False
 
@@ -841,9 +858,19 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     teg_milp_solver_params: dict[str, Any] = field(default_factory=dict)
 
     #: (Only relevant when auto_fifo_strategy == milp)
-    #: Also offer the depths 2, 4, 8 and 16 below the 32-entry floor of the block-granular
-    #: search as candidates, so that the MILP reports the true minimum.
+    #: Also offer the cost steps below the 33-entry shift-register floor of the simulation
+    #: searches as candidates, so that the MILP reports the true minimum.
     teg_milp_fine_candidates: bool = True
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: How far the candidate depths of every FIFO reach. "cost" (default): up to the largest
+    #: depth that a configuration no more expensive than a known feasible one (the result of
+    #: the abstract_sim search) can afford, with per-FIFO lower bounds from the simulator. A
+    #: solve to optimality is then optimal over all depths. "occupancy": up to the peak
+    #: occupancies of the unbounded run, the smaller instance of earlier versions, which is
+    #: optimal only among the configurations below those occupancies (an optimum may move
+    #: capacity from a wide FIFO to a narrow one and exceed its occupancy there).
+    teg_milp_candidate_box: str = "cost"
 
     #: (Only relevant when auto_fifo_strategy == milp)
     #: Fall back to abstract_sim instead of failing when the MILP is too large.

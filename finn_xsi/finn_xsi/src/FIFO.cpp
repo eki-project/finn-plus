@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <iostream>
 
-FIFO::FIFO(uint64_t size) : maxSize(size) {}
+FIFO::FIFO(uint64_t size, unsigned latency) : maxSize(size), latency(latency > 1 ? 2 : 1) {}
 FIFO::~FIFO() {}
 
 /// Prepare update for the next clock cycle.
@@ -12,16 +12,18 @@ FIFO::~FIFO() {}
 /// - When empty: only accepts input (ignores output ready), transitions to size 1
 /// - When non-empty: can consume, produce, or both
 /// With bounded maxSize, this models a real FIFO with backpressure.
+/// With latency 2 (fifo.sv) an item only becomes visible at the output one cycle later.
 void FIFO::update(bool incomingValid, bool incomingReady) {
     // When empty: only push if valid (ignoring ready)
     // When non-empty: push if valid AND space available
     uint64_t canPush = incomingValid & (currentUtil < maxSize);
 
     // Q_srl behavior: when empty, only check input valid (ignore output ready)
-    // Only pop if was non-empty at start AND output ready
-    uint64_t canPop = incomingReady & (currentUtil != 0);
+    // Only pop if an item was visible at the output at start AND output ready
+    uint64_t canPop = incomingReady & (currentUtil > hidden());
 
     nextUtil = nextUtil + canPush - canPop;
+    pushedNow += canPush;
 }
 
 /// Toggle the clock cycle, and update the previously set values.
@@ -31,6 +33,8 @@ bool FIFO::toggleClock() {
     currentUtil = nextUtil;
     maxUtil = std::max(maxUtil, currentUtil);
     nextUtil = currentUtil;
+    pushedLast = pushedNow;
+    pushedNow = 0;
     cyclesUntilExpectedFirstValid -= static_cast<uint64_t>(static_cast<bool>(cyclesUntilExpectedFirstValid) & !static_cast<bool>(maxUtil));  // Underflow-safe decrement
     return (cyclesUntilExpectedFirstValid == 0) & (maxUtil == 0);
 }
@@ -41,7 +45,8 @@ bool FIFO::toggleClock() {
 bool FIFO::getInputReady([[maybe_unused]] std::stop_token stoken) noexcept { return nextUtil < maxSize; }
 
 /// Return whether the FIFO can output values (for the current utilization)
-bool FIFO::getOutputValid([[maybe_unused]] std::stop_token stoken) noexcept { return currentUtil > 0; }
+/// With latency 2 the items pushed in the previous cycle are not offered yet
+bool FIFO::getOutputValid([[maybe_unused]] std::stop_token stoken) noexcept { return currentUtil > hidden(); }
 
 /// Return whether the FIFO is empty (for the current utilization)
 bool FIFO::isEmpty() const { return currentUtil == 0; }
@@ -53,6 +58,8 @@ void FIFO::reset(uint64_t size) {
     maxUtil = 0;
     maxSize = size;
     nextUtil = 0;
+    pushedNow = 0;
+    pushedLast = 0;
     cyclesUntilExpectedFirstValid = std::numeric_limits<uint64_t>::max();
 }
 
@@ -68,6 +75,11 @@ uint64_t FIFO::getCyclesUntilFirstValid() const { return initialCyclesUntilExpec
 void FIFO::setMaxSize(const uint64_t size) { maxSize = size; }
 
 uint64_t FIFO::getMaxSize() const { return maxSize; }
+
+/// Set the pass-through latency (1 or 2 cycles, see FIFO.h)
+void FIFO::setLatency(unsigned cycles) { latency = cycles > 1 ? 2 : 1; }
+
+unsigned FIFO::getLatency() const { return latency; }
 
 uint64_t FIFO::getSpaceLeft() const { return maxSize - currentUtil; }
 
@@ -86,7 +98,9 @@ void FIFO::increaseCounter(const uint64_t count) {
 void FIFO::setInputValid(bool incomingValid, [[maybe_unused]] std::stop_token stoken) {
     // When empty: accept input unconditionally (like Q_srl state_empty)
     // When non-empty: accept if space available
-    nextUtil += incomingValid & (nextUtil < maxSize);
+    uint64_t canPush = incomingValid & (nextUtil < maxSize);
+    nextUtil += canPush;
+    pushedNow += canPush;
 }
 
 /// If incomingReady is true and FIFO has data, decrement nextUtil
@@ -97,7 +111,8 @@ void FIFO::setInputValid(bool incomingValid, [[maybe_unused]] std::stop_token st
 void FIFO::setOutputReady(bool incomingReady, [[maybe_unused]] std::stop_token stoken) {
     // Check currentUtil (state at cycle start) not nextUtil (after tryPush)
     // This ensures empty->tryPush->tryPop results in size=1, matching Q_srl
-    nextUtil -= incomingReady & (currentUtil > 0);
+    // With latency 2 an item pushed in the previous cycle is not visible yet either
+    nextUtil -= incomingReady & (currentUtil > hidden());
 }
 
 /// Return the current number of elements in the FIFO

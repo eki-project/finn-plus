@@ -133,6 +133,7 @@ from finn.transformation.fpgadataflow.convert_to_hw.vector_vector_activation imp
 from finn.transformation.fpgadataflow.convert_to_hw.where import InferWhereLayer
 from finn.transformation.fpgadataflow.create_dataflow_partition import CreateDataflowPartition
 from finn.transformation.fpgadataflow.create_stitched_ip import CreateStitchedIP
+from finn.transformation.fpgadataflow.fifo_depth_search import FIFOLadder, ladder_options
 from finn.transformation.fpgadataflow.floorplan import Floorplan
 from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
 from finn.transformation.fpgadataflow.insert_dwc import InsertDWC
@@ -225,6 +226,7 @@ from finn.util.exception import (
     FINNUserError,
 )
 from finn.util.execution import execute_parent
+from finn.util.fifo_cost import FIFOCost
 from finn.util.fifo_cost import geometry as fifo_geometry
 from finn.util.fpgadataflow import is_mlo, warn_hls_rtl_dsp_conflict
 from finn.util.logging import log
@@ -938,10 +940,19 @@ def step_set_fifo_depths(
     # Generate a dedicated report about final FIFO sizes: the storage of the requested depths
     # and the "effective" storage, the capacity fifo.sv really builds for a depth (its
     # DEPTH_ACTUAL: at least five slots for a shift register, whole address spaces plus the
-    # read pipeline for BRAM/URAM) times the data width.
+    # read pipeline for BRAM/URAM) times the data width. The FPGA primitives of every FIFO
+    # and their scalar cost (LUT equivalents of the target device, finn.util.fifo_cost) are
+    # reported for every sizing strategy, whichever cost its search minimised, so that the
+    # strategies can be compared on the FIFOs that are built.
+    ladder_opts = ladder_options(cfg)
+    ladder_opts.update(cost_model="primitives", large_style="auto")
+    total_primitives = FIFOCost()
+    total_fifo_cost = 0.0
     fifo_info: dict[str, Any] = {
         "fifo_depths": {},
         "fifo_capacities": {},
+        "fifo_primitives": {},
+        "fifo_costs": {},
         "fifo_sizes": {},
         "fifo_sizes_effective": {},
         "impl_style": {},
@@ -965,10 +976,23 @@ def step_set_fifo_depths(
         fifo_info["fifo_sizes_effective"][node.name] = fifo_size_effective
         fifo_info["impl_style"][node.name] = node_inst.get_nodeattr("impl_style")
         fifo_info["ram_style"][node.name] = node_inst.get_nodeattr("ram_style")
+        ladder = FIFOLadder(
+            node_inst.get_instream_width(),
+            **{**ladder_opts, "style": cast("str", node_inst.get_nodeattr("ram_style"))},
+        )
+        primitives = ladder.primitives(depth)
+        fifo_info["fifo_primitives"][node.name] = primitives.as_dict()
+        fifo_info["fifo_costs"][node.name] = ladder.cost(depth)
+        total_primitives = total_primitives + primitives
+        total_fifo_cost += ladder.cost(depth)
         total_fifo_size += fifo_size
         total_fifo_size_effective += fifo_size_effective
     fifo_info["total_fifo_size_kiB"] = total_fifo_size / 8.0 / 1024.0
     fifo_info["total_fifo_size_effective_kiB"] = total_fifo_size_effective / 8.0 / 1024.0
+    fifo_info["total_fifo_primitives"] = total_primitives.as_dict()
+    fifo_info["total_fifo_cost"] = total_fifo_cost
+    fifo_info["fifo_cost_weights"] = dict(cast("dict", ladder_opts["weights"]))
+    fifo_info["fifo_cost_model_of_search"] = cfg.fifo_cost_model.value
 
     report_dir = Path(cfg.output_dir) / "report"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -1928,7 +1952,6 @@ def step_measure_rtlsim_performance(model: ModelWrapper, cfg: DataflowBuildConfi
         cfg._resolve_fpga_part(),
         cfg._resolve_hls_clk_period(),
         cfg.functional_simulation,
-        max_qsrl_depth=256,
         performance_sim=True,
         shm_prefix=None,
         mpi_config=MpiSimConfig.from_build_config(cfg),
@@ -1956,6 +1979,16 @@ def step_measure_rtlsim_performance(model: ModelWrapper, cfg: DataflowBuildConfi
             )
         fifo_depth[i] = fifos
 
+    # The software FIFOs of the simulation get the capacities fifo.sv builds for the depths
+    options = ladder_options(cfg)
+    ladders = [
+        [
+            FIFOLadder(getHWCustomOp(node).get_outstream_width(j), **options)
+            for j in range(len(node.output))
+        ]
+        for node in nodes
+    ]
+    sim.fifo_capacity = lambda n, f, d: ladders[n][f].capacity(d)
     results = sim.simulate(fifo_depth, max_cycles=max_iters)
     outputs: list[dict] = []
     for res in results[0]:

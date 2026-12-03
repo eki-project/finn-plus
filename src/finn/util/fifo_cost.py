@@ -56,29 +56,16 @@ Depth convention
 register is one less (``fifo_depth_offset``); its cost tables are evaluated at register plus
 offset (see ``make_driver.MakePYNQDriver._write_fifo_cost_tables``).
 
-Integration with ``fifo_depth_search`` (branch ``feature/fifo_sizing_model``)
-----------------------------------------------------------------------------
-The TEG branch factors the cost model and the candidate ladder of the distributed simulation
-into ``finn/transformation/fpgadataflow/fifo_depth_search.py``. It can switch to this module
-with the following mapping (``w`` the stream width, ``upper`` the known-good starting depth):
+Use by the simulation-based sizing methods
+------------------------------------------
+``finn.transformation.fpgadataflow.fifo_depth_search.FIFOLadder`` wraps this module for the
+distributed simulation, the TEG simulation and the TEG MILP: realized capacity
+(:func:`geometry`), cost (:func:`fifo_cost` + :func:`scalarize`, or realized bits) and the
+candidate depths of a search (:func:`cost_steps` or :func:`capacity_steps`, reduced to the
+steps no deeper one undercuts).
 
-- ``calculate_srl16e_luts(d, w)``, ``calculate_bram_blocks(d, w)``, ``calculate_uram_blocks(d,
-  w)`` and ``max_qsrl_depth`` → ``fifo_cost(d, w, style, versal)`` (vector) and
-  ``scalarize(...)`` (scalar); the style comes from the node's ``ram_style`` and the ladder of
-  ``fifo.sv`` decides, there is no fixed LUTRAM/BRAM boundary any more.
-- ``calculate_*_depth_range`` / ``get_valid_block_counts`` / ``candidate_depths(w, upper,
-  max_qsrl_depth)`` → ``cost_breakpoints(w, upper, style, versal)`` (every depth that is the
-  largest of a constant-cost step, ``upper`` included); ``monotone_steps`` drops the steps a
-  deeper one dominates under the chosen weights, which is what a search that may only move
-  up wants.
-- ``round_up_to_full_bram_block(d, w, max_qsrl_depth)`` → ``realize_depth(d, w, style,
-  versal, weights)``: the largest depth with the cheapest cost among all depths ``>= d``.
-- ``minimize_fifo_depth``'s fixed sequence "32, then 256, then BRAM block counts" becomes a
-  binary search over ``cost_breakpoints`` (equal-cost depths need not be tested) or, with
-  ``monotone_steps``, a search whose cost is non-decreasing in the candidate index.
-- ``needs_minimization`` and ``effective_capacity`` are unchanged (capacity equals depth).
-
-What changes in the results: (1) a FIFO narrower than 5 bits is LUTRAM at every depth in
+What changed against the SRL16E/RAMB18 block model these methods used before:
+(1) a FIFO narrower than 5 bits is LUTRAM at every depth in
 ``fifo.sv`` (``DATA_WIDTH < 5``), so the old "above 256 it is BRAM" rounding to 4096-entry
 blocks is replaced by LUTRAM steps of powers of two; (2) depths above 2028 with ``auto`` are
 URAM, which the old model never counted (its BRAM tiles above 2028 were fictitious; on a part
@@ -186,6 +173,25 @@ class FIFOGeometry:
     def is_memory(self) -> bool:
         """Whether the FIFO is backed by BRAM or URAM."""
         return self.style in ("block", "ultra")
+
+    @property
+    def holding_capacity(self) -> int:
+        """Items the FIFO holds while its output is stalled: what a sizing oracle must model.
+
+        ``capacity`` (``DEPTH_ACTUAL``) sizes the occupancy counter and is an upper bound for
+        the memory styles. A block RAM FIFO has no register behind its two read pipeline
+        stages (``odat = ODatLo[0]``), so it holds ``MEM_IMPL + PIPE_DEPTH`` items, one less.
+        The read pipeline of a URAM FIFO runs freely and only forwards what the output queue
+        has credit for, so stalled items sit in the memory and the queue only:
+        ``MEM_IMPL + QDEPTH + 1``, ``PIPE_DEPTH`` less. Measured in XSI with the output stalled
+        from reset and in mid-flow (``tests/fpgadataflow/teg/test_teg_fifo_capacity.py``).
+        Shift registers and LUTRAM hold exactly ``capacity``.
+        """
+        if self.style == "block":
+            return self.mem_impl + self.pipe_depth
+        if self.style == "ultra":
+            return self.mem_impl + self.qdepth + 1
+        return self.capacity
 
 
 def _check(depth: int, width: int, style: str) -> None:
@@ -411,6 +417,40 @@ def cost_breakpoints(
     entry (the search's known-good starting depth stays a candidate).
     """
     return [d for d, _ in cost_steps(width, max_depth, style, versal)]
+
+
+def capacity_steps(
+    width: int, max_depth: int, style: str = "auto", versal: bool = False
+) -> list[tuple[int, int]]:
+    """Return the capacity ladder up to ``max_depth``: ``(largest depth of the plateau, capacity)``.
+
+    Consecutive depths that ``fifo.sv`` builds with the same capacity (``DEPTH_ACTUAL``) form
+    one plateau: the shift-register floor (depths 2 to 5 hold five items) and, for block RAM
+    and URAM, all depths that share an address-space decomposition. Shift registers above the
+    floor and LUTRAM build exactly the requested depth, so every such depth is its own plateau.
+    The list is ascending and ends with ``max_depth`` (as :func:`cost_steps` does). It is the
+    candidate set of a search that minimises the realized storage instead of the primitives.
+    """
+    _check(max_depth, width, style)
+    if max_depth < MIN_DEPTH:
+        return []
+    # the memory geometry changes only at the depths of _change_candidates; where the capacity
+    # is the depth itself (shift register, LUTRAM) every depth has to be visited
+    identity = style in ("srl", "distributed") or (style == "auto" and width < 5)
+    dense_top = max_depth if identity else min(max_depth, 258)
+    points = sorted(
+        set(_change_candidates(width, max_depth, style, versal))
+        | set(range(MIN_DEPTH + 1, dense_top + 1))
+    )
+    steps: list[tuple[int, int]] = []
+    current = geometry(MIN_DEPTH, width, style, versal).capacity
+    for cand in points:
+        cap = geometry(cand, width, style, versal).capacity
+        if cap != current:
+            steps.append((cand - 1, current))
+            current = cap
+    steps.append((max_depth, current))
+    return steps
 
 
 # --------------------------------------------------------------------------------------

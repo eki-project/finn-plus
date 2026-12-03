@@ -22,20 +22,16 @@ from qonnx.transformation.base import Transformation
 from rich.console import Console
 from shutil import which
 from threading import Barrier
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-import finn.transformation.fpgadataflow.fifo_depth_search as _fifo_depth_search
 from finn.builder.build_dataflow_config import DataflowBuildConfig
 from finn.custom_op.fpgadataflow.hwcustomop import HWCustomOp
 from finn.transformation.fpgadataflow.fifo_depth_search import (
-    BRAM_FIFO_PIPELINE_OVERHEAD,
+    FIFOLadder,
     MinimizationOrder,
-    calculate_bram_blocks,
-    calculate_bram_depth_range,
-    get_valid_block_counts,
+    configuration_report,
+    ladder_options,
     minimize_fifo_depth,
-    needs_minimization,
-    safe_bram_starting_depth,
 )
 from finn.transformation.fpgadataflow.simulation import (
     Simulation,
@@ -51,19 +47,13 @@ from finn.util.basic import getHWCustomOp, make_build_dir
 from finn.util.exception import FINNInternalError, FINNUserError
 from finn.util.logging import log
 
-# The shared finn-rtllib FIFO (fifo/hdl/fifo.sv) implements the requested DEPTH exactly for
-# every storage style (SRL, LUTRAM, BRAM, URAM) and is never decomposed into sub-FIFOs, so the
-# software FIFO model and the hardware capacity agree and no pipeline-register overhead has to
-# be accounted for. (The previous Vivado axis_data_fifo based implementation lost
-# BRAM_FIFO_PIPELINE_OVERHEAD entries per power-of-two sub-FIFO, see git history.)
-# The BRAM overhead constant, the cost model and the search skeleton are shared with the
-# TEG-based abstract simulation and live in fifo_depth_search; they are re-exported here for
-# backwards compatibility.
-_safe_bram_starting_depth = safe_bram_starting_depth
-calculate_srl16e_depth_range = _fifo_depth_search.calculate_srl16e_depth_range
-calculate_srl16e_luts = _fifo_depth_search.calculate_srl16e_luts
-calculate_uram_blocks = _fifo_depth_search.calculate_uram_blocks
-calculate_uram_depth_range = _fifo_depth_search.calculate_uram_depth_range
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+# The software FIFOs between the node simulations are counters with a capacity. What
+# fifo.sv builds for a depth (its capacity is not the depth for every storage style), what
+# that costs and which depths a search has to consider is shared with the TEG-based sizing
+# strategies and the live sizing: FIFOLadder in fifo_depth_search, on top of finn.util.fifo_cost.
 
 # Number of retries (at ~0.1s apart) when connecting to each MPI rank's control socket,
 # i.e. ~120s total per rank before giving up.
@@ -861,7 +851,6 @@ class NodeConnectedSimulation(Simulation):
         functional_sim: bool,
         shm_prefix: str | None,
         workers: int | None = None,
-        max_qsrl_depth: int = 256,
         performance_sim: bool = False,
         mpi_config: MpiSimConfig | None = None,
     ) -> None:
@@ -955,7 +944,9 @@ class NodeConnectedSimulation(Simulation):
         )
         if shm_prefix is None:
             shm_prefix = model.get_metadata_prop("shm_prefix")
-        self.max_qsrl_depth = max_qsrl_depth
+        #: ``(node index, FIFO index, depth) -> capacity`` of the FIFO that fifo.sv builds
+        #: for a depth; the software FIFOs are configured with it (depth itself when None)
+        self.fifo_capacity: Callable[[int, int, int], int] | None = None
         self.performance_sim = performance_sim
         self.shm_prefix = cast("str", shm_prefix)
 
@@ -982,12 +973,13 @@ class NodeConnectedSimulation(Simulation):
         )
         initial_depth: Any = [[depth]] * len(self.binaries) if isinstance(depth, int) else depth
 
-        # fifo.sv implements the requested depth exactly for all storage styles, so the
-        # simulated capacity is the depth under test (BRAM_FIFO_PIPELINE_OVERHEAD is 0)
-        if initial_depth is not None and not isinstance(initial_depth, int):
+        # The software FIFOs get the capacity fifo.sv builds for the depth under test (five
+        # items at least for a shift register, whole address spaces plus the read pipeline
+        # for block RAM and URAM), so a configuration is evaluated as it will be built
+        if initial_depth is not None and self.fifo_capacity is not None:
             adjusted_depth: Any = [
-                [d - BRAM_FIFO_PIPELINE_OVERHEAD if d > self.max_qsrl_depth else d for d in nd]
-                for nd in initial_depth
+                [self.fifo_capacity(n, f, d) for f, d in enumerate(nd)]
+                for n, nd in enumerate(initial_depth)
             ]
         else:
             adjusted_depth = initial_depth
@@ -1055,8 +1047,6 @@ class RunLayerParallelSimulation(Transformation):
         clk_ns: float,
         cfg: DataflowBuildConfig,
         minimization_orders: list[MinimizationOrder] | None = None,
-        max_qsrl_depth: int = 256,
-        vivado_ram_style: str = "auto",
         quality_of_results: str = "default",
     ) -> None:
         """Run layer parallel simulations."""
@@ -1064,9 +1054,9 @@ class RunLayerParallelSimulation(Transformation):
         self.fpgapart = fpgapart
         self.clk_ns = clk_ns
         self.cfg = cfg
-        self.max_qsrl_depth = max_qsrl_depth
-        self.vivado_ram_style = vivado_ram_style
         self.quality_of_results = quality_of_results
+        #: capacity, cost and candidate depths per node and output stream (set in apply)
+        self.ladders: list[list[FIFOLadder]] = []
         if minimization_orders is not None:
             self.minimization_orders = minimization_orders
         else:
@@ -1087,7 +1077,10 @@ class RunLayerParallelSimulation(Transformation):
         fifo_depths: list[list[int]] = []  # Each entry is a list of fifo sizes for that node
         for val in initial_fifo_depths:
             fifo_depths.append(
-                [_safe_bram_starting_depth(v, self.max_qsrl_depth) for v in val["fifo_utilization"]]
+                [
+                    self.ladders[len(fifo_depths)][i].start_depth(v)
+                    for i, v in enumerate(val["fifo_utilization"])
+                ]
             )
         fifo_first_valid_cycles: list[list[int]] = []
         for val in initial_fifo_depths:
@@ -1151,7 +1144,6 @@ class RunLayerParallelSimulation(Transformation):
             self.clk_ns,
             self.cfg.functional_simulation,
             shm_prefix=shm_prefix,
-            max_qsrl_depth=self.max_qsrl_depth,
             mpi_config=MpiSimConfig.from_build_config(self.cfg),
         )
         model = sim.model  # TODO:clean up
@@ -1200,6 +1192,23 @@ class RunLayerParallelSimulation(Transformation):
                     "fifo_cycles_until_first_valid"
                 ][idx]
 
+        # Extract bitwidths from outstream widths of hw nodes
+        bit_widths = []
+        for node_idx, val in enumerate(initial_fifo_depths):
+            bit_widths.append([])
+            hw_node = getHWCustomOp(model.graph.node[node_idx])
+            if isinstance(hw_node, HWCustomOp):
+                for fifo_idx in range(len(val["fifo_utilization"])):
+                    bit_widths[node_idx].append(hw_node.get_outstream_width(fifo_idx))
+            else:
+                raise FINNInternalError("Non-HW node found in dataflow graph during simulation")
+
+        # What fifo.sv builds for a depth and what that costs, per FIFO. From here on every
+        # simulation evaluates the realized capacities of the depths under test.
+        options = ladder_options(self.cfg)
+        self.ladders = [[FIFOLadder(bw, **options) for bw in node_bws] for node_bws in bit_widths]
+        sim.fifo_capacity = lambda n, f, d: self.ladders[n][f].capacity(d)
+
         # List of list of fifo depths
         fifo_depths, fifo_first_valid_cycles = self.create_starting_fifo_depths(initial_fifo_depths)
 
@@ -1214,17 +1223,6 @@ class RunLayerParallelSimulation(Transformation):
             "int",
             max([val["cycles"] for val in initial_fifo_depths if val["name"] in output_nodes]),
         )
-
-        # Extract bitwidths from outstream widths of hw nodes
-        bit_widths = []
-        for node_idx in range(len(fifo_depths)):
-            bit_widths.append([])
-            hw_node = getHWCustomOp(model.graph.node[node_idx])
-            if isinstance(hw_node, HWCustomOp):
-                for fifo_idx in range(len(fifo_depths[node_idx])):
-                    bit_widths[node_idx].append(hw_node.get_outstream_width(fifo_idx))
-            else:
-                raise FINNInternalError("Non-HW node found in dataflow graph during simulation")
 
         # Store bitwidths into dataframe as well
         for node_idx in range(len(bit_widths)):
@@ -1243,9 +1241,10 @@ class RunLayerParallelSimulation(Transformation):
                 # Check if we can reduce the fifo size
 
                 used_size = fifo_depths[node_idx][fifo_idx]
-                bw = bit_widths[node_idx][fifo_idx]
 
-                needs_minimization[node_idx][fifo_idx] = self._needs_minimization(used_size, bw)
+                needs_minimization[node_idx][fifo_idx] = self._needs_minimization(
+                    used_size, node_idx, fifo_idx
+                )
 
         # Total minimizations
         total_minimizations = sum(len(streams) for streams in fifo_depths)
@@ -1256,7 +1255,7 @@ class RunLayerParallelSimulation(Transformation):
                 initial_fifo_depths
             )
 
-            # Minimize FIFO depths using binary search over BRAM block counts
+            # Minimize FIFO depths with the tier search over the ladder candidates
             idx_order = self.get_minimization_order_indices(minimization_order, model, bit_widths)
             if len(idx_order) != len(model.graph.node):
                 raise FINNInternalError(
@@ -1292,7 +1291,6 @@ class RunLayerParallelSimulation(Transformation):
                         node_idx,
                         fifo_idx,
                         fifo_depths,  # current_depths: evolves as FIFOs are minimised
-                        bit_widths,
                         initial_fifo_depths,
                         sim,
                         sim_cycles,
@@ -1362,11 +1360,11 @@ class RunLayerParallelSimulation(Transformation):
             store_html=True,
         )
 
-        # Use the smallest fifo depths found (by total bytes)
+        # Use the cheapest fifo depths found (cost model of the ladders)
         smallest_order = self.minimization_orders[0]
         smallest_size = None
         for order in self.minimization_orders:
-            current_size = 0
+            current_size = 0.0
             depths = self.final_depths[order]
             if depths is None:
                 raise FINNInternalError(
@@ -1374,7 +1372,9 @@ class RunLayerParallelSimulation(Transformation):
                 )
             for node_idx in range(len(depths)):
                 for fifo_idx in range(len(depths[node_idx])):
-                    current_size += depths[node_idx][fifo_idx] * bit_widths[node_idx][fifo_idx]
+                    current_size += self.ladders[node_idx][fifo_idx].cost(
+                        depths[node_idx][fifo_idx]
+                    )
 
             if smallest_size is None or current_size < smallest_size:
                 smallest_size = current_size
@@ -1386,16 +1386,6 @@ class RunLayerParallelSimulation(Transformation):
             raise FINNInternalError(
                 f"Expected FIFO sizes for minimization order {smallest_order.name}, but found None."
             )
-
-        # Make sure that all FIFOs with depth > 256 use a full BRAM block,
-        # since partial blocks are not supported by Vivado HLS
-        for node_idx in range(len(fifo_depths)):
-            for fifo_idx in range(len(fifo_depths[node_idx])):
-                if fifo_depths[node_idx][fifo_idx] > self.max_qsrl_depth:
-                    bw = bit_widths[node_idx][fifo_idx]
-                    blocks = calculate_bram_blocks(fifo_depths[node_idx][fifo_idx], bw)
-                    _, max_d = calculate_bram_depth_range(blocks, bw)
-                    fifo_depths[node_idx][fifo_idx] = max_d
 
         log.info("Running final end-to-end validation simulation with minimised FIFO depths...")
         validation_data, validation_timeout = sim.simulate(
@@ -1428,6 +1418,29 @@ class RunLayerParallelSimulation(Transformation):
         with writeback_path.open("w") as f:
             json.dump(json_results, f)
         log.info(f"Wrote results back to {writeback_path}")
+
+        # Cost summary in the form every sizing strategy reports it
+        names = {
+            f"{node.name}.{fifo_idx}": (node_idx, fifo_idx)
+            for node_idx, node in enumerate(model.graph.node)
+            for fifo_idx in range(len(fifo_depths[node_idx]))
+        }
+        cost_report = configuration_report(
+            {name: self.ladders[n][f] for name, (n, f) in names.items()},
+            {name: fifo_depths[n][f] for name, (n, f) in names.items()},
+        )
+        report_dir = self.cfg.get_report_directory()
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "fifo_sizing_distributed_sim.json").write_text(
+            json.dumps(
+                {
+                    "strategy": "distributed_sim",
+                    "minimization_order": smallest_order.name,
+                    "cost": cost_report,
+                },
+                indent=2,
+            )
+        )
         model.set_metadata_prop("fifo_data", str(writeback_path))
 
         return model, False
@@ -1500,22 +1513,17 @@ class RunLayerParallelSimulation(Transformation):
         performance_degraded = self._check_performance(new_simulation_data, initial_fifo_depths)
         return not performance_degraded, False
 
-    def _get_valid_block_counts(self, min_blocks: int, max_blocks: int, bitwidth: int) -> list[int]:
-        """Get all valid BRAM block counts in the specified range (see fifo_depth_search)."""
-        return get_valid_block_counts(min_blocks, max_blocks, bitwidth)
-
     def _minimize_fifo_depth(
         self,
         node_idx: int,
         fifo_idx: int,
         current_depths: list[list[int]],
-        bit_widths: list[list[int]],
         initial_fifo_depths: list[dict[str, list[int]]],
         sim: NodeConnectedSimulation,
         sim_cycles: int,
         fifo_first_valid_cycles: list[list[int]],
     ) -> tuple[int, int]:
-        """Minimize a single FIFO depth using the shared block-granular search.
+        """Minimize a single FIFO depth using the shared tier search over its ladder.
 
         Args:
             node_idx: Node index
@@ -1525,7 +1533,6 @@ class RunLayerParallelSimulation(Transformation):
                 FIFOs not yet processed still carry the safe starting depth.  This list
                 is mutated by the caller (``apply``) after each call to store the
                 minimised result, so successive calls see the evolving state.
-            bit_widths: Bitwidths for all FIFOs
             initial_fifo_depths: Baseline performance data
             sim: Simulation controller
             sim_cycles: Maximum simulation cycles
@@ -1534,7 +1541,6 @@ class RunLayerParallelSimulation(Transformation):
             Tuple: Minimized FIFO depth, Iterations required to arrive at the result
         """
         original_size = current_depths[node_idx][fifo_idx]
-        bw = bit_widths[node_idx][fifo_idx]
         log.debug(f"Minimizing Node {node_idx} FIFO {fifo_idx}: original depth {original_size}")
 
         def test_depth(depth: int) -> tuple[bool, bool]:
@@ -1549,8 +1555,8 @@ class RunLayerParallelSimulation(Transformation):
                 fifo_first_valid_cycles,
             )
 
-        return minimize_fifo_depth(original_size, bw, test_depth, self.max_qsrl_depth)
+        return minimize_fifo_depth(original_size, self.ladders[node_idx][fifo_idx], test_depth)
 
-    def _needs_minimization(self, fifo_depth: int, bitwidth: int) -> bool:
-        """Determine whether a FIFO can be minimized further (see fifo_depth_search)."""
-        return needs_minimization(fifo_depth, bitwidth, self.max_qsrl_depth)
+    def _needs_minimization(self, fifo_depth: int, node_idx: int, fifo_idx: int) -> bool:
+        """Determine whether a FIFO is worth searching (see FIFOLadder.needs_minimization)."""
+        return self.ladders[node_idx][fifo_idx].needs_minimization(fifo_depth)

@@ -28,34 +28,72 @@
 
 """Simulator-independent parts of the per-FIFO depth minimisation.
 
-The distributed RTL simulation (``simulation_connected``) and the abstract TEG simulation
-(``finn.analysis.fpgadataflow.teg.search``) run the same block-granular search per FIFO: test
-depth 32, binary search over SRL16E LUT counts up to ``max_qsrl_depth``, then exponential plus
-binary search over valid BRAM block counts. The two strategies differ only in the oracle that
-decides whether a candidate depth sustains the target throughput, which is passed in as a
-callable ``test_depth(depth) -> (success, timeout)``.
+The distributed RTL simulation (``simulation_connected``, "SimFIFO"), the abstract TEG simulation
+(``finn.analysis.fpgadataflow.teg.search``, "TEG-Sim") and the TEG MILP size the same FIFOs and
+are meant to be compared, so they share
 
-This module holds the cost model (SRL16E LUTs, BRAM/URAM blocks), the candidate generation
-and the search skeleton so that both strategies produce comparable depths.
+- :class:`FIFOLadder`: what ``finn-rtllib/fifo/hdl/fifo.sv`` builds for a depth (the realized
+  capacity an oracle has to evaluate), what it costs (FPGA primitives scalarized by the
+  capacity of the target device, or realized bits) and the candidate depths of a search, all
+  taken from :mod:`finn.util.fifo_cost`, which the live sizing on the board uses as well;
+- :func:`minimize_fifo_depth`: the per-FIFO search of the two simulations. It differs between
+  them only in the oracle that decides whether a candidate depth sustains the target
+  throughput, passed in as a callable ``test_depth(depth) -> (success, timeout)``.
+
+The search is a heuristic: it probes the cheapest shift-register depth first, then the top of
+the LUT-based tier, and only then searches the memory tier, where it gives up as soon as the
+step below the known-good start fails. It minimises one FIFO with all others fixed; the globally
+optimal strategies of the live sizing (hundreds to thousands of evaluations) are out of reach
+for simulations that take seconds to minutes per evaluation.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
+from typing import TYPE_CHECKING
 
-from finn.util.exception import FINNInternalError
+from finn.util.basic import is_versal
+from finn.util.fifo_cost import (
+    MIN_DEPTH,
+    RESOURCES,
+    FIFOCost,
+    capacity_steps,
+    cost_steps,
+    device_weights,
+    fifo_cost,
+    geometry,
+    resolve_style,
+    scalarize,
+)
 
-#: The shared finn-rtllib FIFO (fifo/hdl/fifo.sv) implements the requested DEPTH exactly for
-#: every storage style (SRL, LUTRAM, BRAM, URAM) and is never decomposed into sub-FIFOs, so the
-#: software FIFO model and the hardware capacity agree and no pipeline-register overhead has to
-#: be accounted for. (The previous Vivado axis_data_fifo based implementation lost entries per
-#: power-of-two sub-FIFO, see git history.)
-BRAM_FIFO_PIPELINE_OVERHEAD = 0
+if TYPE_CHECKING:
+    from finn.builder.build_dataflow_config import DataflowBuildConfig
 
 #: The result of ``test_depth``: (success, timeout)
 DepthTest = Callable[[int], tuple[bool, bool]]
+
+#: Depth of a shift-register FIFO with one SRLC32E per bit (32 stages plus the output
+#: register). Below it only the occupancy counter and its comparators shrink (about 20 LUTs
+#: and 10 flip-flops down to the smallest FIFO), which is not worth a simulation per step: it
+#: is the first probe of a search and a FIFO that starts at or below it is not searched. Such
+#: a FIFO keeps its starting depth, the cheapest one that holds its observed peak occupancy.
+#: (The SRL16E model used 32 in the same role, and as the smallest starting depth as well.)
+SHIFT_FLOOR_DEPTH = 33
+
+#: A FIFO that starts on the cheapest step of a memory tier is not searched if its start is
+#: more than this factor above the next cheaper candidate (the top of the tier below): the
+#: start is an observed occupancy, so a reduction of more than 10 % is unlikely to succeed.
+SKIP_MARGIN = 1.1
+
+#: Largest depth the cost-derived box of an exact search extends to: the fitted primitive
+#: model of ``fifo_cost`` was calibrated on depths up to 2**18. A box corner at this cap is
+#: reported, since a cheaper configuration beyond it cannot be excluded.
+DEPTH_CAP = 2**18
+
+#: Cost models of a search: FPGA primitives or realized bits (capacity times stream width).
+COST_MODELS = ("primitives", "bits")
 
 
 class MinimizationOrder(Enum):
@@ -76,505 +114,379 @@ class MinimizationOrder(Enum):
     REUSE_PREVIOUS_ORDER = 6
 
 
-# --------------------------------------------------------------------------- BRAM overhead
-def effective_capacity(depth: int, max_qsrl_depth: int) -> int:  # noqa: ARG001
-    """Token capacity the hardware FIFO of nominal ``depth`` actually provides.
-
-    With fifo.sv this is the depth itself for every storage style; ``max_qsrl_depth`` is kept
-    for API compatibility.
-    """
-    return depth
-
-
-def safe_bram_starting_depth(peak_util: int, max_qsrl_depth: int) -> int:  # noqa: ARG001
-    """Return the smallest depth that covers the observed peak utilisation (peak_util + 1),
-    but at least 32. With fifo.sv the hardware capacity equals the requested depth for all
-    storage styles, so no additional overhead is needed (max_qsrl_depth is kept for API
-    compatibility)."""
-    return max(peak_util + 1, 32)
-
-
-# --------------------------------------------------------------------------- cost model
-def calculate_bram_blocks(depth: int, bitwidth: int) -> int:
-    """Calculate the number of BRAM blocks required for a BRAM FIFO.
+# --------------------------------------------------------------------------- cost and capacity
+class FIFOLadder:
+    """Capacity, cost and candidate depths of one FIFO as ``fifo.sv`` builds it.
 
     Args:
-        depth: FIFO depth
-        bitwidth: Data bitwidth
+        width: stream width in bits (unpadded; the RTL is instantiated with the width padded
+            to a multiple of 8, which is what the storage style and the primitives depend on).
+        cost_model: ``"primitives"`` (LUT, flip-flop, RAMB18 and URAM288 counts of
+            ``fifo_cost``, scalarized with ``weights``) or ``"bits"`` (realized capacity times
+            ``width``).
+        style: requested ``ram_style`` of the FIFO (``auto`` lets ``fifo.sv`` decide).
+        large_style: the build's ``large_fifo_mem_style``: where ``auto`` would pick block RAM
+            or URAM the build pins this style after sizing, so the ladder costs it that way.
+        versal: target is a Versal part (aspect tables and LUT terms of the fitted model).
+        weights: LUT equivalents per primitive (``fifo_cost.device_weights``); the defaults of
+            ``fifo_cost.scalarize`` when None.
     """
-    if bitwidth == 1:
-        return math.ceil(depth / 16384)
-    if bitwidth == 2:
-        return math.ceil(depth / 8192)
-    if bitwidth <= 4:
-        return (math.ceil(depth / 4096)) * (math.ceil(bitwidth / 4))
-    if bitwidth <= 9:
-        return (math.ceil(depth / 2048)) * (math.ceil(bitwidth / 9))
-    if bitwidth <= 18 or depth > 512:
-        return (math.ceil(depth / 1024)) * (math.ceil(bitwidth / 18))
-    return (math.ceil(depth / 512)) * (math.ceil(bitwidth / 36))
+
+    def __init__(
+        self,
+        width: int,
+        *,
+        cost_model: str = "primitives",
+        style: str = "auto",
+        large_style: str = "auto",
+        versal: bool = False,
+        weights: Mapping[str, float] | None = None,
+    ) -> None:
+        """Store the parameters; ladders are computed on demand and cached."""
+        if cost_model not in COST_MODELS:
+            raise ValueError(f"unknown FIFO cost model {cost_model!r}, expected {COST_MODELS}")
+        self.width = int(width)
+        self.padded_width = max(8, (self.width + 7) // 8 * 8)
+        self.cost_model = cost_model
+        self.style = style
+        self.large_style = large_style
+        self.versal = versal
+        self.weights = None if weights is None else {r: float(weights[r]) for r in RESOURCES}
+        #: where the weights come from (for the reports)
+        self.weights_source = "default" if weights is None else str(weights.get("source", "given"))
+        self._envelopes: dict[int, list[tuple[int, float]]] = {}
+
+    def requested_style(self, depth: int) -> str:
+        """Return the ``ram_style`` the built FIFO of this depth carries."""
+        if self.style != "auto" or self.large_style == "auto":
+            return self.style
+        memory = resolve_style(depth, self.padded_width, "auto") in ("block", "ultra")
+        return self.large_style if memory else "auto"
+
+    def resolved_style(self, depth: int) -> str:
+        """Return the storage ``fifo.sv`` elaborates (srl, distributed, block, ultra)."""
+        return resolve_style(depth, self.padded_width, self.requested_style(depth))
+
+    def is_memory(self, depth: int) -> bool:
+        """Return whether a FIFO of this depth is backed by block RAM or URAM."""
+        return self.resolved_style(depth) in ("block", "ultra")
+
+    def capacity(self, depth: int) -> int:
+        """Return the number of items the built FIFO holds with its output stalled.
+
+        This is the capacity an oracle evaluates (``FIFOGeometry.holding_capacity``).
+        """
+        if depth < MIN_DEPTH:
+            return max(depth, 0)
+        return geometry(
+            depth, self.padded_width, self.requested_style(depth), self.versal
+        ).holding_capacity
+
+    def realized_capacity(self, depth: int) -> int:
+        """Return ``DEPTH_ACTUAL`` of ``fifo.sv``, the capacity the reports and the ``bits``
+        cost refer to (as in the build's FIFO report and the live sizing)."""
+        if depth < MIN_DEPTH:
+            return max(depth, 0)
+        return geometry(depth, self.padded_width, self.requested_style(depth), self.versal).capacity
+
+    def primitives(self, depth: int) -> FIFOCost:
+        """Return the primitive vector of the built FIFO (reported with every cost model)."""
+        return fifo_cost(depth, self.padded_width, self.requested_style(depth), self.versal)
+
+    def cost(self, depth: int) -> float:
+        """Return the scalar cost the searches minimise."""
+        if self.cost_model == "bits":
+            return float(self.realized_capacity(depth) * self.width)
+        return scalarize(self.primitives(depth), self.weights)
+
+    def _tops(self, upper: int) -> list[int]:
+        """Return the largest depth of every constant-cost step up to ``upper`` (included)."""
+        steps = capacity_steps if self.cost_model == "bits" else cost_steps
+        styles = {self.style}
+        if self.style == "auto" and self.large_style != "auto":
+            styles.add(self.large_style)
+        tops = {upper}
+        for style in styles:
+            tops.update(d for d, _ in steps(self.padded_width, upper, style, self.versal))
+        return sorted(tops)
+
+    def envelope(self, upper: int) -> list[tuple[int, float]]:
+        """Return ``(depth, cost)`` of the steps up to ``upper`` that no deeper one undercuts.
+
+        The cost of ``fifo.sv`` is not monotone in the depth (one URAM above 2028 is cheaper
+        than eight RAMB18 below it). Feasibility is, so a search only ever wants the steps of
+        the envelope ``min(cost(d') for d <= d' <= upper)``: ascending depth, strictly ascending
+        cost, ``upper`` last.
+        """
+        cached = self._envelopes.get(upper)
+        if cached is None:
+            cached = []
+            best = math.inf
+            for depth in reversed(self._tops(upper)):
+                cost = self.cost(depth)
+                if cost < best:
+                    cached.append((depth, cost))
+                    best = cost
+            cached.reverse()
+            self._envelopes[upper] = cached
+        return cached
+
+    def candidates(self, upper: int, floor: int = SHIFT_FLOOR_DEPTH) -> list[int]:
+        """Return the depths a search may return for a FIFO known to work at ``upper``.
+
+        These are the envelope steps from ``floor`` up, ascending, ``upper`` last. A depth in
+        between costs as much as the next candidate above it and has less capacity.
+        """
+        if upper <= floor:
+            return [upper]
+        return [d for d, _ in self.envelope(upper) if d >= floor]
+
+    def realize(self, depth: int, max_depth: int | None = None) -> int:
+        """Return the depth to build for a FIFO that needs at least ``depth``.
+
+        This is the cheapest depth at or above it, searched up to ``max_depth`` (default: four
+        times the next power of two, which reaches the next URAM step).
+        """
+        if depth < MIN_DEPTH:
+            return depth
+        if max_depth is None:
+            max_depth = 4 * 2 ** max(depth, 1).bit_length()
+        best_depth, best_cost = depth, math.inf
+        for top in reversed(self._tops(max_depth)):
+            if top < depth:
+                break
+            cost = self.cost(top)
+            if cost < best_cost:
+                best_depth, best_cost = top, cost
+        return best_depth
+
+    def largest_depth_within(
+        self, bound: float, at_least: int = MIN_DEPTH, cap: int = DEPTH_CAP
+    ) -> tuple[int, bool]:
+        """Return the largest depth whose cost is at most ``bound``, and whether it hit ``cap``.
+
+        This is the per-FIFO corner of the box that holds every configuration of a given total
+        cost: no deeper FIFO fits the cost budget ``bound``. ``at_least`` is a depth known to
+        fit. The realized bits never decrease with the depth, so the ``bits`` model bisects;
+        the primitive cost is not monotone across the storage tiers, so its steps are scanned
+        octave by octave until two octaves beyond the last tier threshold fit nothing.
+        """
+        tol = 1e-9 * max(1.0, abs(bound))
+        best = max(at_least, MIN_DEPTH)
+        if self.cost(cap) <= bound + tol:
+            return cap, True
+        if self.cost_model == "bits":
+            lo, hi = best, cap  # cost(lo) fits, cost(hi) does not
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if self.cost(mid) <= bound + tol:
+                    lo = mid
+                else:
+                    hi = mid
+            return lo, False
+        lower, upper, quiet = best, max(64, 2 * best), 0
+        while True:
+            upper = min(upper, cap)
+            fits = [d for d in self._tops(upper) if d > lower and self.cost(d) <= bound + tol]
+            if fits:
+                best, quiet = max(fits), 0
+            else:
+                quiet += 1
+            if upper >= cap or (quiet >= 2 and upper >= 8192):
+                return best, False
+            lower, upper = upper, 2 * upper
+
+    def start_depth(self, peak: int, floor: int = MIN_DEPTH) -> int:
+        """Return the known-good starting depth for an observed peak occupancy.
+
+        The cheapest depth whose capacity holds ``peak + 1`` items (and that is at least
+        ``floor``). The capacity never decreases with the depth, so this is the cheapest depth
+        at or above the first one of the capacity plateau that holds the peak.
+        """
+        need = peak + 1
+        first = MIN_DEPTH
+        for top, capacity in capacity_steps_of(self, max(need, MIN_DEPTH)):
+            if capacity >= need:
+                break
+            first = top + 1
+        return self.realize(max(first, floor))
+
+    def needs_minimization(self, start: int) -> bool:
+        """Return whether the distributed simulation should search below ``start`` at all.
+
+        False if there is no cheaper candidate, and for a start on the cheapest step of its
+        memory tier that lies more than :data:`SKIP_MARGIN` above the next cheaper candidate.
+        """
+        cands = self.candidates(start)
+        if len(cands) <= 1:
+            return False
+        below = cands[-2]
+        other_tier = self.resolved_style(below) != self.resolved_style(start)
+        return not (
+            self.is_memory(start) and other_tier and start > math.floor(SKIP_MARGIN * below)
+        )
 
 
-def calculate_bram_depth_range(blocks: int, bitwidth: int) -> tuple[int, int]:
-    """Calculate the range of FIFO depths that use exactly the given number of BRAM blocks.
+def capacity_steps_of(ladder: FIFOLadder, upper: int) -> list[tuple[int, int]]:
+    """Return ``(largest depth, capacity)`` of the capacity plateaus of a ladder up to ``upper``."""
+    styles = {ladder.style}
+    if ladder.style == "auto" and ladder.large_style != "auto":
+        styles.add(ladder.large_style)
+    tops = {upper}
+    for style in styles:
+        tops.update(d for d, _ in capacity_steps(ladder.padded_width, upper, style, ladder.versal))
+    return [(d, ladder.capacity(d)) for d in sorted(tops)]
 
-    Args:
-        blocks: Number of BRAM blocks
-        bitwidth: Data bitwidth
 
-    Returns:
-        Tuple of (min_depth, max_depth) that uses exactly 'blocks' BRAM blocks.
+def total_cost(ladders: Sequence[FIFOLadder], depths: Sequence[int]) -> float:
+    """Return the summed scalar cost of a configuration (the figure the searches compare)."""
+    return sum(ladder.cost(d) for ladder, d in zip(ladders, depths, strict=True))
+
+
+def total_primitives(ladders: Sequence[FIFOLadder], depths: Sequence[int]) -> FIFOCost:
+    """Return the summed primitive vector of a configuration."""
+    total = FIFOCost()
+    for ladder, depth in zip(ladders, depths, strict=True):
+        total = total + ladder.primitives(depth)
+    return total
+
+
+def ladder_options(cfg: DataflowBuildConfig) -> dict[str, object]:
+    """Return the :class:`FIFOLadder` keyword arguments of a build.
+
+    The cost model and memory style pin of the configuration, and the part: Versal flag and
+    the weights that express the primitives in LUT equivalents of the device's capacity.
     """
-    if blocks < 1:
-        raise FINNInternalError("Number of BRAM blocks must be at least 1")
-
-    # Invert the formula from calculate_bram_blocks based on bitwidth
-    if bitwidth == 1:
-        # blocks = ⌈depth/16384⌉
-        # Inversion: (blocks-1)*16384 < depth ≤ blocks*16384
-        min_depth = (blocks - 1) * 16384 + 1 if blocks > 1 else 1
-        max_depth = blocks * 16384
-    elif bitwidth == 2:
-        # blocks = ⌈depth/8192⌉
-        # Inversion: (blocks-1)*8192 < depth ≤ blocks*8192
-        min_depth = (blocks - 1) * 8192 + 1 if blocks > 1 else 1
-        max_depth = blocks * 8192
-    elif bitwidth <= 4:
-        # blocks = ⌈depth/4096⌉ * ⌈bitwidth/4⌉
-        bitwidth_factor = math.ceil(bitwidth / 4)
-        depth_blocks = math.ceil(blocks / bitwidth_factor)
-        min_depth = (depth_blocks - 1) * 4096 + 1 if depth_blocks > 1 else 1
-        max_depth = depth_blocks * 4096
-    elif bitwidth <= 9:
-        # blocks = ⌈depth/2048⌉ * ⌈bitwidth/9⌉
-        bitwidth_factor = math.ceil(bitwidth / 9)
-        depth_blocks = math.ceil(blocks / bitwidth_factor)
-        min_depth = (depth_blocks - 1) * 2048 + 1 if depth_blocks > 1 else 1
-        max_depth = depth_blocks * 2048
-    elif bitwidth <= 18:
-        # blocks = ⌈depth/1024⌉ * ⌈bitwidth/18⌉
-        bitwidth_factor = math.ceil(bitwidth / 18)
-        depth_blocks = math.ceil(blocks / bitwidth_factor)
-        min_depth = (depth_blocks - 1) * 1024 + 1
-        max_depth = depth_blocks * 1024
-    else:
-        # bitwidth > 18, split into two cases from original function
-        # Case 1: depth > 512 uses ⌈depth/1024⌉ * ⌈bitwidth/18⌉
-        # Case 2: depth ≤ 512 uses ⌈depth/512⌉ * ⌈bitwidth/36⌉
-
-        # Try the depth > 512 case first (⌈depth/1024⌉ * ⌈bitwidth/18⌉)
-        bitwidth_factor = math.ceil(bitwidth / 18)
-        depth_blocks = math.ceil(blocks / bitwidth_factor)
-
-        # Check if blocks is achievable with this bitwidth factor
-        if blocks % bitwidth_factor != 0 or depth_blocks < 1:
-            # Try the depth ≤ 512 case instead
-            pass
-        else:
-            min_depth = max((depth_blocks - 1) * 1024 + 1, 513)  # Must be > 512
-            max_depth = depth_blocks * 1024
-            # Check if this range is valid (entirely > 512)
-            if min_depth > 512 and calculate_bram_blocks(min_depth, bitwidth) == blocks:
-                return (min_depth, max_depth)
-
-        # Try the depth ≤ 512 case (⌈depth/512⌉ * ⌈bitwidth/36⌉)
-        bitwidth_factor = math.ceil(bitwidth / 36)
-        depth_blocks = math.ceil(blocks / bitwidth_factor)
-
-        # Check if blocks is achievable with this bitwidth factor
-        if blocks % bitwidth_factor != 0 or depth_blocks < 1:
-            return (0, 0)  # Invalid block count for this bitwidth
-
-        min_depth = (depth_blocks - 1) * 512 + 1 if depth_blocks > 1 else 1
-        max_depth = min(depth_blocks * 512, 512)  # Must be ≤ 512
-
-        # Verify the range is valid (entirely ≤ 512 and produces correct block count)
-        if max_depth <= 512 and calculate_bram_blocks(min_depth, bitwidth) == blocks:
-            return (min_depth, max_depth)
-
-        return (0, 0)  # No valid range found
-
-    # Verify the range is valid
-    if calculate_bram_blocks(min_depth, bitwidth) != blocks:
-        raise FINNInternalError("Calculated BRAM depth range is invalid!")
-    return (min_depth, max_depth)
+    fpgapart = cfg._resolve_fpga_part()  # noqa: SLF001 - the builder's own part lookup
+    return {
+        "cost_model": cfg.fifo_cost_model.value,
+        "large_style": cfg.large_fifo_mem_style.value,
+        "versal": is_versal(fpgapart),
+        "weights": device_weights(fpgapart=fpgapart, board=cfg.board),
+    }
 
 
-def calculate_uram_blocks(depth: int, bitwidth: int) -> int:
-    """Calculate the number of URAM blocks required for a URAM FIFO.
+def configuration_report(
+    ladders: Mapping[str, FIFOLadder], depths: Mapping[str, int]
+) -> dict[str, object]:
+    """Return the cost summary of a sized configuration, identical for every sizing strategy.
 
-    Args:
-        depth: FIFO depth
-        bitwidth: Data bitwidth
+    Per FIFO: depth, the capacity the oracle evaluated (``capacity``), ``DEPTH_ACTUAL``
+    (``realized_capacity``), storage style, scalar cost and primitive vector. In total: the
+    scalar cost the search minimised, the primitive vector, and the requested and realized bits.
     """
-    return (math.ceil(depth / 4096)) * (math.ceil(bitwidth / 72))
-
-
-def calculate_uram_depth_range(blocks: int, bitwidth: int) -> tuple[int, int]:
-    """Calculate the range of FIFO depths that use exactly the given number of URAM blocks.
-
-    Args:
-        blocks: Number of URAM blocks
-        bitwidth: Data bitwidth
-
-    Returns:
-        Tuple of (min_depth, max_depth) that uses exactly 'blocks' URAM blocks.
-        Returns (0, 0) if no valid range exists.
-    """
-    if blocks < 1:
-        return (0, 0)
-
-    # URAM formula: blocks = ⌈depth/4096⌉ * ⌈bitwidth/72⌉
-    bitwidth_factor = math.ceil(bitwidth / 72)
-
-    # Calculate depth range
-    # Minimum depth: (blocks / bitwidth_factor - 1) * 4096 + 1
-    # Maximum depth: (blocks / bitwidth_factor) * 4096
-
-    if blocks % bitwidth_factor != 0:
-        return (0, 0)  # Invalid block count for this bitwidth
-
-    depth_blocks = blocks // bitwidth_factor
-    min_depth = (depth_blocks - 1) * 4096 + 1 if depth_blocks > 1 else 1
-    max_depth = depth_blocks * 4096
-
-    # Verify
-    if calculate_uram_blocks(min_depth, bitwidth) != blocks:
-        return (0, 0)
-
-    return (min_depth, max_depth)
-
-
-def calculate_srl16e_luts(depth: int, bitwidth: int) -> int:
-    """Calculate the number of SRL16E LUTs required for a FIFO.
-
-    Args:
-        depth: FIFO depth (must be >= 2)
-        bitwidth: Data bitwidth
-
-    Returns:
-        Number of SRL16E LUTs required without adress LUTs.
-
-    Formula: LUTs = ⌈depth/32⌉ x ⌈bitwidth/2⌉
-    """
-    ram_luts = (math.ceil(depth / 32)) * (math.ceil(bitwidth / 2))
-    return ram_luts
-
-
-def calculate_srl16e_depth_range(luts: int, bitwidth: int) -> tuple[int, int]:
-    """Calculate the range of FIFO depths that use exactly the given number of SRL16E LUTs.
-
-    Args:
-        luts: Number of SRL16E LUTs
-        bitwidth: Data bitwidth
-
-    Returns:
-        Tuple of (min_depth, max_depth) that uses exactly 'luts' LUTs.
-        Returns (0, 0) if no valid range exists.
-    """
-    if luts < 1:
-        return (0, 0)
-
-    # SRL16E formula: luts = ⌈depth/32⌉ * ⌈bitwidth/2⌉
-    bitwidth_factor = math.ceil(bitwidth / 2)
-
-    # Calculate depth range
-    if luts % bitwidth_factor != 0:
-        return (0, 0)  # Invalid LUT count for this bitwidth
-
-    depth_blocks = luts // bitwidth_factor
-    min_depth = (depth_blocks - 1) * 32 + 1 if depth_blocks > 1 else 2
-    max_depth = depth_blocks * 32
-
-    # Verify
-    if calculate_srl16e_luts(min_depth, bitwidth) != luts:
-        return (0, 0)
-
-    return (min_depth, max_depth)
-
-
-# --------------------------------------------------------------------------- candidates
-def get_valid_block_counts(min_blocks: int, max_blocks: int, bitwidth: int) -> list[int]:
-    """Get all valid BRAM block counts in the specified range.
-
-    Some block counts are invalid for certain bitwidths due to quantization.
-    This method returns only the valid configurations.
-
-    Args:
-        min_blocks: Minimum block count (inclusive)
-        max_blocks: Maximum block count (inclusive)
-        bitwidth: Data bitwidth
-
-    Returns:
-        Sorted list of valid block counts
-    """
-    valid_blocks = []
-    for blocks in range(min_blocks, max_blocks + 1):
-        _, max_d = calculate_bram_depth_range(blocks, bitwidth)
-        if max_d > 0:  # Valid configuration
-            valid_blocks.append(blocks)
-    return valid_blocks
-
-
-def needs_minimization(fifo_depth: int, bitwidth: int, max_qsrl_depth: int) -> bool:
-    """Determine whether a FIFO can be minimized further.
-
-    Args:
-        fifo_depth: Current FIFO depth
-        bitwidth: Data bitwidth
-        max_qsrl_depth: Largest depth implemented as SRL (LUTRAM) FIFO
-
-    Returns:
-        True if the FIFO can be minimized further, False otherwise.
-    """
-    # Qsrl FIFO Formula: LUTs = ⌈depth/32⌉ x ⌈bitwidth/2⌉
-    if fifo_depth <= 32:  # FIFOs of depth <=32 fit into bitwidth/2 LUTs
-        return False
-    # Return False if exactly the minimum number of possible BRAM blocks is used for this
-    # bitwidth and depth is sufficiently large that further optimization is unlikely to succeed
-    min_blocks = get_valid_block_counts(1, bitwidth, bitwidth)[0]
-    return not (
-        calculate_bram_blocks(fifo_depth, bitwidth) <= min_blocks
-        and fifo_depth > math.floor(max_qsrl_depth * 1.1)
-    )
-
-
-def round_up_to_full_bram_block(depth: int, bitwidth: int, max_qsrl_depth: int) -> int:
-    """Round a BRAM depth up to the largest depth using the same number of blocks.
-
-    Partial blocks are not supported by Vivado HLS, so the distributed simulation applies this
-    to every final depth above ``max_qsrl_depth``.
-    """
-    if depth <= max_qsrl_depth:
-        return depth
-    blocks = calculate_bram_blocks(depth, bitwidth)
-    _, max_d = calculate_bram_depth_range(blocks, bitwidth)
-    return max_d
-
-
-def candidate_depths(bitwidth: int, upper: int, max_qsrl_depth: int = 256) -> list[int]:
-    """All depths the block-granular search can return for a FIFO of this width, up to ``upper``.
-
-    These are 32 and the largest depth of every SRL16E LUT count up to ``max_qsrl_depth``
-    (multiples of 32), followed by the largest depth of every valid BRAM block count, plus
-    ``upper`` itself (the safe starting depth is always a valid result).
-    """
-    cands: set[int] = set()
-    d = 32
-    while d <= min(upper, max_qsrl_depth):
-        cands.add(d)
-        d += 32
-    if upper > max_qsrl_depth:
-        cands.add(max_qsrl_depth)
-        upper_blocks = calculate_bram_blocks(upper, bitwidth)
-        for blocks in get_valid_block_counts(1, upper_blocks, bitwidth):
-            _, max_d = calculate_bram_depth_range(blocks, bitwidth)
-            if max_qsrl_depth < max_d <= upper:
-                cands.add(max_d)
-    cands.add(upper)
-    return sorted(cands)
+    names = list(depths)
+    first = ladders[names[0]] if names else None
+    fifos = {}
+    for name in names:
+        ladder, depth = ladders[name], depths[name]
+        fifos[name] = {
+            "depth": depth,
+            "width": ladder.width,
+            "style": ladder.resolved_style(depth) if depth >= MIN_DEPTH else "none",
+            "capacity": ladder.capacity(depth),
+            "realized_capacity": ladder.realized_capacity(depth),
+            "cost": ladder.cost(depth),
+            "primitives": ladder.primitives(depth).as_dict(),
+        }
+    seq = [ladders[n] for n in names]
+    dseq = [depths[n] for n in names]
+    return {
+        "cost_model": first.cost_model if first else None,
+        "weights": first.weights if first else None,
+        "weights_source": first.weights_source if first else None,
+        "total_cost": total_cost(seq, dseq),
+        "total_primitives": total_primitives(seq, dseq).as_dict(),
+        "requested_bits": sum(depths[n] * ladders[n].width for n in names),
+        "realized_bits": sum(
+            ladders[n].realized_capacity(depths[n]) * ladders[n].width for n in names
+        ),
+        "fifos": fifos,
+    }
 
 
 # --------------------------------------------------------------------------- search skeleton
-def binary_search_srl_depth(
-    test_depth: DepthTest, bitwidth: int, lower_luts: int, upper_luts: int
+def binary_search(cands: Sequence[int], lo: int, hi: int, test_depth: DepthTest) -> tuple[int, int]:
+    """Return the smallest working index in ``[lo, hi]`` (``hi`` is known to work) and the
+    number of tests."""
+    iterations = 0
+    while lo < hi:
+        mid = (lo + hi) // 2
+        success, _ = test_depth(cands[mid])
+        iterations += 1
+        if success:
+            hi = mid
+        else:
+            lo = mid + 1
+    return hi, iterations
+
+
+def _exponential_search(
+    cands: Sequence[int], lo: int, hi: int, test_depth: DepthTest
 ) -> tuple[int, int]:
-    """Perform binary search to find minimal working FIFO depth in LUTRAM range.
+    """Search ``[lo, hi]`` (``hi`` is known to work) from the cheap end.
 
-    Args:
-        test_depth: oracle ``depth -> (success, timeout)``
-        bitwidth: Data bitwidth
-        lower_luts: Lower bound for LUT count
-        upper_luts: Upper bound for LUT count (known to work)
-
-    Returns:
-        Tuple: Best working depth found, Number of Iterations required to arrive at this result
+    Probes ``lo``, ``lo + 1``, ``lo + 2``, ``lo + 4``, ... until one works (small solutions are
+    the likely ones), then binary-searches between the last failure and that index.
     """
     iterations = 0
-    _, max_d = calculate_srl16e_depth_range(upper_luts, bitwidth)
-    best_working_depth = max_d
-
-    while lower_luts < upper_luts:
-        mid_luts = (lower_luts + upper_luts) // 2
-
-        # Prevent infinite loop
-        if mid_luts == upper_luts:
-            mid_luts = upper_luts - 1
-        if mid_luts < lower_luts:
-            break
-
-        # Find valid depth for this LUT count
-        _, max_d = calculate_srl16e_depth_range(mid_luts, bitwidth)
-
-        if max_d == 0:
-            # No valid configuration, try more LUTs
-            lower_luts = mid_luts + 1
-            continue
-
-        success, _ = test_depth(max_d)
+    last_failed = lo - 1
+    idx = lo
+    while idx < hi:
+        success, _ = test_depth(cands[idx])
         iterations += 1
-
         if success:
-            # This depth works, try smaller
-            best_working_depth = max_d
-            upper_luts = mid_luts
-        else:
-            # This depth doesn't work, need larger
-            lower_luts = mid_luts + 1
+            hi = idx
+            break
+        last_failed = idx
+        offset = idx - lo
+        idx = min(lo + (2 * offset if offset else 1), hi)
+    best, more = binary_search(cands, last_failed + 1, hi, test_depth)
+    return best, iterations + more
 
-    return best_working_depth, iterations
 
+def minimize_fifo_depth(start: int, ladder: FIFOLadder, test_depth: DepthTest) -> tuple[int, int]:
+    """Minimize a single FIFO depth over the candidate depths of its ladder.
 
-def exponential_binary_search_depth(
-    test_depth: DepthTest, bitwidth: int, valid_blocks: list[int]
-) -> tuple[int, int]:
-    """Perform exponential + binary search over valid block configurations.
-
-    Uses exponential search to quickly find the range, then binary search within it.
-    This is more efficient when smaller block counts are more likely.
-    Only searches over pre-validated block counts.
+    1. The shift-register floor (:data:`SHIFT_FLOOR_DEPTH`): if it works, it is the result.
+    2. If the start is in the LUT-based tier (shift register, LUTRAM): binary search there.
+    3. Otherwise the top of the LUT-based tier; if it works, binary search below it.
+    4. Otherwise the memory tier: the candidate just below the start first. If that fails or
+       times out the start stays, else exponential plus binary search from the cheap end.
 
     Args:
-        test_depth: oracle ``depth -> (success, timeout)``
-        bitwidth: Data bitwidth
-        valid_blocks: Sorted list of valid block counts to search over; the largest is known
-            to work.
-
-    Returns:
-        Tuple: Best working depth found, Number of iterations required to arrive at this result.
-    """
-    iterations = 0
-    if not valid_blocks:
-        raise FINNInternalError("valid_blocks list cannot be empty")
-
-    # Start with the largest valid block count (known to work from caller)
-    _, max_d = calculate_bram_depth_range(valid_blocks[-1], bitwidth)
-    best_working_depth = max_d
-
-    # Exponential search phase: find range where solution exists
-    # Check positions: 0, 1, 2, 4, 8, ... indices in valid_blocks list
-    lower_idx = 0
-    upper_idx = len(valid_blocks) - 1
-    exp_idx = 0
-    last_failed_idx = -1
-
-    while exp_idx < upper_idx:
-        blocks = valid_blocks[exp_idx]
-        _, max_d = calculate_bram_depth_range(blocks, bitwidth)
-
-        success, _ = test_depth(max_d)
-        iterations += 1
-
-        if success:
-            # Found a working depth, now binary search in [last_failed_idx+1, exp_idx]
-            best_working_depth = max_d
-            lower_idx = last_failed_idx + 1
-            upper_idx = exp_idx
-            break
-        # This doesn't work, try exponentially larger index
-        last_failed_idx = exp_idx
-        exp_idx = min(exp_idx * 2 if exp_idx > 0 else 1, upper_idx)
-
-    # Binary search phase: refine the range
-    while lower_idx < upper_idx:
-        mid_idx = (lower_idx + upper_idx) // 2
-        blocks = valid_blocks[mid_idx]
-        _, max_d = calculate_bram_depth_range(blocks, bitwidth)
-
-        success, _ = test_depth(max_d)
-        iterations += 1
-
-        if success:
-            # This depth works, try smaller (lower indices)
-            best_working_depth = max_d
-            upper_idx = mid_idx
-        else:
-            # This depth doesn't work, need larger (higher indices)
-            lower_idx = mid_idx + 1
-
-    return best_working_depth, iterations
-
-
-def minimize_fifo_depth(
-    original_size: int, bitwidth: int, test_depth: DepthTest, max_qsrl_depth: int = 256
-) -> tuple[int, int]:
-    """Minimize a single FIFO depth with the block-granular search.
-
-    Args:
-        original_size: safe starting depth (known to work)
-        bitwidth: Data bitwidth
+        start: safe starting depth (known to work)
+        ladder: candidate depths and storage tiers of the FIFO
         test_depth: oracle ``depth -> (success, timeout)``; success means the depth sustains
             the target throughput without deadlock
-        max_qsrl_depth: Largest depth implemented as SRL (LUTRAM) FIFO
 
     Returns:
         Tuple: Minimized FIFO depth, Iterations required to arrive at the result
     """
-    iterations = 0
-
-    # If FIFO depth of 32 works, use it because it fits into bw/2 LUTs
-    success, _timeout = test_depth(32)
-    iterations += 1
+    cands = ladder.candidates(start)
+    top = len(cands) - 1
+    if top < 1:
+        return start, 0
+    iterations = 1
+    success, _ = test_depth(cands[0])
     if success:
-        return 32, iterations
-
-    if original_size <= max_qsrl_depth:
-        upper_luts = calculate_srl16e_luts(original_size, bitwidth)
-        # LUTRAM based FIFOs have block sizes of 32, so smallest after 32 is 64
-        lower_luts = calculate_srl16e_luts(64, bitwidth)
-
-        # Binary search if there's room to search
-        if upper_luts > lower_luts:
-            best_working_depth, bin_it = binary_search_srl_depth(
-                test_depth, bitwidth, lower_luts=lower_luts, upper_luts=upper_luts
-            )
-            iterations += bin_it
-            return best_working_depth, iterations
-        return original_size, iterations
-
-    # Try FIFO depth of max_qsrl_depth (256) next (fits into LUTRAM)
-    success, _timeout = test_depth(max_qsrl_depth)
+        return cands[0], iterations
+    lut_top = max((i for i, d in enumerate(cands) if not ladder.is_memory(d)), default=0)
+    if lut_top >= top:
+        best, more = binary_search(cands, 1, top, test_depth)
+        return cands[best], iterations + more
+    if lut_top > 0:
+        success, _ = test_depth(cands[lut_top])
+        iterations += 1
+        if success:
+            best, more = binary_search(cands, 1, lut_top, test_depth)
+            return cands[best], iterations + more
+    first_memory = lut_top + 1
+    if first_memory >= top:
+        return start, iterations
+    success, timeout = test_depth(cands[top - 1])
     iterations += 1
-    if success:
-        upper_luts = calculate_srl16e_luts(max_qsrl_depth, bitwidth)
-        # LUTRAM based FIFOs have block sizes of 32, so smallest after 32 is 64
-        lower_luts = calculate_srl16e_luts(64, bitwidth)
-
-        # Binary search if there's room to search
-        if upper_luts > lower_luts:
-            best_working_depth, bin_it = binary_search_srl_depth(
-                test_depth, bitwidth, lower_luts=lower_luts, upper_luts=upper_luts
-            )
-            iterations += bin_it
-            return best_working_depth, iterations
-        return max_qsrl_depth, iterations
-
-    # We know 256 doesn't work, so we have to use BRAMs
-    # Try one BRAM block less than current
-    upper_blocks = calculate_bram_blocks(original_size, bitwidth)
-    # Get all valid block counts in the range
-    valid_blocks = get_valid_block_counts(1, upper_blocks - 1, bitwidth)
-    if not valid_blocks:
-        # No valid configurations exist
-        return original_size, iterations
-    # Test the maximum valid block count first
-    # (largest depth below original, most likely to succeed)
-    max_valid_blocks = valid_blocks[-1]
-    _, max_d = calculate_bram_depth_range(max_valid_blocks, bitwidth)
-
-    success, timeout = test_depth(max_d)
-    iterations += 1
-
     if timeout or not success:
-        return original_size, iterations
-
-    best_working_depth = max_d
-
-    # Binary search if there's room to search and multiple valid configs
-    if len(valid_blocks) > 1:
-        best_working_depth, bin_it = exponential_binary_search_depth(
-            test_depth, bitwidth, valid_blocks=valid_blocks
-        )
-        iterations += bin_it
-
-    return best_working_depth, iterations
+        return start, iterations
+    best, more = _exponential_search(cands, first_memory, top - 1, test_depth)
+    return cands[best], iterations + more

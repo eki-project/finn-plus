@@ -35,9 +35,10 @@ Phases (LiveFIFO Section 4.4 / SimFIFO Section IV):
 2. Pace the sources at ``I*`` and simulate again with unbounded FIFOs; the maximum occupancies
    are a safe (over-)estimate of the depths (formal model notes, Section 5.2) and become the
    starting point, exactly as ``RunLayerParallelSimulation.create_starting_fifo_depths`` does.
-3. Minimise every external FIFO in turn with the block-granular search of
-   ``finn.transformation.fpgadataflow.fifo_depth_search``; the oracle for a candidate depth is
-   one abstract simulation whose interval must not exceed ``I*``.
+3. Minimise every external FIFO in turn with the tier search of
+   ``finn.transformation.fpgadataflow.fifo_depth_search`` over the candidate depths of its
+   ``FIFOLadder``; the oracle for a candidate depth is one abstract simulation, with the
+   capacities ``fifo.sv`` builds for the depths, whose interval must not exceed ``I*``.
 4. Validate the joint result with one more simulation.
 
 The search in phase 3 is identical to the distributed simulation's; only the oracle differs.
@@ -53,13 +54,14 @@ from typing import TYPE_CHECKING
 from finn.analysis.fpgadataflow.teg.model import TEGModel
 from finn.analysis.fpgadataflow.teg.simulate import Backend, SimResult, simulate
 from finn.transformation.fpgadataflow.fifo_depth_search import (
+    SHIFT_FLOOR_DEPTH,
+    FIFOLadder,
     MinimizationOrder,
-    effective_capacity,
+    binary_search,
     minimize_fifo_depth,
-    round_up_to_full_bram_block,
-    safe_bram_starting_depth,
 )
 from finn.util.exception import FINNInternalError, FINNUserError
+from finn.util.fifo_cost import MIN_DEPTH
 from finn.util.logging import log
 
 if TYPE_CHECKING:
@@ -90,11 +92,186 @@ class SearchResult:
     total_time: float = 0.0
     #: unbounded/paced run for reporting
     baseline: SimResult | None = None
+    #: scalar cost of the result under the ladders' cost model
+    cost: float = 0.0
 
 
-def capacities_for(depths: dict[str, int], max_qsrl_depth: int) -> dict[str, int | None]:
-    """Translate nominal depths of the external edges into effective token capacities."""
-    return {e: effective_capacity(d, max_qsrl_depth) for e, d in depths.items()}
+#: candidate depth of the MILP: (depth as configured on the FIFO node, token capacity)
+Candidate = tuple[int, int]
+
+
+def default_ladders(widths: dict[str, int], **options: object) -> dict[str, FIFOLadder]:
+    """Return one :class:`FIFOLadder` per external edge (``options``: ``ladder_options``)."""
+    return {e: FIFOLadder(w, **options) for e, w in widths.items()}  # type: ignore[arg-type]
+
+
+def capacities_for(depths: dict[str, int], ladders: dict[str, FIFOLadder]) -> dict[str, int | None]:
+    """Translate depths of the external edges into the token capacities ``fifo.sv`` builds."""
+    return {e: ladders[e].capacity(d) for e, d in depths.items()}
+
+
+def starting_depths_for(peak: dict[str, int], ladders: dict[str, FIFOLadder]) -> dict[str, int]:
+    """Return the known-good starting depth per edge for the paced peak occupancies."""
+    return {e: ladders[e].start_depth(p) for e, p in peak.items()}
+
+
+def milp_candidates(
+    upper: dict[str, int], ladders: dict[str, FIFOLadder], fine: bool = True
+) -> dict[str, list[Candidate]]:
+    """Return the search's candidate depths per edge up to ``upper`` as MILP candidates.
+
+    With ``fine`` the cost steps below the shift-register floor are offered as well. A MILP
+    over these candidates is optimal only among the configurations with ``depth <= upper``;
+    see :func:`cost_bounded_box` for the candidate sets of a global optimum.
+    """
+    floor = MIN_DEPTH if fine else SHIFT_FLOOR_DEPTH  # a start at or below the floor stays
+    return {
+        e: [(d, ladders[e].capacity(d)) for d in ladders[e].candidates(upper[e], floor)]
+        for e in upper
+    }
+
+
+@dataclass
+class CandidateBox:
+    """Candidate depths of an exact search that hold every configuration cheaper than a seed."""
+
+    #: candidates ``(depth, capacity)`` per external edge, ascending
+    candidates: dict[str, list[Candidate]]
+    #: the feasible configuration the box is derived from, and its cost
+    seed: dict[str, int]
+    seed_cost: float
+    #: per edge, the smallest candidate depth that works with all other FIFOs unbounded
+    lower: dict[str, int]
+    #: sum over the edges of the cheapest cost at or above ``lower``
+    lower_cost: float
+    #: per edge, the largest depth whose cost fits the slack ``seed_cost - lower_cost``
+    corner: dict[str, int]
+    #: edges whose corner hit the depth cap (a cheaper configuration beyond it is possible)
+    capped: list[str] = field(default_factory=list)
+    #: simulations spent on the lower bounds
+    simulations: int = 0
+
+    @property
+    def slack(self) -> float:
+        """Cost a single FIFO may spend above its lower bound in a configuration no more
+        expensive than the seed."""
+        return self.seed_cost - self.lower_cost
+
+    def to_dict(self) -> dict[str, object]:
+        """Return the box as report data (without the candidate lists)."""
+        return {
+            "seed_cost": self.seed_cost,
+            "lower_bound_cost": self.lower_cost,
+            "slack": self.slack,
+            "capped_fifos": list(self.capped),
+            "lower_bound_simulations": self.simulations,
+            "fifos": {
+                e: {
+                    "seed": self.seed[e],
+                    "lower": self.lower[e],
+                    "corner": self.corner[e],
+                    "candidates": len(self.candidates[e]),
+                }
+                for e in self.candidates
+            },
+        }
+
+
+def cost_bounded_box(
+    model: TEGModel,
+    ladders: dict[str, FIFOLadder],
+    target: int,
+    seed: dict[str, int],
+    *,
+    fine: bool = True,
+    lower_bounds: bool = True,
+    max_frames: int = 64,
+    max_cycles: int | None = None,
+    backend: Backend | None = None,
+) -> CandidateBox:
+    """Build candidate sets that contain a globally cost-optimal configuration.
+
+    The peak occupancies of the unbounded run are a feasible configuration, not an upper bound
+    of an optimal one: an optimum may move capacity from a wide FIFO to a narrow one and
+    exceed the occupancy there. What does bound an optimum is its cost. With a feasible
+    configuration ``s`` (the seed) and per-FIFO lower bounds ``l`` (no feasible configuration
+    has less than ``l_e`` on edge ``e``), every configuration that costs at most ``cost(s)``
+    spends at most::
+
+        cost_e(l_e) + cost(s) - sum(cost_x(l_x))
+
+    on edge ``e``, the other edges cost at least their lower bounds. The candidates of ``e``
+    are therefore all cost steps between ``l_e`` and the largest depth within that budget,
+    reduced to the steps no deeper one in the box undercuts (feasibility is monotone in the
+    depth, so a dominated step is never needed). This is the box of the exact live FIFO sizing
+    searches, here for the MILP.
+
+    Args:
+        model: validated TEG model.
+        ladders: capacity and cost per external edge.
+        target: target interval in cycles.
+        seed: a configuration known to reach the target (e.g. the result of
+            :func:`minimize_depths`, or the starting depths of the paced run). A cheaper seed
+            gives a smaller box.
+        fine: offer the cost steps below the shift-register floor as well. Without it the
+            result is optimal among the configurations at or above the floor.
+        lower_bounds: determine ``l_e`` with one binary search per edge, all other FIFOs
+            unbounded (the trivial bound, the smallest candidate, when False: a larger box).
+        max_frames: frame cap of every simulation.
+        max_cycles: cycle cap of every simulation.
+        backend: simulator backend.
+    """
+    ext = model.external_edges
+    floor = MIN_DEPTH if fine else SHIFT_FLOOR_DEPTH
+    simulations = 0
+    lower: dict[str, int] = {}
+    for e in ext:
+        below = ladders[e].candidates(seed[e], floor)
+        if not lower_bounds or len(below) <= 1:
+            lower[e] = below[0]
+            continue
+
+        def alone(depth: int, edge: str = e) -> tuple[bool, bool]:
+            """Return whether ``edge`` at ``depth`` reaches the target with all others unbounded."""
+            nonlocal simulations
+            caps: dict[str, int | None] = dict.fromkeys(ext, None)
+            caps[edge] = ladders[edge].capacity(depth)
+            res = simulate(
+                model,
+                caps,
+                max_frames=max_frames,
+                max_cycles=max_cycles,
+                stable_occupancy=False,
+                backend=backend,
+            )
+            simulations += 1
+            return not (res.timeout or res.deadlock) and res.interval <= target, res.timeout
+
+        idx, _ = binary_search(below, 0, len(below) - 1, alone)
+        lower[e] = below[idx]
+    # cheapest cost of any depth at or above the lower bound (a deeper tier may be cheaper)
+    lower_costs = {e: ladders[e].cost(ladders[e].realize(lower[e])) for e in ext}
+    seed_cost = sum(ladders[e].cost(seed[e]) for e in ext)
+    slack = seed_cost - sum(lower_costs.values())
+    corner: dict[str, int] = {}
+    capped: list[str] = []
+    candidates: dict[str, list[Candidate]] = {}
+    for e in ext:
+        corner[e], hit_cap = ladders[e].largest_depth_within(lower_costs[e] + slack, seed[e])
+        if hit_cap:
+            capped.append(e)
+        depths = [d for d, _ in ladders[e].envelope(corner[e]) if d >= lower[e]]
+        candidates[e] = [(d, ladders[e].capacity(d)) for d in depths or [corner[e]]]
+    return CandidateBox(
+        candidates,
+        dict(seed),
+        seed_cost,
+        lower,
+        sum(lower_costs.values()),
+        corner,
+        capped,
+        simulations,
+    )
 
 
 def order_edges(model: TEGModel, order: MinimizationOrder, widths: dict[str, int]) -> list[str]:
@@ -188,8 +365,8 @@ def minimize_depths(
     model: TEGModel,
     widths: dict[str, int],
     *,
+    ladders: dict[str, FIFOLadder] | None = None,
     minimization_orders: Sequence[MinimizationOrder] = (MinimizationOrder.NODE_ORDER,),
-    max_qsrl_depth: int = 256,
     max_frames: int = 64,
     target_interval: float | None = None,
     starting_depths: dict[str, int] | None = None,
@@ -200,9 +377,10 @@ def minimize_depths(
 
     Args:
         model: validated TEG model whose external edges are to be sized.
-        widths: token width in bits per external edge (cost model and BRAM rounding).
-        minimization_orders: search orders to try; the cheapest result (total bits) wins.
-        max_qsrl_depth: largest SRL (LUTRAM) FIFO depth.
+        widths: token width in bits per external edge.
+        ladders: capacity, cost and candidate depths per external edge (the default
+            ``FIFOLadder`` of the width when None).
+        minimization_orders: search orders to try; the cheapest result (ladder cost) wins.
         max_frames: frame cap for every simulation.
         target_interval: override the measured bottleneck interval (e.g. a relaxed target).
         starting_depths: override the safe starting depths.
@@ -212,6 +390,8 @@ def minimize_depths(
     ext = model.external_edges
     if not ext:
         raise FINNUserError("Model has no external FIFO edges to size")
+    if ladders is None:
+        ladders = default_ladders(widths)
     t_start = time.time()
     simulations = 0
 
@@ -227,7 +407,7 @@ def minimize_depths(
     peak = {e: paced.max_occupancy[e] for e in ext}
     first_valid = {e: paced.first_valid[e] for e in ext}
     if starting_depths is None:
-        starting_depths = {e: safe_bram_starting_depth(peak[e], max_qsrl_depth) for e in ext}
+        starting_depths = starting_depths_for(peak, ladders)
     log.info(
         f"abstract_sim: bottleneck interval {target} cycles, "
         f"starting depths {sum(starting_depths.values())} tokens over {len(ext)} FIFOs"
@@ -252,7 +432,7 @@ def minimize_depths(
             # stable-state stop and turn the cycle budget into a false failure
             res = simulate(
                 model,
-                capacities_for(trial, max_qsrl_depth),
+                capacities_for(trial, ladders),
                 max_frames=max_frames,
                 max_cycles=max_cycles,
                 stable_occupancy=False,
@@ -274,15 +454,16 @@ def minimize_depths(
         edge_order = order_edges(model, order, widths)
         log.info(f"abstract_sim: minimising in order {order.name}")
         for n, edge in enumerate(edge_order):
-            # The distributed simulation skips FIFOs that already use the minimum number of
-            # BRAM blocks for their width (needs_minimization): its starting depths are the
+            # The distributed simulation skips FIFOs that start on the cheapest step of a
+            # memory tier (FIFOLadder.needs_minimization): its starting depths are the
             # occupancies of a throttled run, so a deep start is a strong hint. Our starting
             # depths are the peaks of phase 2, whose sources emit every frame as a burst at
             # the bottleneck interval; a consumer slower than that burst piles up a whole
-            # frame behind a FIFO that runs fine at depth 32 once the real producer paces it.
-            # The LUTRAM depths (32 and 256, the first two tests of minimize_fifo_depth) must
-            # therefore always be tried; only trivially small FIFOs are skipped.
-            if current[edge] <= 32:
+            # frame behind a FIFO that runs fine at the shift-register floor once the real
+            # producer paces it. The floor and the top of the LUT tier (the first two tests
+            # of minimize_fifo_depth) must therefore always be tried; only FIFOs without a
+            # cheaper candidate are skipped.
+            if len(ladders[edge].candidates(current[edge])) <= 1:
                 iterations[edge] = 0
                 times[edge] = 0.0
                 if progress is not None:
@@ -290,7 +471,7 @@ def minimize_depths(
                 continue
             t0 = time.time()
             depth, its = minimize_fifo_depth(
-                current[edge], widths[edge], make_oracle(current, edge), max_qsrl_depth
+                current[edge], ladders[edge], make_oracle(current, edge)
             )
             current[edge] = depth
             iterations[edge] = its
@@ -298,19 +479,21 @@ def minimize_depths(
             log.debug(f"abstract_sim: {edge} -> depth {depth} after {its} simulations")
             if progress is not None:
                 progress(edge, n + 1, len(edge_order))
-        for edge in ext:
-            current[edge] = round_up_to_full_bram_block(current[edge], widths[edge], max_qsrl_depth)
         results[order] = (current, iterations, times)
 
-    # ---- pick the cheapest order (total bits, like RunLayerParallelSimulation)
-    best_order = min(results, key=lambda o: sum(results[o][0][e] * widths[e] for e in ext))
+    def cost_of(order: MinimizationOrder) -> float:
+        """Return the ladder cost of an order's result."""
+        return sum(ladders[e].cost(results[order][0][e]) for e in ext)
+
+    # ---- pick the cheapest order (like RunLayerParallelSimulation)
+    best_order = min(results, key=cost_of)
     depths, iterations, times = results[best_order]
 
     # ---- phase 4: validation (a generous cycle budget: this run only has to confirm the
     # interval, it is not an oracle whose timeout means "too slow")
     final = simulate(
         model,
-        capacities_for(depths, max_qsrl_depth),
+        capacities_for(depths, ladders),
         max_frames=max_frames,
         max_cycles=4 * max_cycles + max_frames * target,
         stable_occupancy=False,
@@ -334,4 +517,5 @@ def minimize_depths(
         simulations=simulations,
         total_time=time.time() - t_start,
         baseline=paced,
+        cost=cost_of(best_order),
     )

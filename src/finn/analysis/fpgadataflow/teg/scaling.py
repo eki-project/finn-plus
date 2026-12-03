@@ -54,19 +54,23 @@ from typing import TYPE_CHECKING
 from finn.analysis.fpgadataflow.teg.from_onnx import build_model, depths_to_fifo_config, edge_widths
 from finn.analysis.fpgadataflow.teg.milp import (
     Candidate,
+    CostFn,
     estimate_size,
     extrapolate,
     fit_power_law,
     solve_milp,
 )
 from finn.analysis.fpgadataflow.teg.model import Chain, TEGModel
-from finn.analysis.fpgadataflow.teg.search import measure_bottleneck, measure_peak_occupancy
-from finn.analysis.fpgadataflow.teg.simulate import simulate
-from finn.transformation.fpgadataflow.fifo_depth_search import (
-    candidate_depths,
-    effective_capacity,
-    safe_bram_starting_depth,
+from finn.analysis.fpgadataflow.teg.search import (
+    cost_bounded_box,
+    default_ladders,
+    measure_bottleneck,
+    measure_peak_occupancy,
+    milp_candidates,
+    minimize_depths,
+    starting_depths_for,
 )
+from finn.analysis.fpgadataflow.teg.simulate import simulate
 from finn.util.logging import log
 
 if TYPE_CHECKING:
@@ -77,7 +81,6 @@ if TYPE_CHECKING:
 
 #: candidate depths of the synthetic chain (nominal depth == capacity)
 CHAIN_DEPTHS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128]
-MAX_QSRL_DEPTH = 256
 
 
 @dataclass
@@ -90,6 +93,8 @@ class ScalingInstance:
     target: int
     candidates: dict[str, Sequence[Candidate]]
     notes: dict[str, object] = field(default_factory=dict)
+    #: objective ``cost(edge, depth)``; total bits (depth times width) when None
+    cost: CostFn | None = None
 
     @property
     def slug(self) -> str:
@@ -129,29 +134,50 @@ def chain_instance(n: int, burst: int = 8) -> ScalingInstance:
 
 
 def model_candidates(
-    teg: TEGModel, max_frames: int = 32, fine: bool = True, backend: str = "native"
-) -> tuple[int, dict[str, list[Candidate]]]:
-    """Target interval and candidate depths exactly as the ``milp`` sizing strategy builds
-    them (bottleneck interval, paced peak occupancies, block-granular depths, fine depths)."""
+    teg: TEGModel,
+    max_frames: int = 32,
+    fine: bool = True,
+    backend: str = "native",
+    box: str = "cost",
+) -> tuple[int, dict[str, list[Candidate]], CostFn, dict[str, object]]:
+    """Target interval, candidate depths and objective exactly as the ``milp`` sizing strategy
+    builds them, plus notes on the candidate box.
+
+    ``box = "cost"``: the cost steps of ``fifo.sv`` (default primitive cost) between the
+    per-FIFO lower bounds and the cost-derived corners of the box around the abstract
+    simulation search result, which holds a global optimum (``search.cost_bounded_box``).
+    ``box = "occupancy"``: up to the peak occupancies of the paced unbounded run, the smaller
+    instance that is optimal only below those occupancies.
+    """
     widths = edge_widths(teg)
-    base = measure_bottleneck(teg, max_frames=max_frames, backend=backend)
-    target = math.ceil(base.interval)
-    paced = measure_peak_occupancy(teg, target, max_frames=max_frames, backend=backend)
-    upper = {
-        e: safe_bram_starting_depth(paced.max_occupancy[e], MAX_QSRL_DEPTH)
-        for e in teg.external_edges
+    ladders = default_ladders(widths)
+
+    def cost(edge: str, depth: int) -> float:
+        """Return the ladder cost of a candidate (the MILP objective)."""
+        return ladders[edge].cost(depth)
+
+    if box == "occupancy":
+        base = measure_bottleneck(teg, max_frames=max_frames, backend=backend)
+        target = math.ceil(base.interval)
+        paced = measure_peak_occupancy(teg, target, max_frames=max_frames, backend=backend)
+        peak = {e: paced.max_occupancy[e] for e in teg.external_edges}
+        upper = starting_depths_for(peak, ladders)
+        return target, milp_candidates(upper, ladders, fine=fine), cost, {"box": box}
+    t0 = time.time()
+    seed = minimize_depths(teg, widths, ladders=ladders, max_frames=max_frames, backend=backend)
+    target = math.ceil(seed.target_interval)
+    built = cost_bounded_box(
+        teg, ladders, target, seed.depths, fine=fine, max_frames=max_frames, backend=backend
+    )
+    notes = {
+        "box": box,
+        "seed_cost": built.seed_cost,
+        "lower_bound_cost": built.lower_cost,
+        "capped_fifos": len(built.capped),
+        "box_simulations": seed.simulations + built.simulations,
+        "box_time_s": round(time.time() - t0, 1),
     }
-    fine_depths = [2, 4, 8, 16] if fine else []
-    cands = {
-        e: sorted(
-            {
-                (d, effective_capacity(d, MAX_QSRL_DEPTH))
-                for d in [*fine_depths, *candidate_depths(widths[e], upper[e], MAX_QSRL_DEPTH)]
-            }
-        )
-        for e in teg.external_edges
-    }
-    return target, cands
+    return target, built.candidates, cost, notes
 
 
 def prefix_graph(model: ModelWrapper, n_nodes: int) -> ModelWrapper:
@@ -192,14 +218,15 @@ def model_instance(
         model = prefix_graph(model, n_nodes)
     t0 = time.time()
     teg = build_model(model)
-    target, cands = model_candidates(teg, max_frames=max_frames)
+    target, cands, cost, box_notes = model_candidates(teg, max_frames=max_frames)
     return ScalingInstance(
         label,
         kind,
         teg,
         target,
         cands,
-        {"nodes": len(model.graph.node), "prepare_s": round(time.time() - t0, 1)},
+        {"nodes": len(model.graph.node), "prepare_s": round(time.time() - t0, 1), **box_notes},
+        cost,
     )
 
 
@@ -247,15 +274,15 @@ def run_instance(
         elapsed: float,
     ) -> None:
         """Write the improved solution immediately (the artifact of a long solve)."""
-        incumbents.append({"elapsed_s": elapsed, "objective_bits": objective, "bound": bound})
+        incumbents.append({"elapsed_s": elapsed, "objective": objective, "bound": bound})
         (out_dir / f"{slug}_incumbent.json").write_text(
             json.dumps(
                 {
                     "label": inst.label,
                     "incumbent": len(incumbents),
                     "elapsed_s": elapsed,
-                    "objective_bits": objective,
-                    "bound_bits": bound,
+                    "objective": objective,
+                    "bound": bound,
                     "target_interval_cycles": inst.target,
                     "fifo_depths": depths,
                     "fifo_capacities": caps,
@@ -283,6 +310,7 @@ def run_instance(
         inst.teg,
         inst.target,
         inst.candidates,
+        cost=inst.cost,
         time_limit=time_limit,
         solver=solver,
         threads=threads,
@@ -311,8 +339,8 @@ def run_instance(
             "message": res.message[:120],
             "solved": res.depths is not None,
             "optimal": res.status == 0,
-            "objective_bits": res.objective,
-            "bound_bits": res.bound,
+            "objective": res.objective,
+            "bound": res.bound,
             "mip_gap": res.gap,
             "nodes_explored": res.nodes,
             "incumbents": incumbents,

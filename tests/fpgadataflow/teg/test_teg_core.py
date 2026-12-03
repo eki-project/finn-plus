@@ -44,14 +44,19 @@ from finn.analysis.fpgadataflow.teg.milp import estimate_size, fit_power_law, so
 from finn.analysis.fpgadataflow.teg.model import Chain, TEGModel
 from finn.analysis.fpgadataflow.teg.patterns import StallPattern
 from finn.analysis.fpgadataflow.teg.search import (
+    capacities_for,
+    cost_bounded_box,
+    default_ladders,
     measure_bottleneck,
     measure_peak_occupancy,
+    milp_candidates,
     minimize_depths,
+    starting_depths_for,
 )
 from finn.analysis.fpgadataflow.teg.simulate import simulate
 from finn.analysis.fpgadataflow.teg.templates.hls_loop import flp_loop, mvau_iterations
 from finn.analysis.fpgadataflow.teg.templates.swg_rtl import swg_default
-from finn.transformation.fpgadataflow.fifo_depth_search import MinimizationOrder
+from finn.transformation.fpgadataflow.fifo_depth_search import FIFOLadder, MinimizationOrder
 
 pytestmark = [pytest.mark.fpgadataflow, pytest.mark.fifo_model]
 
@@ -449,7 +454,7 @@ def test_milp_size_estimate_matches_built_instance() -> None:
     assert abs(b - 2.0) < 1e-6 and abs(a * 1000**2 - 0.1) < 1e-6
 
 
-def test_block_granular_search_on_synthetic_model() -> None:
+def test_tier_search_on_synthetic_model() -> None:
     """``minimize_depths`` runs SimFIFO's search on the abstract simulator.
 
     The chain of prototype experiment 1 scaled to 512 tokens per frame needs a FIFO of more
@@ -466,21 +471,67 @@ def test_block_granular_search_on_synthetic_model() -> None:
     res = minimize_depths(m, widths, minimization_orders=[MinimizationOrder.NODE_ORDER])
     dt = time.time() - t0
     assert res.final_interval == res.target_interval
-    assert res.depths["e2"] == 32
-    # e1 needs 33 entries; like the distributed search, the shared search keeps the raw start
-    # depth (peak + 1) when depth 32 fails and the SRL search has no room between 33 and 64
-    assert res.depths["e1"] == 33
-    # e0 buffers the source's in-frame burst (paced peak 320, beyond the SRL range); unlike
-    # the distributed search, which keeps such a start at one full BRAM block, the shared
-    # search tries 32 first: the source has slack and the interval does not suffer
-    assert res.depths["e0"] == 32
+    ladder = FIFOLadder(8)
+    # a FIFO with a small paced peak keeps the cheapest depth that holds it: no search
+    assert res.peak_occupancy["e2"] < 32
+    assert res.depths["e2"] == ladder.start_depth(res.peak_occupancy["e2"]) < 33
+    assert res.iterations["e2"] == 0
+    # e1 needs 33 entries (paced peak 32): the floor of the search, one SRLC32E per bit
+    assert res.peak_occupancy["e1"] == 32 and res.depths["e1"] == 33
+    # e0 buffers the source's in-frame burst (paced peak 320, a block RAM start); unlike the
+    # distributed search, which keeps a start on the cheapest memory step, the TEG search
+    # always tries the floor: the source has slack and the interval does not suffer
+    assert res.depths["e0"] == 33
     assert res.simulations > 3 and dt < 60
-    # the search result is a fixed point: no SRL-range FIFO can shrink by a block
-    for e in m.external_edges:
-        if 32 < res.depths[e] <= 256:
-            d = dict(res.depths)
-            d[e] = res.depths[e] - 32
-            assert interval(m, d) > res.target_interval
+    assert res.cost == sum(FIFOLadder(8).cost(d) for d in res.depths.values())
+    # the result is a fixed point: e1 cannot go below the floor
+    assert interval(m, {**res.depths, "e1": 32}) > res.target_interval
+
+
+def test_milp_cost_box_finds_optimum_beyond_the_occupancy() -> None:
+    """The peak occupancies of the unbounded run do not bound an optimal configuration.
+
+    Fork/join with two FIFOs in series on the short branch, 8 and 32 bit wide. In the
+    unbounded run all waiting tokens sit in the wide FIFO in front of the join; the optimum
+    holds them in the narrow one behind the fork, far above its occupancy. A MILP whose
+    candidates end at the occupancies cannot see it, the cost-derived box contains it.
+    """
+    m = forkjoin_graph(n=256, skew=100)
+    m.edges["ea"].width, m.edges["ea2"].width = 8, 32
+    ext = m.external_edges
+    widths = {e: m.edges[e].width for e in ext}
+    ladders = default_ladders(widths)
+    target = math.ceil(measure_bottleneck(m).interval)
+    paced = measure_peak_occupancy(m, target)
+    assert paced.max_occupancy["ea"] < 8 and paced.max_occupancy["ea2"] > 60
+    start = starting_depths_for({e: paced.max_occupancy[e] for e in ext}, ladders)
+
+    def cost(edge: str, depth: int) -> float:
+        return ladders[edge].cost(depth)
+
+    capped = solve_milp(m, target, milp_candidates(start, ladders), cost=cost)
+    seed = minimize_depths(m, widths, ladders=ladders)
+    box = cost_bounded_box(m, ladders, target, seed.depths)
+    free = solve_milp(m, target, box.candidates, cost=cost)
+    assert capped.depths is not None and free.depths is not None
+    assert capped.objective is not None and free.objective is not None
+    # inside the occupancy box the wide FIFO has to stay deep
+    assert capped.depths["ea"] <= start["ea"] and capped.depths["ea2"] > 60
+    # the optimum moves the capacity to the narrow FIFO and is cheaper
+    assert free.depths["ea"] > start["ea"] and free.depths["ea2"] < capped.depths["ea2"]
+    assert free.objective < capped.objective - 1
+    assert free.objective <= box.seed_cost + 1e-6 and not box.capped
+    assert all(box.lower[e] <= free.depths[e] <= box.corner[e] for e in ext)
+    assert interval(m, capacities_for(free.depths, ladders)) <= target
+    # exhaustive check over the two FIFOs of the short branch: nothing in the box is cheaper
+    cheapest = math.inf
+    for da, _ in box.candidates["ea"]:
+        for db, _ in box.candidates["ea2"]:
+            trial = {**free.depths, "ea": da, "ea2": db}
+            c = sum(cost(e, d) for e, d in trial.items())
+            if c < cheapest and interval(m, capacities_for(trial, ladders)) <= target:
+                cheapest = c
+    assert cheapest == pytest.approx(free.objective)
 
 
 @pytest.mark.slow
