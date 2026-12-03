@@ -3,5 +3,7 @@
 core/receiver/receiver_top.cpp
 # Run dirs of core/synth/synth.sh
 core/synth/runs/
+# Doxygen output
+docs/
 
 core/synth

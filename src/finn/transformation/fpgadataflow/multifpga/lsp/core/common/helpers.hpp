@@ -7,7 +7,6 @@
 #include <ap_int.h>
 #include <cassert>
 #include <hls_stream.h>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -39,6 +38,25 @@ namespace lsp {
             ap_uint<clog2(constants::CHUNKS_PER_BEAT + 1)> index;
         };
 
+        /* Create a mask from the values. No checks are run to catch invalid values.
+        Example:
+        makeMask<3>(2, 1) == 0b110
+        */
+        template<int W>
+        ap_uint<W> makeMask(const int bits, const int offset) {
+            #pragma HLS inline
+            return ap_uint<W>(((ap_uint<W+1>(1) << bits) - 1) << offset);
+        }
+
+        /* Convert a flat ap_uint into chunks of the given size. */
+        template<int ChunkWidth, int BeatWidth>
+        void intoChunks(const ap_uint<BeatWidth> &in, ap_uint<ChunkWidth> (&out)[BeatWidth/ChunkWidth]) {
+            #pragma HLS inline
+            for (int i = 0; i < BeatWidth/ChunkWidth; i++) {
+                #pragma HLS unroll
+                out[i] = in.range((i+1) * ChunkWidth - 1, i * ChunkWidth);
+            }
+        }
 
         /** Produce the prefix sum for the given valid indices.
         Example:

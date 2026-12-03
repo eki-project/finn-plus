@@ -99,7 +99,7 @@ namespace lsp {
                 This does _not_ check for capacity. This is done via the credit system. In a functioning implementation,
                 there are no writes scheduled in case that no credit is available.
                 */
-                void write(ap_uint<ChunkWidth> (&chunks)[Banks], ap_uint<Banks> &valids) {
+                void write(ap_uint<ChunkWidth> (&chunks)[Banks], const ap_uint<Banks> &valids) {
 #pragma HLS array_partition dim=1 variable=buffer complete
 #pragma HLS bind_storage variable=buffer type=ram_s2p impl=bram
                     ap_uint<ChunkWidth> temp[Banks];
@@ -271,7 +271,7 @@ namespace lsp {
                 void _write(
                     std::index_sequence<Is...>,
                     ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[constants::CHUNKS_PER_BEAT],
-                    ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
+                    const ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
                 ) {
                     #pragma HLS inline
                     int a[] = {0, ((void) rings.template get<Is>().write(chunks, valids[Is]), 0)...};
@@ -280,7 +280,7 @@ namespace lsp {
 
                 void write(
                     ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[constants::CHUNKS_PER_BEAT],
-                    ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
+                    const ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
                 ) {
                     #pragma HLS inline
                     _write(std::make_index_sequence<sizeof...(Ws)>(), chunks, valids);

@@ -21,7 +21,7 @@ void parseBeat_{{ c }}(
     hls::stream<ap_uint<{{ stream.width }}>>& s{{ loop.index0 }}
 {%- endfor %}
 ) {
-    parseBeat<{{ c }}>(
+    parseBeat<{{ c }}, utils::LOCAL_ETHTYPE_1>(
         stream_widths_t<{{ conn.streams | map(attribute="width") | join(", ") }}>{},
         ring_depths_t<{{ conn.streams | map(attribute="depth") | join(", ") }}>{},
         macStream,

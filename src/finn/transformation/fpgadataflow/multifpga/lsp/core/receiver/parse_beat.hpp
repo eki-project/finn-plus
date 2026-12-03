@@ -4,6 +4,8 @@
 
 #include "common.hpp"
 #include "constants.hpp"
+#include "controller_tx.hpp"
+#include "helpers.hpp"
 #include "utils.hpp"
 #include "ring_buffer.hpp"
 #include <cerrno>
@@ -15,202 +17,218 @@ namespace lsp {
         using namespace constants;
         using namespace utils;
         using namespace ring_buffer;
-
+        using namespace receiver;
 
         // Parser state, kept across beats
         enum class connection_state : unsigned char {
             EXPECT_FRAME_START,
-            EXPECT_FRAME_START_AFTER_INVALID_FRAME,
             EXPECT_BEAT,
             DISCARDING_INVALID_FRAME,
         };
 
-        template<int... Ws, size_t... Ds>
-        connection_state _readProbeEntries(
-            stream_widths_t<Ws...>,
-            ring_depths_t<Ds...>,
-            ap_uint<clog2(1 + constants::BEAT_WIDTH)> initialOffset,
-            beat_t& data,
-            ctrl_status_t<sizeof...(Ws)>& creditUpdate,
-            ring_buffers_t<ring_depths_t<Ds...>, stream_widths_t<Ws...>, RING_WRITE_PIPELINE_DELAY> &buffers,
-            ap_uint<header_t::PAYLOAD_WIDTH>& frameChunksLeft,
-            pending_ctrl_status_t<sizeof...(Ws)>& ctrlStatus
-        ) {
-#pragma HLS inline
-            data_segment_t<constants::MAX_SEGMENT_PAYLOAD_WIDTH> segment;
-            chunk_offset_t chunkOffset{initialOffset / 64};
-            for (unsigned int i = 0; i < constants::CHUNKS_PER_BEAT; ++i) {
-#pragma HLS PIPELINE II = 1
-                segment = decltype(segment)::unpackMaxSizeSegment(data.data, chunkOffset);
-                chunkOffset.index += SEGMENT_HEADER_CHUNKS;
-                frameChunksLeft -= SEGMENT_HEADER_CHUNKS;
+        struct decoded_beat_t {
+            // Declares whether the beat was constructed from new data by read_nb on the wire.
+            bool valid;
 
-                // A probe has only headers, so update the ctrl status and move on
-                creditUpdate.takeNewer(
-                    ctrl_status_t<sizeof...(Ws)>::template makeACK<true>(creditUpdate.expectedFSN, segment.stream, buffers)
-                );
+            /** Hypotheticals */
 
-                // End of frame / all entries read
-                if (frameChunksLeft == 0 || chunkOffset.index >= CHUNKS_PER_BEAT) {
-                    ctrlStatus.add(creditUpdate);
-                    if (data.last) {
-                        creditUpdate.ackImmediately = false;
-                        creditUpdate.nackImmediately = false;
-                        creditUpdate.changed = 0;
-                    }
-                    return data.last ? connection_state::EXPECT_FRAME_START : connection_state::EXPECT_BEAT;
-                }
+            // For every chunk: if this were a header, where would the next header be? (segment.chunks)
+            ap_uint<clog2(1 + CHUNKS_PER_BEAT)> nextHeaderStart[CHUNKS_PER_BEAT];
 
-                // If payloadChunks is wrong we need to end parsing here, otherwise we drop into an endless loop,
-                // since the offset of the header is now forever off.
-                if (data.last) {
-                    return connection_state::EXPECT_FRAME_START;
-                }
-            }
-            return data.last ? connection_state::EXPECT_FRAME_START : connection_state::EXPECT_BEAT;
-        }
+            // Mask that tells the payload chunks, assuming that the given chunk is a header
+            ap_uint<CHUNKS_PER_BEAT> payloadValidMask[CHUNKS_PER_BEAT];
 
-        /** Parse the segments of one beat into the rings and return the next parser state. */
-        template<int... Ws, size_t... Ds>
-        connection_state _readDataSegments(
-            stream_widths_t<Ws...>,
-            ring_depths_t<Ds...>,
-            ap_uint<clog2(1 + constants::BEAT_WIDTH)> initialOffset,
-            beat_t& data,
-            ctrl_status_t<sizeof...(Ws)>& creditUpdate,
-            ring_buffers_t<ring_depths_t<Ds...>, stream_widths_t<Ws...>, RING_WRITE_PIPELINE_DELAY> &buffers,
-            ap_uint<header_t::PAYLOAD_WIDTH>& frameChunksLeft,
-            pending_ctrl_status_t<sizeof...(Ws)>& ctrlStatus
-        ) {
-#pragma HLS inline
-            ap_uint<CHUNK_SIZE_BITS> beatChunks[CHUNKS_PER_BEAT] = {};
-            ap_uint<CHUNKS_PER_BEAT> beatChunksValid[sizeof...(Ws)] = {};
+            // Mask telling whether, if the given chunk would be a header, it would be BLOCKED
+            ap_uint<CHUNKS_PER_BEAT> blockedValid;
 
-            // Zero the initial valids
-            for (int i = 0; i < sizeof...(Ws); i++) {
-                #pragma HLS unroll
-                beatChunksValid[i] = 0;
-            }
+            // For every chunk: if this were a header, what stream ID would this data segment belong to
+            static constexpr int StreamIDWidth = decltype(data_segment_t<MAX_SEGMENT_PAYLOAD_WIDTH>::stream)::width;
+            ap_uint<StreamIDWidth> streamIDs[CHUNKS_PER_BEAT];
 
-            // Move beat into an array of chunk-sized entries
-            for (int i = 0; i < CHUNKS_PER_BEAT; i++) {
-                #pragma HLS unroll
-                beatChunks[i] = data.data.range((i+1) * CHUNK_SIZE_BITS - 1, i * CHUNK_SIZE_BITS);
-            }
+            /* Data */
 
-            connection_state next = connection_state::EXPECT_BEAT;
-            data_segment_t<constants::MAX_SEGMENT_PAYLOAD_WIDTH> segment;
-            chunk_offset_t chunkOffset{initialOffset / 64};
+            // LSP header
+            ap_uint<1> hasFrameHeader;
+            ap_uint<FRAME_TYPE_WIDTH> frameType;
+            ap_uint<FSN_WIDTH> fsn;
 
-            // Upper bound: every segment takes at least one chunk
-            for (unsigned int i = 0; i < constants::CHUNKS_PER_BEAT; ++i) {
-#pragma HLS PIPELINE II = 1
-                segment = decltype(segment)::unpackMaxSizeSegment(data.data, chunkOffset);
+            // Derived from the global frameChunksLeft counter
+            // On Beat 0: beat writes it, caller reads it from the struct
+            // Beat 1...: caller passes it, beat constructs mask from it
+            ap_uint<PAYLOADCHUNKS_WIDTH> payloadChunks;
+            ap_uint<CHUNKS_PER_BEAT> chunkMasked;
+            ap_uint<PAYLOADCHUNKS_WIDTH> chunksLeftAfter;
 
-                // Skip the segment header
-                chunkOffset.index += SEGMENT_HEADER_CHUNKS;
-                frameChunksLeft -= SEGMENT_HEADER_CHUNKS;
+            // Beat information
+            ap_uint<BEAT_WIDTH> data;
+            ap_uint<1> last;
+            ap_uint<1> user; // = bad FCS
 
-                // 0 chunks: BLOCKED report, answer with the stream's limit at once. Otherwise: write the payload to its ring
-                if (segment.chunks == 0) {
-                    // An unknown stream adds no credit record, but the ACK is still due
-                    creditUpdate.takeNewer(
-                        ctrl_status_t<sizeof...(Ws)>::template makeACK<true>(creditUpdate.expectedFSN, segment.stream, buffers)
-                    );
+            // Where do we start the walk of headers
+            ap_uint<clog2(1 + CHUNKS_PER_BEAT)> start;
+
+
+            // Given a beat from wire, decode it by  creating masks and offsets for all possible
+            // header positions. Actual masking on which chunks are layers is done afterwards.
+            template<ethertype_or_tag Tag>
+            static decoded_beat_t decode(
+                const beat_t &beat,
+                const bool valid,
+                const bool previousBeatWasLastInFrame,
+                const ap_uint<FRAME_TYPE_WIDTH> &frameType,
+                const ap_uint<PAYLOADCHUNKS_WIDTH> &frameChunksLeft
+            ) {
+                #pragma HLS inline
+                decoded_beat_t decoded;
+                decoded.valid = valid;
+                decoded.last = beat.last;
+                decoded.data = beat.data;
+                decoded.user = beat.user;
+
+                // Decide if we need to decode the LSP header now
+                if (previousBeatWasLastInFrame) {
+                    // Find offset
+                    static constexpr int HeaderOffset = getOffsetFromEthertype(Tag);
+                    decoded.start = HeaderOffset / CHUNK_SIZE_BITS + 1;
+                    decoded.hasFrameHeader = 1;
+                    header_t header = header_t::unpack(beat.data >> HeaderOffset);
+                    decoded.fsn = header.frameSequenceNumber;
+                    decoded.frameType = header.frameType;
+                    decoded.payloadChunks = header.payloadChunks;
                 } else {
-                    // Stage chunks with a valid marker
-                    for (int stream = 0; stream < sizeof...(Ws); stream++) {
-                        #pragma HLS unroll
-                        // Set valid bits for the given stream
-                        if (stream == segment.stream) {
-                            beatChunksValid[stream] |= ((1 << segment.chunks) - 1) << chunkOffset.index;
-                        }
+                    decoded.payloadChunks = frameChunksLeft;
+                    decoded.frameType = frameType;
+                    decoded.hasFrameHeader = 0;
+                    decoded.start = 0;
+                }
+
+                // How many chunks can at most be valid in this beat
+                auto chunksInBeat = CHUNKS_PER_BEAT - decoded.start;
+                auto chunksLeftHere =
+                    (decoded.payloadChunks >= chunksInBeat)
+                    ? ap_uint<PAYLOADCHUNKS_WIDTH>(chunksInBeat)
+                    : decoded.payloadChunks;
+
+                // Mask off invalid chunks
+                decoded.chunkMasked = makeMask<CHUNKS_PER_BEAT>(chunksLeftHere, decoded.start);
+
+                // This will be read by the caller
+                decoded.chunksLeftAfter =
+                    (decoded.payloadChunks >= chunksInBeat)
+                    ? ap_uint<PAYLOADCHUNKS_WIDTH>(decoded.payloadChunks - chunksInBeat)
+                    : ap_uint<PAYLOADCHUNKS_WIDTH>(0);
+
+                // Get next header pos
+                for (int i = 0; i < CHUNKS_PER_BEAT; i++) {
+                    #pragma HLS unroll
+                    data_segment_t<MAX_SEGMENT_PAYLOAD_WIDTH> segment
+                        = data_segment_t<MAX_SEGMENT_PAYLOAD_WIDTH>::unpack(beat.data >> (i * CHUNK_SIZE_BITS));
+                    // Clamp malformed or invalid headers
+                    if (segment.chunks + i >= CHUNKS_PER_BEAT) {
+                        segment.chunks = CHUNKS_PER_BEAT - 1 - i;
                     }
-                    chunkOffset.index += segment.chunks;
-                    frameChunksLeft -= segment.chunks;
+                    decoded.nextHeaderStart[i] = (i + 1 + segment.chunks);
+                    decoded.blockedValid[i] = segment.chunks == 0;
+                    decoded.payloadValidMask[i] = makeMask<CHUNKS_PER_BEAT>(segment.chunks, i+1);
+                    decoded.streamIDs[i] = segment.stream;
                 }
-
-                // End of the entries or of the beat
-                const bool frameDone = frameChunksLeft == 0;
-                if (frameDone || chunkOffset.index >= constants::CHUNKS_PER_BEAT) {
-
-                    // Frame complete: report the BLOCKED answers collected in it, then reset them
-                    if (frameDone) {
-                        if (creditUpdate.ackImmediately) {
-                            ctrlStatus.add(creditUpdate);
-                        }
-                        creditUpdate.changed = 0;
-                        creditUpdate.ackImmediately = false;
-                        next = connection_state::EXPECT_FRAME_START;
-                        break;
-                    } else {
-                        next = connection_state::EXPECT_BEAT;
-                        break;
-                    }
-                }
-
-                // If payloadChunks is wrong we need to end parsing here, otherwise we drop into an endless loop,
-                // since the offset of the header is now forever off.
-                if (data.last) {
-                    next = connection_state::EXPECT_FRAME_START;
-                    break;
-                }
+                return decoded;
             }
-            // Write into buffer
-            buffers.write(beatChunks, beatChunksValid);
+        };
 
-            // Return new state
-            return next;
-        }
 
-        /** Read and parse the header of the first beat of a frame. Returns the new state.
-        Unknown frame type: Discard (and error counter). Implementation error -> not recoverable from here.
-        FSN missing: NACK request
-        FSN duplicate: PROBE? -> Ignore. Not PROBE? (=> DATA) -> Send ACK.
+        /*
+        Follows up on a decoded_beat_t. It receives one and walks the indices of the headers
+        to find out which of the supplied potential headers are actual headers. This can be used to create
+        segments which are then consumed later down the pipeline by, for example, the ring buffer.
         */
         template<int Streams>
-        connection_state _readHeaders(
-            ap_uint<clog2(1 + constants::BEAT_WIDTH)> &offset,
-            header_t &header,
-            beat_t &data,
-            ap_uint<header_t::PAYLOAD_WIDTH>& frameChunksLeft,
-            pending_ctrl_status_t<Streams>& ctrlStatus,
-            ap_uint<constants::FSN_WIDTH> &expectedFSN
-        ) {
-            offset = getOffsetFromEthertype(data.data);
+        struct walked_beat_t {
+            bool isBlocked[Streams];
+            ap_uint<1> anyBlocked = 0;
 
-            // Read header
-            header = header_t::unpack(data.data >> offset);
-            frameChunksLeft = header.payloadChunks;
-            offset += header_t::WIDTH;
+            // Per Stream: Valid data chunks. Created from several masks:
+            // - chunksValidMask from decode-stage (dont consider chunks outside the frame)
+            // - is a valid chunk because it lies in an area of a valid header
+            // This is later passed to the ring buffer
+            ap_uint<CHUNKS_PER_BEAT> isValidData[Streams];
 
-            // Neither DATA nor PROBE: discard.
-            if (header.frameType != constants::FRAME_DATA && header.frameType != FRAME_PROBE) {
-                // TODO: Error counter
-                return !data.last ? connection_state::DISCARDING_INVALID_FRAME : connection_state::EXPECT_FRAME_START_AFTER_INVALID_FRAME;
-            }
+            // kept from decode stage
+            bool valid;
+            ap_uint<BEAT_WIDTH> data;
+            ap_uint<1> last;
+            ap_uint<1> user;
+            ap_uint<1> hasFrameHeader;
+            ap_uint<FSN_WIDTH> fsn;
+            ap_uint<FRAME_TYPE_WIDTH> frameType;
 
-            // FSN after the expected one: gap, NACK. Before it: duplicate, ACK
-            if (helpers::serialBefore(expectedFSN, header.frameSequenceNumber)) {
-                ctrlStatus.add(ctrl_status_t<Streams>::makeNACKImmediately(expectedFSN));
-                return data.last ? connection_state::EXPECT_FRAME_START : connection_state::DISCARDING_INVALID_FRAME;
-            } else if (helpers::serialBefore(header.frameSequenceNumber, expectedFSN)) {
-                // On a PROBE, a too small FSN is okay - we send the response regardless
-                if (header.frameType != FRAME_PROBE) {
-                    ctrlStatus.add(ctrl_status_t<Streams>::makeACKImmediately(expectedFSN));
-                    return !data.last ? connection_state::DISCARDING_INVALID_FRAME : connection_state::EXPECT_FRAME_START_AFTER_INVALID_FRAME;
+            // Here this means the _remaining_ chunks, since every beat when decoding
+            // receives its own value for this. This does NOT refer to the frame payloadChunks.
+            ap_uint<PAYLOADCHUNKS_WIDTH> payloadChunks;
+
+            /*
+            Receive a decoded beat, walk its indices and ready it for the commit stage, returning a walked beat.
+            */
+            static walked_beat_t<Streams> walk(const decoded_beat_t &beat) {
+                #pragma HLS inline
+                walked_beat_t<Streams> walked;
+                walked.valid = beat.valid;
+                walked.data = beat.data;
+                walked.last = beat.last;
+                walked.user = beat.user;
+                walked.fsn = beat.fsn;
+                walked.frameType = beat.frameType;
+                walked.hasFrameHeader = beat.hasFrameHeader;
+                walked.payloadChunks = beat.payloadChunks;
+
+                // Walk headers. We know the offset of the first valid header. Go from here
+                ap_uint<CHUNKS_PER_BEAT> validHeaders = 0;
+                ap_uint<clog2(1 + CHUNKS_PER_BEAT)> lastValidHeader = beat.start;
+                for (int i = 0; i < CHUNKS_PER_BEAT; i++) {
+                    // Need unroll here to maintain II=1. Without unrolling
+                    // there is a pipeline, but it can only ingest 1 chunk at a time, so II=8 would
+                    // be the result.
+                    #pragma HLS unroll
+                    if (lastValidHeader < CHUNKS_PER_BEAT) {
+                        validHeaders[lastValidHeader] = 1;
+                        lastValidHeader = beat.nextHeaderStart[lastValidHeader];
+                    }
                 }
+                validHeaders &= beat.chunkMasked;
+
+                // Mask valid data and calculate blocked entries
+                for (int stream = 0; stream < Streams; stream++) {
+                    #pragma HLS unroll
+                    walked.isBlocked[stream] = false;
+
+                    // Cut off chunks from beyond the frame
+                    ap_uint<CHUNKS_PER_BEAT> payload = 0;
+                    for (int i = 0; i < CHUNKS_PER_BEAT; i++) {
+                        #pragma HLS unroll
+                        if (validHeaders[i] && beat.streamIDs[i] == stream) {
+                            // if the segment is BLOCKED, store it here for the stream
+                            walked.isBlocked[stream] |= beat.blockedValid[i];
+
+                            // Build the DATA payload
+                            if (!beat.blockedValid[i]) {
+                                payload |= beat.payloadValidMask[i];
+                            }
+                        }
+                    }
+                    walked.isValidData[stream] = payload & beat.chunkMasked;
+                }
+
+                // Reduce if any streams are blocked. this also counts unknown stream IDs:
+                // In doubt just send an ACK - even if the stream ID is wrong this might free
+                // space for the sender.
+                walked.anyBlocked = (validHeaders & beat.blockedValid) != 0;
+                return walked;
             }
-
-            // If nothing changes, return the state unchanged for further reading
-            return connection_state::EXPECT_FRAME_START;
-        }
-
-        // TODO: Make the L2 header offset a build-time constant instead of reading it from every frame
+        };
 
         /** One call handles at most one beat. ConnId must be unique per connection: the state lives in
         statics of the instantiation, so two connections with equal widths and depths would share it. */
-        template <size_t ConnId, int... Ws, size_t... Ds>
+        template <size_t ConnId, ethertype_or_tag Tag, int... Ws, size_t... Ds>
         inline void parseBeat(
             stream_widths_t<Ws...> widths,
             ring_depths_t<Ds...> depths,
@@ -224,16 +242,96 @@ namespace lsp {
             // State kept across calls
             static connection_state state = connection_state::EXPECT_FRAME_START;
             static ap_uint<constants::FSN_WIDTH> expectedFSN = 0;
+
+            // Ring buffer struct. One per stream
             static ring_buffers_t<ring_depths_t<Ds...>, stream_widths_t<Ws...>, RING_WRITE_PIPELINE_DELAY> buffers;
 #pragma HLS reset variable=buffers
-            static ap_uint<header_t::PAYLOAD_WIDTH> frameChunksLeft;
-            static header_t header;
 
-            // BLOCKED answers collected over the current frame, added to ctrlStatus when it ends
-            static ctrl_status_t creditUpdate;
+            // Counter that decrements per beat. Decrementing is done in decode()
+            static ap_uint<header_t::PAYLOAD_WIDTH> frameChunksLeft;
 
             // Everything to report to the controller_tx, sent as one status while no frame is in progress
             static pending_ctrl_status_t<sizeof...(Ws)> ctrlStatus;
+
+            // Pipeline stage states
+            using walked_beat_t = walked_beat_t<sizeof...(Ws)>;
+            static decoded_beat_t decoded;
+            static walked_beat_t walked;
+            static bool previousBeatLastWasInFrame = true;
+            static ap_uint<FRAME_TYPE_WIDTH> frameType;
+
+            // Commit beat. Pipeline is: beat_t -> decoded_beat_t -> walked_beat_t -> commit
+            // Updates state, expected FSN, credits, etc.
+            auto commitBeat = [&](const walked_beat_t &beat) {
+                // Return early if this beat was not valid
+                if (!beat.valid) {
+                    return;
+                }
+
+                // If we are in the process of discarding a frame, stop it here if the
+                // frame ended
+                if (state == connection_state::DISCARDING_INVALID_FRAME) {
+                    if (beat.last) {
+                        state = connection_state::EXPECT_FRAME_START;
+                    }
+                    return;
+                }
+
+                // On a bad FCS send a NACK and discard the rest of the frame
+                if (beat.user) {
+                    ctrlStatus.add(ctrl_status_t::makeNACKImmediately(expectedFSN));
+                    state = !beat.last ? connection_state::DISCARDING_INVALID_FRAME : connection_state::EXPECT_FRAME_START;
+                    return;
+                }
+
+                // If the beat was the first in a frame, check:
+                // Neither DATA nor PROBE? Discard.
+                // FSN smaller than expected? Duplicate: Discard on DATA, ACK on PROBE
+                if (beat.hasFrameHeader) {
+                    // Neither DATA nor PROBE: discard.
+                    if (beat.frameType != constants::FRAME_DATA && beat.frameType != FRAME_PROBE) {
+                        // TODO: Error counter
+                        state = !beat.last ? connection_state::DISCARDING_INVALID_FRAME : connection_state::EXPECT_FRAME_START;
+                        return;
+                    }
+                    if (helpers::serialBefore(expectedFSN, beat.fsn)) {
+                        ctrlStatus.add(ctrl_status_t::makeNACKImmediately(expectedFSN));
+                        state = beat.last ? connection_state::EXPECT_FRAME_START : connection_state::DISCARDING_INVALID_FRAME;
+                        return;
+                    }
+                    if (beat.frameType == FRAME_DATA && helpers::serialBefore(beat.fsn, expectedFSN)) {
+                        ctrlStatus.add(ctrl_status_t::makeACKImmediately(expectedFSN));
+                        state = !beat.last ? connection_state::DISCARDING_INVALID_FRAME : connection_state::EXPECT_FRAME_START;
+                        return;
+                    }
+                    if (beat.frameType == FRAME_PROBE) {
+                        ctrlStatus.add(ctrl_status_t::makeACKImmediately(expectedFSN));
+                    }
+                }
+
+                // Handle blocked entries
+                if (beat.anyBlocked) {
+                    ctrlStatus.add(ctrl_status_t::template makeACK<true>(expectedFSN, beat.isBlocked, buffers));
+                }
+
+                // Write data into ring
+                if (beat.frameType == FRAME_DATA) {
+                    ap_uint<CHUNK_SIZE_BITS> chunkData[CHUNKS_PER_BEAT];
+                    intoChunks(beat.data, chunkData);
+                    buffers.write(chunkData, beat.isValidData);
+                }
+
+                // Update state
+                if (beat.last) {
+                    if (beat.frameType == FRAME_DATA) {
+                        expectedFSN++;
+                        ctrlStatus.add(ctrl_status_t::makeFSNUpdate(expectedFSN));
+                    }
+                    state = connection_state::EXPECT_FRAME_START;
+                } else {
+                    state = connection_state::EXPECT_BEAT;
+                }
+            };
 
             // Try to empty streams
             buffers.pop(outStreams...);
@@ -244,66 +342,34 @@ namespace lsp {
                 ctrlStatus.add(currentCreditStatus);
             }
 
-            // Handle at most one beat. A lambda, so that its early returns still reach the send below
-            const auto handleBeat = [&]() {
-                // Non-blocking, so the credit check above also runs while no frame arrives
-                beat_t data;
-                if (!gatedStream.read_nb(data)) {
-                    return;
-                }
-                creditUpdate.expectedFSN = expectedFSN;
+            // Call reverse to shift all pipeline stages one step
+            // Commit data into ring buffer, send status update
+            commitBeat(walked);
 
-                // Discard the remaining beats of a dropped frame
-                if (state == connection_state::DISCARDING_INVALID_FRAME) {
-                    state = data.last ? connection_state::EXPECT_FRAME_START : state;
-                    return;
-                }
-
-                // Bad FCS is seen on the first beat of a stream due to frameGate(...)
-                if (data.user) {
-                    state = data.last ? connection_state::EXPECT_FRAME_START : connection_state::DISCARDING_INVALID_FRAME;
-                    ctrlStatus.add(ctrl_status_t::makeNACKImmediately(expectedFSN));
-                    return;
-                }
-
-                // Beat 0: find and check the LSP header
-                ap_uint<clog2(1 + constants::BEAT_WIDTH)> offset = 0;
-                if (state == connection_state::EXPECT_FRAME_START || state == connection_state::EXPECT_FRAME_START_AFTER_INVALID_FRAME) {
-                    state = _readHeaders(offset, header, data, frameChunksLeft, ctrlStatus, expectedFSN);
-                }
-
-                // A zero entry PROBE gets answered immedaitely
-                if (header.frameType == FRAME_PROBE && header.payloadChunks == 0) {
-                    ctrlStatus.add(ctrl_status_t::makeACKImmediately(expectedFSN));
-                    state = connection_state::EXPECT_FRAME_START;
-                    return;
-                }
-
-                // Parse the segments in the rest of the beat
-                if (state == connection_state::EXPECT_BEAT || state == connection_state::EXPECT_FRAME_START) {
-                    if (header.frameType == FRAME_PROBE) {
-                        state = _readProbeEntries(
-                            widths, depths, offset, data,
-                            creditUpdate, buffers, frameChunksLeft, ctrlStatus
-                        );
-                    } else if (header.frameType == FRAME_DATA) {
-                        state = _readDataSegments(
-                            widths, depths, offset, data,
-                            creditUpdate, buffers, frameChunksLeft, ctrlStatus
-                        );
-                    }
-                    if (state == connection_state::EXPECT_FRAME_START && header.frameType != FRAME_PROBE) {
-                        expectedFSN++;
-                        ctrlStatus.add(ctrl_status_t::makeFSNUpdate(expectedFSN));
-                    }
-                }
-            };
-            handleBeat();
-
-            // No frame in progress: send everything collected so far as one status. The only write to
-            // controlStream, since a stream takes one write per cycle
-            if (state == connection_state::EXPECT_FRAME_START || state == connection_state::EXPECT_FRAME_START_AFTER_INVALID_FRAME) {
+            // Send any status updates accumulated
+            if (state != connection_state::EXPECT_BEAT) {
                 ctrlStatus.trySend(controlStream);
+            }
+
+            // Walk decoded beat, figuring out which chunks contain payload data and blocked entries
+            walked = walked_beat_t::walk(decoded);
+
+            // Read and decode new beat
+            beat_t beat;
+            bool readSuccess = gatedStream.read_nb(beat);
+            decoded = decoded_beat_t::decode<Tag>(
+                beat,
+                readSuccess,
+                previousBeatLastWasInFrame,
+                frameType,
+                frameChunksLeft
+            );
+
+            // Update from the decoded beat
+            if (readSuccess) {
+                previousBeatLastWasInFrame = beat.last;
+                frameType = decoded.frameType;
+                frameChunksLeft = decoded.chunksLeftAfter;
             }
         }
     } // namespace receiver

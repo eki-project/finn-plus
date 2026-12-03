@@ -191,6 +191,26 @@ namespace lsp {
                 return ctrl;
             }
 
+            template<bool Immediately, typename Buffers>
+            static ctrl_status_t makeACK(
+                ap_uint<constants::FSN_WIDTH> expectedFSN,
+                const bool updateStream[Streams],
+                Buffers& buffers
+            ) {
+                ctrl_status_t ctrl = makeFSNUpdate(expectedFSN);
+                for (int s = 0; s < Streams; s++) {
+                    #pragma HLS unroll
+                    if (updateStream[s]) {
+                        ctrl.changed[s] = 1;
+                        ctrl.limit[s] = buffers.creditUpdate(s);
+                    }
+                }
+                if (Immediately) {
+                    ctrl.ackImmediately = true;
+                }
+                return ctrl;
+            }
+
             /** FSN update: an accepted frame. Sends no frame, but keeps the controller_tx's
             expectedFSN current, so an open gap closes. */
             static ctrl_status_t makeFSNUpdate(ap_uint<constants::FSN_WIDTH> expectedFSN) {
