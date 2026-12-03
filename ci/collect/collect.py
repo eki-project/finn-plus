@@ -549,6 +549,9 @@ class ExperimentComparator:
         "target_fps",
         "generate_outputs",
         "verify_steps",
+        # provenance of a follow-up build (original run id and selected search)
+        "followup_of_run",
+        "followup_search",
     }
 
     # A build with a model-based FIFO sizing strategy (e.g. the regression suite run with
@@ -1350,6 +1353,13 @@ if __name__ == "__main__":
                 # the live FIFO sizing experiment config of the measured run (the default
                 # experiment config applies to a build without auto FIFO sizing).
                 configuration.pop("experiments_config", None)
+                # Provenance for the analysis scripts: the follow-up runs are numbered on their
+                # own, and the selected search is otherwise only visible in this job's log
+                # (unknown keys are not build options and are ignored by the build)
+                configuration["followup_of_run"] = [run_id]
+                configuration["followup_search"] = [
+                    f"{selected_dir.parent.name}/{selected_dir.name}"
+                ]
 
                 follow_up_bench_cfg.append(configuration)
 

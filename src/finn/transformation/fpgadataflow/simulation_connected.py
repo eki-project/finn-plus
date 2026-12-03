@@ -1176,7 +1176,9 @@ class RunLayerParallelSimulation(Transformation):
 
         # Running the initial simulation
         log.info("Running initial node-connected simulation.")
+        t_initial = time.time()
         initial_fifo_depths, _ = sim.simulate()
+        times = {"initial_simulation_s": time.time() - t_initial}
 
         # Store the initial sizes as a report
         initial_sizes_path = work_folder / "initial_fifo_sizes_sim_connected.json"
@@ -1249,6 +1251,7 @@ class RunLayerParallelSimulation(Transformation):
         # Total minimizations
         total_minimizations = sum(len(streams) for streams in fifo_depths)
 
+        t_minimization = time.time()
         for k, minimization_order in enumerate(self.minimization_orders):
             # Create a new empty FIFO depth list
             fifo_depths, fifo_first_valid_cycles = self.create_starting_fifo_depths(
@@ -1336,6 +1339,8 @@ class RunLayerParallelSimulation(Transformation):
                 extra={"markup": True, "highlighter": None},
             )
 
+        times["minimization_s"] = time.time() - t_minimization
+
         # Store dataframe
         df_keys = list(df_data[model.graph.node[0].name][0].keys())
         log.debug(f"Saving keys: {df_keys} + [node, stream]")
@@ -1388,6 +1393,7 @@ class RunLayerParallelSimulation(Transformation):
             )
 
         log.info("Running final end-to-end validation simulation with minimised FIFO depths...")
+        t_validation = time.time()
         validation_data, validation_timeout = sim.simulate(
             fifo_depths,
             max_cycles=math.ceil(sim_cycles * 1.05),
@@ -1409,6 +1415,7 @@ class RunLayerParallelSimulation(Transformation):
                 "minimisation orders."
             )
         log.info("Final validation simulation passed - minimised depths are correct.")
+        times["validation_s"] = time.time() - t_validation
 
         # Write back results. By default write to output_dir / "fifo_config.json"
         writeback_path = work_folder / "fifo_config.json"
@@ -1436,6 +1443,19 @@ class RunLayerParallelSimulation(Transformation):
                 {
                     "strategy": "distributed_sim",
                     "minimization_order": smallest_order.name,
+                    # the simulations of this transformation; compiling the node simulations
+                    # (BuildSimulation) is timed by the builder (time_per_substep.json)
+                    "times": {
+                        **{k: round(v, 1) for k, v in times.items()},
+                        "total_s": round(time.time() - t_initial, 1),
+                    },
+                    "simulations": sum(
+                        max(0, int(row.get(f"minimization_iterations_{o.name}", 0) or 0))
+                        for rows in df_data.values()
+                        for row in rows
+                        for o in self.minimization_orders
+                    )
+                    + 2,
                     "cost": cost_report,
                 },
                 indent=2,

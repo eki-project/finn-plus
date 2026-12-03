@@ -36,6 +36,7 @@ import numpy as np
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
@@ -717,6 +718,25 @@ def step_hw_ipgen(
     return model
 
 
+#: Report of the timed parts of step_generate_hardware (seconds, accumulated over submodels):
+#: ``hw_codegen`` / ``hw_ipgen`` (code generation and HLS synthesis before FIFO sizing),
+#: ``fifo_sizing`` (the auto_fifo_strategy, up to the depths being applied; for distributed_sim
+#: including ``fifo_sizing.build_simulation``, the compilation of the node simulations),
+#: ``fifo_config`` (applying a fifo_config_file instead), ``post_sizing`` (FIFO report and code
+#: generation / IP generation of the inserted FIFOs and width converters) and ``mlo_stitch``.
+#: A dotted key is part of its prefix, so the top-level keys add up without double counting.
+SUBSTEP_REPORT = "time_per_substep.json"
+
+
+def add_substep_time(cfg: DataflowBuildConfig, name: str, seconds: float) -> None:
+    """Add ``seconds`` to substep ``name`` of the build's ``time_per_substep.json``."""
+    path = cfg.get_report_directory() / SUBSTEP_REPORT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    times = json.loads(path.read_text()) if path.is_file() else {}
+    times[name] = round(times.get(name, 0.0) + seconds, 1)
+    path.write_text(json.dumps(times, indent=2))
+
+
 @register_build_dataflow_step()
 def step_set_fifo_depths(
     model: ModelWrapper, cfg: DataflowBuildConfig, parent_node: str | None = None
@@ -731,6 +751,7 @@ def step_set_fifo_depths(
     `GiveUniqueNodeNamesRecursive`.
     """
     live_fifo_sizing = False
+    t_sizing = time.time()
     if cfg.auto_fifo_depths:
         if cfg.fifosim_save_waveform:
             report_dir = cfg.get_report_directory()
@@ -785,6 +806,7 @@ def step_set_fifo_depths(
                 )
                 model.set_metadata_prop("rtlsim_trace", str(report_dir.absolute() / tracefile))
 
+            t_build = time.time()
             model = model.transform(
                 BuildSimulation(
                     cfg._resolve_fpga_part(),
@@ -794,6 +816,7 @@ def step_set_fifo_depths(
                     node_name_prefix=parent_node,
                 )
             )
+            add_substep_time(cfg, "fifo_sizing.build_simulation", time.time() - t_build)
             model = model.transform(
                 RunLayerParallelSimulation(
                     cfg._resolve_fpga_part(), cfg._resolve_hls_clk_period(), cfg
@@ -925,6 +948,10 @@ def step_set_fifo_depths(
         model = model.transform(GiveUniqueNodeNamesRecursive(prefix=parent_node))
         model = model.transform(GiveReadableTensorNames())
         model = model.transform(ApplyFIFODepthsFromFile(cfg.fifo_config_file))
+    add_substep_time(
+        cfg, "fifo_sizing" if cfg.auto_fifo_depths else "fifo_config", time.time() - t_sizing
+    )
+    t_post = time.time()
 
     # Pin the memory style of the large FIFOs now that all depths are final. Only FIFOs the
     # RTL would back with BRAM/URAM at their depth are touched, and only if they were left
@@ -1000,6 +1027,7 @@ def step_set_fifo_depths(
         json.dump(fifo_info, f, indent=2)
 
     if live_fifo_sizing:
+        add_substep_time(cfg, "post_sizing", time.time() - t_post)
         return model
 
     model = model.transform(GiveUniqueNodeNamesRecursive(prefix=parent_node))
@@ -1012,6 +1040,7 @@ def step_set_fifo_depths(
     # IP Gen for the inserted FIFOs and any remaining
     # IPs that needed to be re-gen after FIFO insertion
     model = step_hw_ipgen(model, cfg, parent_node=parent_node)
+    add_substep_time(cfg, "post_sizing", time.time() - t_post)
     return model
 
 
@@ -1020,7 +1049,13 @@ def step_generate_hardware(
     model: ModelWrapper, cfg: DataflowBuildConfig, parent_node: str | None = None
 ) -> ModelWrapper:
     """Generate the hardware IP of the model. This includes generating the code, IPs and sizing the
-    fifos for the model and all submodels."""
+    fifos for the model and all submodels.
+
+    The parts are timed in ``time_per_substep.json`` (see :data:`SUBSTEP_REPORT`).
+    """
+    if parent_node is None:
+        # a fresh report per build; the submodels add to it below
+        (cfg.get_report_directory() / SUBSTEP_REPORT).unlink(missing_ok=True)
     model = model.transform(GiveUniqueNodeNamesRecursive(prefix=parent_node))
     # Recursively call this step for all subgraphs
     for node in model.get_nodes_by_op_type("FINNLoop"):
@@ -1033,11 +1068,15 @@ def step_generate_hardware(
 
         node_inst.set_nodeattr("body", loop_model.graph)
     # Codegen for the current model
+    t0 = time.time()
     model = step_hw_codegen(model, cfg, parent_node=parent_node)
+    add_substep_time(cfg, "hw_codegen", time.time() - t0)
     log.info("Codegen for the current model done, starting IP generation...")
 
     # Stitch submodels
-    for node in model.get_nodes_by_op_type("FINNLoop"):
+    t0 = time.time()
+    loops = model.get_nodes_by_op_type("FINNLoop")
+    for node in loops:
         node_inst = cast("FINNLoop", getCustomOp(node))
         loop_model = cast("ModelWrapper", node_inst.get_nodeattr("body"))
         # Pack subgraph with IPs and FIFOs into stitched IP
@@ -1049,8 +1088,12 @@ def step_generate_hardware(
             )
         )
         node_inst.set_nodeattr("body", loop_model.graph)
+    if loops:
+        add_substep_time(cfg, "mlo_stitch", time.time() - t0)
     # IP Gen for the current model
+    t0 = time.time()
     model = step_hw_ipgen(model, cfg, parent_node=parent_node)
+    add_substep_time(cfg, "hw_ipgen", time.time() - t0)
     log.info("IP generation for the current model done, starting FIFO sizing...")
 
     # FIFO sizing for the current model
