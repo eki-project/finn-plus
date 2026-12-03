@@ -530,6 +530,8 @@ class ExperimentComparator:
         # time limit per tool call of a microbenchmark build
         "tool_timeout_s",
         "validation_dataset",
+        # selects the experiments measured on the board, not what is built
+        "experiments_config",
     }
 
     # Additional params ignored when matching a live FIFO-sizing run (or its follow-up) against
@@ -1273,18 +1275,18 @@ if __name__ == "__main__":
 
         # Prepare benchmarking config for follow-up runs after live FIFO-sizing
         if run_kind == "live_fifo":
-            # Choose the search order with the lowest fifo_size_total_kB
-            lfs_base_dir = os.path.join(
-                str(artifact_reports_dir("measurement", run_id)),
-                "experiment_fifosizing",
-                "exp_itr_1",
+            # Choose the search strategy with the lowest fifo_size_total_kB
+            lfs_base_dir = (
+                Path(artifact_reports_dir("measurement", run_id))
+                / "experiment_fifosizing"
+                / "exp_itr_1"
             )
-            best_search_order = None
+            best_search_strategy = None
             best_fifo_size = float("inf")
             if lfs_base_dir.is_dir():
-                for search_order in [p.name for p in lfs_base_dir.iterdir()]:
+                for search_strategy in [p.name for p in lfs_base_dir.iterdir()]:
                     sizing_report_path = (
-                        lfs_base_dir / search_order / "both" / "fifo_sizing_report.json"
+                        lfs_base_dir / search_strategy / "both" / "fifo_sizing_report.json"
                     )
                     if sizing_report_path.is_file():
                         with sizing_report_path.open() as f:
@@ -1292,34 +1294,30 @@ if __name__ == "__main__":
                         fifo_size = sizing_report.get("fifo_size_total_kB", float("inf"))
                         if fifo_size < best_fifo_size:
                             best_fifo_size = fifo_size
-                            best_search_order = search_order
+                            best_search_strategy = search_strategy
 
-            if best_search_order is None:
+            if best_search_strategy is None:
                 print(
-                    "ERROR: No valid search order with fifo_sizing_report.json found in "
+                    "ERROR: No valid search strategy with fifo_sizing_report.json found in "
                     f"{lfs_base_dir}."
                 )
             else:
                 print(
-                    f"Selecting search order '{best_search_order}' with "
+                    f"Selecting search strategy '{best_search_strategy}' with "
                     f"fifo_size_total_kB={best_fifo_size:.2f}"
                 )
                 # copy the selected configs into a small GitLab artifact so the follow-up
                 # build (on another runner) does not depend on the exchange path layout
-                followup_inputs_dir = os.path.join("followup_inputs", "run_%d" % (run_id))
-                os.makedirs(followup_inputs_dir, exist_ok=True)
-                folding_config_path = os.path.join(followup_inputs_dir, "folding_config.json")
-                fifo_config_path = os.path.join(followup_inputs_dir, "fifo_config.json")
-                shutil.copy(
-                    os.path.join(lfs_base_dir, best_search_order, "both", "folding_config.json"),
-                    folding_config_path,
-                )
-                shutil.copy(
-                    os.path.join(lfs_base_dir, best_search_order, "both", "fifo_config.json"),
-                    fifo_config_path,
-                )
-                # No check that the two files exist: a follow-up build that fails on a
-                # missing config is preferred over a follow-up run that is silently dropped
+                followup_inputs_dir = Path("followup_inputs") / f"run_{run_id}"
+                followup_inputs_dir.mkdir(parents=True, exist_ok=True)
+                selected_dir = lfs_base_dir / best_search_strategy / "both"
+                # str: the paths go into the JSON follow-up config
+                folding_config_path = str(followup_inputs_dir / "folding_config.json")
+                fifo_config_path = str(followup_inputs_dir / "fifo_config.json")
+                # A missing config file fails the copy loudly, which is preferred over a
+                # follow-up run that is silently dropped
+                shutil.copy(selected_dir / "folding_config.json", folding_config_path)
+                shutil.copy(selected_dir / "fifo_config.json", fifo_config_path)
                 print(
                     f"Creating follow-up experiment config using folding config "
                     f"{folding_config_path} "
@@ -1336,6 +1334,10 @@ if __name__ == "__main__":
                 configuration["target_fps"] = ["None"]
                 configuration["folding_config_file"] = [folding_config_path]
                 configuration["fifo_config_file"] = [fifo_config_path]
+                # The follow-up build has real FIFOs and a normal driver: it must not inherit
+                # the live FIFO sizing experiment config of the measured run (the default
+                # experiment config applies to a build without auto FIFO sizing).
+                configuration.pop("experiments_config", None)
 
                 follow_up_bench_cfg.append(configuration)
 
