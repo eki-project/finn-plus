@@ -1275,42 +1275,54 @@ if __name__ == "__main__":
 
         # Prepare benchmarking config for follow-up runs after live FIFO-sizing
         if run_kind == "live_fifo":
-            # Choose the search strategy with the lowest fifo_size_total_kB
+            # Choose the cheapest result among the searches of the run. The searches write
+            # <strategy>/<stop condition>/fifo_sizing_report.json; results of the "both" stop
+            # condition are preferred (the research matrices run both), the others are used
+            # when a run has no "both" search (e.g. an interval-only comparison). The cost is
+            # the primitive cost of the configuration, which every search reports when the
+            # build exported the cost tables, whatever cost model it minimised; the realized
+            # storage (fifo_size_total_kB) otherwise.
             lfs_base_dir = (
                 Path(artifact_reports_dir("measurement", run_id))
                 / "experiment_fifosizing"
                 / "exp_itr_1"
             )
-            best_search_strategy = None
-            best_fifo_size = float("inf")
+            candidates = []
             if lfs_base_dir.is_dir():
-                for search_strategy in [p.name for p in lfs_base_dir.iterdir()]:
-                    sizing_report_path = (
-                        lfs_base_dir / search_strategy / "both" / "fifo_sizing_report.json"
+                for report_path in sorted(lfs_base_dir.glob("*/*/fifo_sizing_report.json")):
+                    with report_path.open() as f:
+                        sizing_report = json.load(f)
+                    candidates.append(
+                        {
+                            "dir": report_path.parent,
+                            "primitives": (sizing_report.get("primitive_cost") or {}).get("scalar"),
+                            "kB": sizing_report.get("fifo_size_total_kB", float("inf")),
+                        }
                     )
-                    if sizing_report_path.is_file():
-                        with sizing_report_path.open() as f:
-                            sizing_report = json.load(f)
-                        fifo_size = sizing_report.get("fifo_size_total_kB", float("inf"))
-                        if fifo_size < best_fifo_size:
-                            best_fifo_size = fifo_size
-                            best_search_strategy = search_strategy
+            candidates = [c for c in candidates if c["dir"].name == "both"] or candidates
+            use_primitives = bool(candidates) and all(
+                c["primitives"] is not None for c in candidates
+            )
+            selected_dir = None
+            best_cost = float("inf")
+            for c in candidates:
+                cost = c["primitives"] if use_primitives else c["kB"]
+                if cost < best_cost:
+                    best_cost, selected_dir = cost, c["dir"]
 
-            if best_search_strategy is None:
+            if selected_dir is None:
                 print(
                     "ERROR: No valid search strategy with fifo_sizing_report.json found in "
                     f"{lfs_base_dir}."
                 )
             else:
+                unit = "primitive cost" if use_primitives else "fifo_size_total_kB"
                 print(
-                    f"Selecting search strategy '{best_search_strategy}' with "
-                    f"fifo_size_total_kB={best_fifo_size:.2f}"
+                    f"Selecting search '{selected_dir.parent.name}/{selected_dir.name}' with "
+                    f"{unit}={best_cost:.2f}"
                 )
-                # copy the selected configs into a small GitLab artifact so the follow-up
-                # build (on another runner) does not depend on the exchange path layout
                 followup_inputs_dir = Path("followup_inputs") / f"run_{run_id}"
                 followup_inputs_dir.mkdir(parents=True, exist_ok=True)
-                selected_dir = lfs_base_dir / best_search_strategy / "both"
                 # str: the paths go into the JSON follow-up config
                 folding_config_path = str(followup_inputs_dir / "folding_config.json")
                 fifo_config_path = str(followup_inputs_dir / "fifo_config.json")

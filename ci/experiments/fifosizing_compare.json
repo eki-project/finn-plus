@@ -1,0 +1,35 @@
+{
+  "global": {
+    "bitfile_name": "bitfile/finn-accel.bit",
+    "report_path": "report",
+    "PAF": {
+      "rails": [
+        "0V85",
+        "1V2_PL"
+      ],
+      "sensors": []
+    }
+  },
+  "experiments": [
+    {
+      "name": "experiment_fifosizing",
+      "warmup": 1,
+      "num_runs": 1,
+      "functions": [
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "top_down_bnb",
+            "seed_strategy": "binary_largest_first",
+            "node_order": "dfs",
+            "stop_condition": "interval",
+            "max_runtime_s": 600,
+            "report_name": "top_down_bnb",
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        }
+      ]
+    }
+  ]
+}
