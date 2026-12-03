@@ -79,9 +79,9 @@ namespace lsp {
         /** Scatter/compact onto "out". Requires "out" to be used with pragma array_partition for separate BRAM access.
         The k-th valid chunk goes to out[(bankOffset + k) % Banks]; all other banks of "out" are set to 0.
         Bit i of "writeEnable" is set if bank i received a chunk: only write those banks, the others hold zeros.
-        Returns the number of valid chunks. */
+        */
         template<int W, int Banks>
-        ap_uint<clog2(1 + Banks)> scatter(
+        void scatter(
             const ap_uint<W> (&data)[Banks],
             const ap_uint<Banks> &valids,
             ap_uint<W> (&out)[Banks],
@@ -107,7 +107,6 @@ namespace lsp {
                 out[i] = selected;
                 writeEnable[i] = received;
             }
-            return prefix[Banks - 1] + valids[Banks - 1];
         }
 
 

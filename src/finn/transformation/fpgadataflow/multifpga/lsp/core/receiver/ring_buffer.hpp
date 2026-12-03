@@ -95,17 +95,19 @@ namespace lsp {
 
                 /*
                 Write the data into the buffer. The buffer can receive at most <Banks> chunks per beat.
-                `valids` denotes the valid chunks.
+                `temp` holds the chunks already gathered to the front (helpers::scatter with bank offset 0),
+                `writeEnable` marks them (the first `count` banks), `count` is their number. This call only
+                rotates them by bankWritePointer, stores them and advances the pointers.
                 This does _not_ check for capacity. This is done via the credit system. In a functioning implementation,
                 there are no writes scheduled in case that no credit is available.
                 */
-                void write(ap_uint<ChunkWidth> (&chunks)[Banks], const ap_uint<Banks> &valids) {
+                void write(
+                    const ap_uint<ChunkWidth> (&temp)[Banks],
+                    const ap_uint<Banks> &writeEnable,
+                    ap_uint<clog2(1 + Banks)> count
+                ) {
 #pragma HLS array_partition dim=1 variable=buffer complete
 #pragma HLS bind_storage variable=buffer type=ram_s2p impl=bram
-                    ap_uint<ChunkWidth> temp[Banks];
-#pragma HLS array_partition variable=temp complete
-                    ap_uint<Banks> writeEnable = 0;
-                    auto count = helpers::scatter(chunks, valids, temp, writeEnable);
                     ap_uint<SlotBits> slot = slotWritePointer;
                     ap_uint<SlotBits> nextSlot = slotWritePointer + 1;
                     if (nextSlot >= Slots) {
@@ -270,20 +272,24 @@ namespace lsp {
                 template<size_t... Is>
                 void _write(
                     std::index_sequence<Is...>,
-                    ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[constants::CHUNKS_PER_BEAT],
-                    const ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
+                    const ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[sizeof...(Ws)][constants::CHUNKS_PER_BEAT],
+                    const ap_uint<constants::CHUNKS_PER_BEAT> (&writeEnables)[sizeof...(Ws)],
+                    const ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)> (&counts)[sizeof...(Ws)]
                 ) {
                     #pragma HLS inline
-                    int a[] = {0, ((void) rings.template get<Is>().write(chunks, valids[Is]), 0)...};
+                    int a[] = {0, ((void) rings.template get<Is>().write(chunks[Is], writeEnables[Is], counts[Is]), 0)...};
                     (void) a;
                 }
 
+                /** Per ring I: chunks[I] gathered to the front, writeEnables[I] the banks to write (the
+                first counts[I] ones), counts[I] their number. */
                 void write(
-                    ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[constants::CHUNKS_PER_BEAT],
-                    const ap_uint<constants::CHUNKS_PER_BEAT> (&valids)[sizeof...(Ws)]
+                    const ap_uint<constants::CHUNK_SIZE_BITS> (&chunks)[sizeof...(Ws)][constants::CHUNKS_PER_BEAT],
+                    const ap_uint<constants::CHUNKS_PER_BEAT> (&writeEnables)[sizeof...(Ws)],
+                    const ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)> (&counts)[sizeof...(Ws)]
                 ) {
                     #pragma HLS inline
-                    _write(std::make_index_sequence<sizeof...(Ws)>(), chunks, valids);
+                    _write(std::make_index_sequence<sizeof...(Ws)>(), chunks, writeEnables, counts);
                 }
 
                 /** Return whether a credit update is due for this ring. */
