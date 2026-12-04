@@ -63,6 +63,7 @@ namespace lsp {
         For valids:     0, 1, 1, 0, 1, 0
         this returns:   0, 1, 2, 2, 3, 3
         */
+        // TODO: Make this tree based for smaller latency!
         template<int ArrayLength, int IndexWidth>
         void makePrefixIndexSum(const ap_uint<ArrayLength> &sparseValids, ap_uint<IndexWidth> (&out)[ArrayLength]) {
             static_assert(IndexWidth == clog2(1 + ArrayLength), "Unexpected index width for prefix sum.");
