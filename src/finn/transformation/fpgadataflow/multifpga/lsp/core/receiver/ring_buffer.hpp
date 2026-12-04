@@ -248,7 +248,10 @@ namespace lsp {
 
                 /** Return whether a credit limit update is due (if more than half of the buffer was freed.) */
                 bool creditLimitUpdateDue() {
-                    return ap_uint<constants::CREDIT_LIMIT_WIDTH>(creditLimit - lastCreditLimitSent) >= (WordDepth / 2);
+                    // Through writing we can change the credit at most by WordDepth, so we only need to consider these bits
+                    constexpr int DueBits = clog2(1 + WordDepth);
+                    ap_uint<DueBits> changed = ap_uint<DueBits>(creditLimit) - ap_uint<DueBits>(lastCreditLimitSent);
+                    return changed >= (WordDepth / 2);
                 }
 
                 /** Set internal memory of the last limit sent and return the limit to be sent

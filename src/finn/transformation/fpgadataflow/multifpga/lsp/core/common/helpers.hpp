@@ -61,21 +61,37 @@ namespace lsp {
         /** Produce the prefix sum for the given valid indices.
         Example:
         For valids:     0, 1, 1, 0, 1, 0
-        this returns:   0, 1, 2, 2, 3, 3
+        this returns:   0, 0, 1, 2, 2, 3
         */
-        // TODO: Make this tree based for smaller latency!
         template<int ArrayLength, int IndexWidth>
         void makePrefixIndexSum(const ap_uint<ArrayLength> &sparseValids, ap_uint<IndexWidth> (&out)[ArrayLength]) {
             static_assert(IndexWidth == clog2(1 + ArrayLength), "Unexpected index width for prefix sum.");
-            ap_uint<IndexWidth> counter = 0;
+            ap_uint<IndexWidth> data[ArrayLength];
+            #pragma HLS array_partition variable=data complete
             for (int i = 0; i < ArrayLength; i++) {
                 #pragma HLS unroll
-                out[i] = counter;
-                if (sparseValids[i]) {
-                    counter++;
+                data[i] = sparseValids[i];
+            }
+
+            for (int d = 1; d < ArrayLength; d *= 2) {
+                #pragma HLS unroll
+                for (int i = 0; i < ArrayLength; i++) {
+                    #pragma HLS unroll
+                    // Right side of the block adds the last left element to each number
+                    if ((i/d) % 2 == 1) {
+                        data[i] += data[(i/d) * d - 1];
+                    }
                 }
             }
+
+            for (int i = 1; i < ArrayLength; i++) {
+                #pragma HLS unroll
+                out[i] = data[i-1];
+            }
+            out[0] = 0;
         }
+
+
 
         /** Scatter/compact onto "out". Requires "out" to be used with pragma array_partition for separate BRAM access.
         The k-th valid chunk goes to out[(bankOffset + k) % Banks]; all other banks of "out" are set to 0.

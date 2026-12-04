@@ -165,13 +165,8 @@ namespace lsp {
             // receives its own value for this. This does NOT refer to the frame payloadChunks.
             ap_uint<PAYLOADCHUNKS_WIDTH> payloadChunks;
 
-            // Per stream, already prepared for the ring write, so that the gather is not part of the
-            // ring's write cycle: its payload chunks gathered to the front (chunk k in bits 64k + 63 to 64k),
-            // the banks to write (the first chunkCounts[s] ones) and the number of payload chunks
-            ap_uint<BEAT_WIDTH> gatheredChunks[Streams];
-            ap_uint<CHUNKS_PER_BEAT> writeEnables[Streams];
-            ap_uint<clog2(1 + CHUNKS_PER_BEAT)> chunkCounts[Streams];
-
+            // The beat's data, for the gather next to the commit
+            ap_uint<BEAT_WIDTH> data;
 
             /*
             Receive a decoded beat, walk its indices and ready it for the commit stage, returning a walked beat.
@@ -186,6 +181,7 @@ namespace lsp {
                 walked.frameType = beat.frameType;
                 walked.hasFrameHeader = beat.hasFrameHeader;
                 walked.payloadChunks = beat.payloadChunks;
+                walked.data = beat.data;
 
                 // Walk headers. We know the offset of the first valid header. Go from here
                 ap_uint<CHUNKS_PER_BEAT> validHeaders = 0;
@@ -229,25 +225,31 @@ namespace lsp {
                 // space for the sender.
                 walked.anyBlocked = (validHeaders & beat.blockedValid) != 0;
 
-                // Gather each stream's payload chunks to the front (bank offset 0). The ring write then
-                // only rotates them by its bank pointer
-                ap_uint<CHUNK_SIZE_BITS> beatChunks[CHUNKS_PER_BEAT];
-                #pragma HLS array_partition variable=beatChunks complete
-                intoChunks(beat.data, beatChunks);
-                for (int s = 0; s < Streams; s++) {
-                    #pragma HLS unroll
-                    ap_uint<CHUNK_SIZE_BITS> gathered[CHUNKS_PER_BEAT];
-                    #pragma HLS array_partition variable=gathered complete
-                    scatter(beatChunks, walked.isValidData[s], gathered, walked.writeEnables[s]);
-                    for (int k = 0; k < CHUNKS_PER_BEAT; k++) {
-                        #pragma HLS unroll
-                        walked.gatheredChunks[s].range(CHUNK_SIZE_BITS * (k + 1) - 1, CHUNK_SIZE_BITS * k) = gathered[k];
-                    }
-                    walked.chunkCounts[s] = popcount(walked.isValidData[s]);
-                }
                 return walked;
             }
         };
+
+        /** Gather each stream's payload chunks of a beat to the front (bank offset 0), so that the ring
+        write only rotates them by its bank pointer. Per stream: the gathered chunks, the banks to write
+        (the first counts[s] ones) and the number of payload chunks. */
+        template<int Streams>
+        void gatherDataSegments(
+            const ap_uint<BEAT_WIDTH> &data,
+            const ap_uint<CHUNKS_PER_BEAT> (&isValidData)[Streams],
+            ap_uint<CHUNK_SIZE_BITS> (&chunks)[Streams][CHUNKS_PER_BEAT],
+            ap_uint<CHUNKS_PER_BEAT> (&writeEnables)[Streams],
+            ap_uint<clog2(1 + CHUNKS_PER_BEAT)> (&counts)[Streams]
+        ) {
+            #pragma HLS inline
+            ap_uint<CHUNK_SIZE_BITS> beatChunks[CHUNKS_PER_BEAT];
+            #pragma HLS array_partition variable=beatChunks complete
+            intoChunks(data, beatChunks);
+            for (int s = 0; s < Streams; s++) {
+                #pragma HLS unroll
+                scatter(beatChunks, isValidData[s], chunks[s], writeEnables[s]);
+                counts[s] = popcount(isValidData[s]);
+            }
+        }
 
         /** One call handles at most one beat. ConnId must be unique per connection: the state lives in
         statics of the instantiation, so two connections with equal widths and depths would share it. */
@@ -273,7 +275,8 @@ namespace lsp {
             // We also need static variables to make the ring buffer write independent of the current beat.
             // Writing happens always, not only if frame-type == DATA, so not the whole write-call is gated.
             // (Expensive part is computing the gate not the gating itself)
-            // Per stream: the gathered chunks, the banks to write and their number, from walked_beat_t
+            // Per stream: the gathered chunks, the banks to write and their number (0 if not accepted),
+            // set from the walked beat in every call
             static ap_uint<CHUNK_SIZE_BITS> ringBufferChunks[sizeof...(Ws)][CHUNKS_PER_BEAT];
             static ap_uint<CHUNKS_PER_BEAT> ringBufferWriteEnables[sizeof...(Ws)];
             static ap_uint<clog2(1 + CHUNKS_PER_BEAT)> ringBufferCounts[sizeof...(Ws)];
@@ -304,6 +307,9 @@ namespace lsp {
             // Statuses of this call. Local, so their merges stay out of the recurrence on ctrlStatus;
             // they are added to it once at the end of the call
             pending_ctrl_status_t<sizeof...(Ws)> callStatus;
+
+            // Set by the commit if the walked beat's payload goes into the rings
+            bool acceptData = false;
 
             // Commit beat. Pipeline is: beat_t -> decoded_beat_t -> walked_beat_t -> commit
             // Updates state, expected FSN, credits, etc.
@@ -359,19 +365,8 @@ namespace lsp {
                     callStatus.add(ctrl_status_t::template makeACK<true>(expectedFSN, beat.isBlocked, buffers));
                 }
 
-                // Write data into ring
-                // Only copies what walk() prepared: the decision is the only logic here
-                if (beat.frameType == FRAME_DATA) {
-                    for (int s = 0; s < sizeof...(Ws); s++) {
-                        #pragma HLS unroll
-                        for (int k = 0; k < CHUNKS_PER_BEAT; k++) {
-                            #pragma HLS unroll
-                            ringBufferChunks[s][k] = beat.gatheredChunks[s].range(CHUNK_SIZE_BITS * (k + 1) - 1, CHUNK_SIZE_BITS * k);
-                        }
-                        ringBufferWriteEnables[s] = beat.writeEnables[s];
-                        ringBufferCounts[s] = beat.chunkCounts[s];
-                    }
-                }
+                // Only the decision: the payload is gathered in parallel to the commit and stored if accepted
+                acceptData = beat.frameType == FRAME_DATA;
 
                 // Update state
                 if (beat.last) {
@@ -395,17 +390,27 @@ namespace lsp {
             // Always write. On beats without data, every valid is simply 0
             buffers.write(ringBufferChunks, ringBufferWriteEnables, ringBufferCounts);
 
-            // Init to 0 so we dont accidentally use a previously stored data package that wasnt
-            // cleaned due to an early return in commitBeat.
-            for (int i = 0; i < sizeof...(Ws); i++) {
-                #pragma HLS unroll
-                ringBufferWriteEnables[i] = 0;
-                ringBufferCounts[i] = 0;
-            }
-
             // Call reverse to shift all pipeline stages one step
-            // Commit data into ring buffer, collect its statuses in callStatus
+            // Commit the walked beat (decides acceptData), collect its statuses in callStatus
             commitBeat(walked);
+
+            // Gather the walked beat's payload always, in parallel to the commit.
+            ap_uint<CHUNK_SIZE_BITS> gatheredChunks[sizeof...(Ws)][CHUNKS_PER_BEAT];
+            ap_uint<CHUNKS_PER_BEAT> gatheredWriteEnables[sizeof...(Ws)];
+            ap_uint<clog2(1 + CHUNKS_PER_BEAT)> gatheredCounts[sizeof...(Ws)];
+            #pragma HLS array_partition variable=gatheredChunks complete dim=0
+            #pragma HLS array_partition variable=gatheredWriteEnables complete
+            #pragma HLS array_partition variable=gatheredCounts complete
+            gatherDataSegments(walked.data, walked.isValidData, gatheredChunks, gatheredWriteEnables, gatheredCounts);
+            for (int s = 0; s < sizeof...(Ws); s++) {
+                #pragma HLS unroll
+                for (int k = 0; k < CHUNKS_PER_BEAT; k++) {
+                    #pragma HLS unroll
+                    ringBufferChunks[s][k] = gatheredChunks[s][k];
+                }
+                ringBufferWriteEnables[s] = acceptData ? gatheredWriteEnables[s] : ap_uint<CHUNKS_PER_BEAT>(0);
+                ringBufferCounts[s] = acceptData ? gatheredCounts[s] : ap_uint<clog2(1 + CHUNKS_PER_BEAT)>(0);
+            }
 
             // Walk decoded beat, figuring out which chunks contain payload data and blocked entries
             walked = walked_beat_t::walk(decoded);
