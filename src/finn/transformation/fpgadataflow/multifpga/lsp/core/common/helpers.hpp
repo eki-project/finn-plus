@@ -38,6 +38,11 @@ namespace lsp {
             ap_uint<clog2(constants::CHUNKS_PER_BEAT + 1)> index;
         };
 
+        /* Return whether the given number is a power of 2. */
+        constexpr bool isPow2(unsigned t) {
+            return t != 0 && (t & (t-1)) == 0;
+        }
+
         /* Create a mask from the values. No checks are run to catch invalid values.
         Example:
         makeMask<3>(2, 1) == 0b110
