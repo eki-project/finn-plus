@@ -1,4 +1,4 @@
-/* Gate and datawidth convert only if credit is available. */
+/* Gate the words of one stream by credit. */
 #ifndef LSP_STREAM_GATE_HPP
 #define LSP_STREAM_GATE_HPP
 
@@ -11,38 +11,53 @@
 
 namespace lsp {
     namespace sender {
-        template<int ChunkWidth>
-        struct beat_chunk_t {
-            ap_uint<ChunkWidth> data;
-            bool last;
+        /* A stream word, zero-padded to whole chunks. It is only partitioned into chunks here; cutting it
+        at beat boundaries is up to the planner and the assembler. */
+        template<int Chunks, int ChunkWidth>
+        struct chunked_word_t {
+            ap_uint<Chunks * ChunkWidth> data;
+
+            /* Chunk `index` of the word, lowest bits first. A Chunks:1 mux, since chunks are aligned. */
+            ap_uint<ChunkWidth> chunk(const ap_uint<clog2(Chunks + 1)> &index) const {
+                #pragma HLS inline
+                ap_uint<ChunkWidth> result = 0;
+                for (int c = 0; c < Chunks; c++) {
+                    #pragma HLS unroll
+                    if (index == c) {
+                        result = data.range((c + 1) * ChunkWidth - 1, c * ChunkWidth);
+                    }
+                }
+                return result;
+            }
         };
 
         /* This component does several jobs at once:
-        - Notify if this stream is blocked at regular intervals
-        - Perform datawidth conversion from StreamWidth to ChunkWidth
-        - Credit management: Gates words from the incoming stream until credit is available
+        - Credit management: passes a word from the incoming stream only while credit is available
+        - Partitioning: zero-pads every word to whole chunks, one word per call
+        - Notify if this stream is blocked, repeated at regular intervals while the stall lasts
         */
         template<size_t Connection, int StreamWidth, int ChunkWidth, int InitialCreditLimit, int BlockedRepeatInterval>
         struct stream_gate_t {
-            ap_uint<constants::CREDIT_LIMIT_WIDTH> currentCreditLimit = InitialCreditLimit;
-            ap_uint<constants::CREDIT_LIMIT_WIDTH> usedCredit = 0;
+            static constexpr int ChunksPerWord = (StreamWidth + ChunkWidth - 1) / ChunkWidth;
+            using credit_t = ap_uint<constants::CREDIT_LIMIT_WIDTH>;
+            using word_t = chunked_word_t<ChunksPerWord, ChunkWidth>;
 
-            bool wasBlocked = false;
+            credit_t currentCreditLimit = InitialCreditLimit;
+            credit_t usedCredit = 0;
+
             ap_uint<clog2(1 + BlockedRepeatInterval)> blockedCounter = BlockedRepeatInterval;
-
-            ap_uint<StreamWidth> currentWord;
-            ap_uint<clog2(StreamWidth + 1)> storedBits = 0;
-            bool hasWord = false;
 
             void run(
                 hls::stream<ap_uint<StreamWidth>> &stream,
-                hls::stream<ap_uint<constants::CREDIT_LIMIT_WIDTH>> &newCreditLimit,
-                hls::stream<beat_chunk_t<ChunkWidth>> &out,
+                hls::stream<credit_t> &newCreditLimit,
+                hls::stream<word_t> &out,
                 hls::stream<ap_uint<1>> &blockedOut
             ) {
                 #pragma HLS pipeline II=1
+                const bool hasCredit = helpers::serialBefore(usedCredit, currentCreditLimit);
+
                 // Send blocked messages
-                const bool isBlocked = !stream.empty() && !hasWord && !helpers::serialBefore(usedCredit, currentCreditLimit);
+                const bool isBlocked = !stream.empty() && !hasCredit;
                 if (!isBlocked) {
                     blockedCounter = 0; // next stall reports at once
                 } else if (blockedCounter != 0) {
@@ -51,38 +66,15 @@ namespace lsp {
                     blockedCounter = BlockedRepeatInterval; // repeat while the stall lasts
                 }
 
-                // Send in chunks
-                if (hasWord) {
-                    if (StreamWidth <= ChunkWidth) {
-                        out.write(beat_chunk_t<ChunkWidth>{currentWord.range(StreamWidth - 1, 0), true});
-                        hasWord = false;
-                        usedCredit++;
-                    } else {
-                        const ap_uint<clog2(StreamWidth + 1)> bitsLeft = StreamWidth - storedBits;
-                        if (bitsLeft <= ChunkWidth) {
-                            out.write(beat_chunk_t<ChunkWidth>{currentWord, true});
-                            storedBits = 0;
-                            hasWord = false;
-                            usedCredit++;
-                        } else {
-                            out.write(beat_chunk_t<ChunkWidth>{currentWord, false});
-                            currentWord >>= ChunkWidth;
-                            storedBits += ChunkWidth;
-                        }
-                    }
-                }
-
-                // Read new word if we have space and require one
-                if (helpers::serialBefore(usedCredit, currentCreditLimit)) {
-                    if (!hasWord && !stream.empty()) {
-                        currentWord = stream.read();
-                        hasWord = true;
-                    }
+                // Pass one word per call. Its credit is used up as soon as it is read.
+                if (hasCredit && !stream.empty()) {
+                    out.write(word_t{stream.read()});
+                    usedCredit++;
                 }
 
                 // Only now update credit. Comes last so that there is no dependency to the new read.
                 // A late credit update is conservative.
-                ap_uint<constants::CREDIT_LIMIT_WIDTH> newLimit;
+                credit_t newLimit;
                 if (newCreditLimit.read_nb(newLimit)) {
                     if (helpers::serialBefore(currentCreditLimit, newLimit)) {
                         currentCreditLimit = newLimit;
