@@ -569,7 +569,13 @@ class MoveMulPastDWConv(Transformation):
 class MoveMulPastMaxPool(Transformation):
     """Move non-negative scalar or channelwise mul operations past max pool operations.
     We want to have muls next to each other such that they can be collapsed into a
-    single mul."""
+    single mul.
+
+    Handles both layouts: ``MaxPool`` (NCHW, channelwise parameter shaped ``(1, C, 1, 1)``)
+    and ``MaxPoolNHWC`` (NHWC, channelwise parameter shaped ``(1, 1, 1, C)``). The NHWC
+    case matters for graphs where a trained model leaves a genuinely per-channel scale in
+    front of the pool; with per-tensor scales the Mul is scalar and either layout works.
+    """
 
     def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
         """Apply nonnegative Mul/MaxPool reordering when possible."""
@@ -582,7 +588,7 @@ class MoveMulPastMaxPool(Transformation):
                 consumer = model.find_consumer(n.output[0])
                 if (
                     consumer is not None
-                    and consumer.op_type == "MaxPool"
+                    and consumer.op_type in ("MaxPool", "MaxPoolNHWC")
                     and not model.is_join_node(consumer)
                 ):
                     mul_weight_name = n.input[1]
@@ -604,7 +610,8 @@ class MoveMulPastMaxPool(Transformation):
                         raise FINNInternalError(
                             f"Could not determine shape of tensor {maxpool_in_name}"
                         )
-                    ifm_ch = maxpool_in_shape[1]
+                    nhwc = maxpool_node.op_type == "MaxPoolNHWC"
+                    ifm_ch = maxpool_in_shape[-1] if nhwc else maxpool_in_shape[1]
                     maxpool_out_name = maxpool_node.output[0]
                     maxpool_out_shape = model.get_tensor_shape(maxpool_out_name)
                     if maxpool_out_shape is None:
@@ -621,7 +628,8 @@ class MoveMulPastMaxPool(Transformation):
                     if (a < 0).any():
                         continue
 
-                    if all(x == 1 for x in a.shape) or a.shape == (1, ifm_ch, 1, 1):
+                    chan_shape = (1, 1, 1, ifm_ch) if nhwc else (1, ifm_ch, 1, 1)
+                    if all(x == 1 for x in a.shape) or a.shape == chan_shape:
                         # if the mul is scalar or channelwise,
                         # we can simply swap the order of ops
                         # rewire mul input to be maxpool input
@@ -640,6 +648,93 @@ class MoveMulPastMaxPool(Transformation):
                         # move mul node past maxpool node
                         graph.node.remove(mul_node)
                         graph.node.insert(node_ind, mul_node)
+                        graph_modified = True
+        model = model.transform(InferShapes())
+        return (model, graph_modified)
+
+
+class MoveAddPastMaxPool(Transformation):
+    """Move scalar or channelwise add operations past max pool operations.
+
+    Valid because a max pool takes the maximum over a spatial window within one channel,
+    and a per-channel bias is constant across that window::
+
+        max(x + b) == max(x) + b
+
+    so the two commute. This mirrors :class:`MoveMulPastMaxPool` (which additionally has
+    to reject negative scales, since those turn a max into a min - an additive bias has no
+    such restriction).
+
+    Motivation: a trained network can leave a per-channel scale *and* bias in front of a
+    pool. Moving only the Mul still leaves the Add, and the pool input stays float, so the
+    pool cannot be mapped to hardware. Both have to move for the following MultiThreshold
+    to absorb them.
+
+    Handles ``MaxPool`` (NCHW, bias ``(1, C, 1, 1)``) and ``MaxPoolNHWC``
+    (NHWC, bias ``(1, 1, 1, C)``).
+    """
+
+    def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
+        """Apply Add/MaxPool reordering when possible."""
+        graph = model.graph
+        node_ind = 0
+        graph_modified = False
+        for n in graph.node:
+            node_ind += 1
+            if n.op_type == "Add" and not model.is_fork_node(n) and not model.is_join_node(n):
+                consumer = model.find_consumer(n.output[0])
+                if (
+                    consumer is not None
+                    and consumer.op_type in ("MaxPool", "MaxPoolNHWC")
+                    and not model.is_join_node(consumer)
+                ):
+                    add_weight_name = n.input[1]
+                    a = model.get_initializer(add_weight_name)
+                    if a is None:
+                        log.warning(
+                            f"{self.__class__.__name__} ({n.name}): Add weight tensor "
+                            f"{add_weight_name} is not set. If it is a constant, "
+                            f"please use set_initializer to set the tensor."
+                        )
+                        continue
+                    a = cast("npt.NDArray[Any]", a)
+                    maxpool_node = consumer
+                    add_node = n
+                    start_name = add_node.input[0]
+                    maxpool_in_name = maxpool_node.input[0]
+                    maxpool_in_shape = model.get_tensor_shape(maxpool_in_name)
+                    if maxpool_in_shape is None:
+                        raise FINNInternalError(
+                            f"Could not determine shape of tensor {maxpool_in_name}"
+                        )
+                    nhwc = maxpool_node.op_type == "MaxPoolNHWC"
+                    ifm_ch = maxpool_in_shape[-1] if nhwc else maxpool_in_shape[1]
+                    maxpool_out_name = maxpool_node.output[0]
+                    maxpool_out_shape = model.get_tensor_shape(maxpool_out_name)
+                    if maxpool_out_shape is None:
+                        raise FINNInternalError(
+                            f"Could not determine shape of tensor {maxpool_out_name}"
+                        )
+
+                    # do not support non-2D MaxPool
+                    kernel_shape_attr = get_by_name(maxpool_node.attribute, "kernel_shape")
+                    if kernel_shape_attr is None or len(kernel_shape_attr.ints) != 2:
+                        continue
+
+                    chan_shape = (1, 1, 1, ifm_ch) if nhwc else (1, ifm_ch, 1, 1)
+                    if all(x == 1 for x in a.shape) or a.shape == chan_shape:
+                        # scalar or channelwise: simply swap the order of ops
+                        maxpool_node.input[0] = start_name
+                        model.set_tensor_shape(start_name, maxpool_in_shape)
+                        model.set_tensor_datatype(start_name, DataType["FLOAT32"])
+                        maxpool_node.output[0] = maxpool_in_name
+                        model.set_tensor_shape(maxpool_in_name, maxpool_out_shape)
+                        model.set_tensor_datatype(maxpool_in_name, DataType["FLOAT32"])
+                        add_node.input[0] = maxpool_in_name
+                        add_node.output[0] = maxpool_out_name
+                        model.set_tensor_datatype(maxpool_out_name, DataType["FLOAT32"])
+                        graph.node.remove(add_node)
+                        graph.node.insert(node_ind, add_node)
                         graph_modified = True
         model = model.transform(InferShapes())
         return (model, graph_modified)
