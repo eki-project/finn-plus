@@ -1,0 +1,6 @@
+{
+  "connections": [
+    {"mac": "0xA1", "replay_depth": 64, "streams": [{"width": 64}, {"width": 32}]},
+    {"mac": "0xA2", "replay_depth": 64, "streams": [{"width": 128}]}
+  ]
+}

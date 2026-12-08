@@ -4,54 +4,14 @@
 #ifndef LSP_RECEIVER_UTILS_HPP
 #define LSP_RECEIVER_UTILS_HPP
 
+#include "common.hpp"
 #include "constants.hpp"
 #include "helpers.hpp"
 #include <ap_axi_sdata.h>
 
 namespace lsp {
     namespace receiver {
-        /** AXI Stream word of the CMAC ports. HLS accepts AXI Stream types only on top level ports,
-        so it is converted to beat_t at the CMAC boundary (cmacIngress, cmacEgress). */
-        using axis_beat_t = ap_axiu<constants::BEAT_WIDTH, 1, 0, 0>;
-
-        /** One beat inside the kernel: the fields of axis_beat_t in a plain struct, since internal
-        streams must not carry AXI Stream types. user is set by the CMAC RX on the last beat of a
-        frame with a bad FCS. */
-        struct beat_t {
-            ap_uint<constants::BEAT_WIDTH> data;
-            ap_uint<constants::BEAT_WIDTH / 8> keep;
-            ap_uint<constants::BEAT_WIDTH / 8> strb;
-            ap_uint<1> user;
-            ap_uint<1> last;
-
-            /** Mark every byte as valid (keep only, like ap_axiu::keep_all). */
-            void keep_all() {
-                #pragma HLS inline
-                keep = ~ap_uint<constants::BEAT_WIDTH / 8>(0);
-            }
-
-            static beat_t fromAxis(const axis_beat_t& axis) {
-                #pragma HLS inline
-                beat_t beat;
-                beat.data = axis.data;
-                beat.keep = axis.keep;
-                beat.strb = axis.strb;
-                beat.user = axis.user;
-                beat.last = axis.last;
-                return beat;
-            }
-
-            axis_beat_t toAxis() const {
-                #pragma HLS inline
-                axis_beat_t axis;
-                axis.data = data;
-                axis.keep = keep;
-                axis.strb = strb;
-                axis.user = user;
-                axis.last = last;
-                return axis;
-            }
-        };
+        using namespace utils;
 
         // Depth of a CMAC side FIFO: it has to hold at least one whole frame, because CMAC RX cannot
         // be paused and CMAC TX must not see a gap in a frame.

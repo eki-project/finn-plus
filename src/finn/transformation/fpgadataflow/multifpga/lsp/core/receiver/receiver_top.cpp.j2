@@ -9,12 +9,16 @@
 using namespace lsp;
 using namespace lsp::receiver;
 
-// Abstract away the non-stream parameters from parseBeat (required for hls::task)
+// Abstract away the non-stream parameters from parseBeat (required for hls::task).
+// The wrapper names must not end in _<number>: when the mangled name of a template instance gets too
+// long, HLS names it <function>_<number> instead (e.g. parseBeat_1). A wrapper of the same name
+// would clash with it, and HLS then overwrites one module with the other, which breaks the RTL and
+// hangs export_design.
 {%- for conn in connections %}
 {%- set c = loop.index0 %}
 
 // Connection {{ c }}, peer {{ conn.mac }}
-void parseBeat_{{ c }}(
+void connection{{ c }}ParseBeat(
     hls::stream<beat_t>& macStream,
     hls::stream<ctrl_status_t<{{ conn.streams | length }}>>& controlStream
 {%- for stream in conn.streams %},
@@ -102,7 +106,7 @@ void receiver_top(
     // Connection {{ c }}, peer {{ conn.mac }}
     hls_thread_local hls::task frameGate{{ c }}Task(frameGate<{{ c }}>, macStreams[{{ c }}], gatedStreams[{{ c }}]);
     hls_thread_local hls::task parseBeat{{ c }}Task(
-        parseBeat_{{ c }},
+        connection{{ c }}ParseBeat,
         gatedStreams[{{ c }}],
         ctrl{{ c }}
         {%- for stream in conn.streams %},

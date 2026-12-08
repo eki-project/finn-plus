@@ -1,0 +1,46 @@
+// Generated from {{ config_name }}, do not edit
+#include "frame_buffer.hpp"
+#include "common.hpp"
+#include "hls_task.h"
+
+using namespace lsp;
+using namespace utils;
+using namespace sender;
+
+void sender_top(
+    hls::stream<axis_beat_t>& toCMAC,
+    hls::stream<axis_beat_t>& fromCMAC
+{%- for conn in connections %}
+{%- set c = loop.index0 %}
+{%- for stream in conn.streams %},
+    hls::stream<ap_uint<{{ stream.width }}>>& c{{ c }}_s{{ loop.index0 }}
+{%- endfor %}
+{%- endfor %}
+) {
+    // Free-running: only hls::tasks, so there is no start/done handshake
+    #pragma HLS interface mode=ap_ctrl_none port=return
+    #pragma HLS interface mode=axis port=toCMAC
+    #pragma HLS interface mode=axis port=fromCMAC
+{%- for conn in connections %}
+{%- set c = loop.index0 %}
+{%- for stream in conn.streams %}
+    #pragma HLS interface mode=axis port=c{{ c }}_s{{ loop.index0 }}
+{%- endfor %}
+{%- endfor %}
+    #pragma HLS dataflow
+    using PEERS = mac_index_lookup_t<{{ connections | map(attribute="mac") | join(", ") }}>;
+{%- for conn in connections %}
+{%- set c = loop.index0 %}
+
+    // Connection {{ c }}, peer {{ conn.mac }}
+    hls_thread_local hls::stream<beat_t> fromAssembly{{ c }}("fromAssembly_{{ c }}");
+    hls_thread_local hls::stream<ctrl_message_t> fromCtrl{{ c }}("fromCtrl_{{ c }}");
+    hls_thread_local hls::stream<beat_t> toSend{{ c }}("toSend_{{ c }}");
+    hls_thread_local hls::task frameBuffer{{ c }}Task(
+        frameBuffer<{{ c }}, {{ conn.replay_depth }}>,
+        fromAssembly{{ c }},
+        fromCtrl{{ c }},
+        toSend{{ c }}
+    );
+{%- endfor %}
+}
