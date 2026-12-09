@@ -150,6 +150,10 @@ class CandidateBox:
     capped: list[str] = field(default_factory=list)
     #: simulations spent on the lower bounds
     simulations: int = 0
+    #: cycle budget of a lower-bound run (0: no runs)
+    max_cycles: int = 0
+    #: lower-bound runs stopped by the cycle budget (counted as not reaching the target)
+    timeouts: int = 0
 
     @property
     def slack(self) -> float:
@@ -165,6 +169,8 @@ class CandidateBox:
             "slack": self.slack,
             "capped_fifos": list(self.capped),
             "lower_bound_simulations": self.simulations,
+            "lower_bound_max_cycles": self.max_cycles,
+            "lower_bound_timeouts": self.timeouts,
             "fifos": {
                 e: {
                     "seed": self.seed[e],
@@ -218,33 +224,51 @@ def cost_bounded_box(
         lower_bounds: determine ``l_e`` with one binary search per edge, all other FIFOs
             unbounded (the trivial bound, the smallest candidate, when False: a larger box).
         max_frames: frame cap of every simulation.
-        max_cycles: cycle cap of every simulation.
+        max_cycles: cycle cap of every lower-bound run; None: four times the oracle budget
+            of :func:`minimize_depths` (from an unbounded baseline run) plus ``max_frames``
+            frames at the target interval, the budget of its validation run. A run is
+            needed: the sources may run ahead of the sinks without bound, so a FIFO that
+            throttles a fork (a residual branch) fills the unbounded FIFOs upstream for as
+            long as the run lasts (ResNet-18 exhausted 700 GB without a cap). A run that
+            reaches the target interval ends well within the budget; one stopped by it
+            counts as not reaching the target.
         backend: simulator backend.
     """
     ext = model.external_edges
     floor = MIN_DEPTH if fine else SHIFT_FLOOR_DEPTH
     simulations = 0
+    timeouts = 0
+    budget = 0
     lower: dict[str, int] = {}
     for e in ext:
         below = ladders[e].candidates(seed[e], floor)
         if not lower_bounds or len(below) <= 1:
             lower[e] = below[0]
             continue
+        if not budget:
+            if max_cycles is None:
+                base = measure_bottleneck(model, max_frames=max_frames, backend=backend)
+                simulations += 1
+                oracle = math.ceil(base.cycles * 1.05) + 10 * len(ext)
+                budget = 4 * oracle + max_frames * target
+            else:
+                budget = max_cycles
 
-        def alone(depth: int, edge: str = e) -> tuple[bool, bool]:
+        def alone(depth: int, edge: str = e, cap: int = budget) -> tuple[bool, bool]:
             """Return whether ``edge`` at ``depth`` reaches the target with all others unbounded."""
-            nonlocal simulations
+            nonlocal simulations, timeouts
             caps: dict[str, int | None] = dict.fromkeys(ext, None)
             caps[edge] = ladders[edge].capacity(depth)
             res = simulate(
                 model,
                 caps,
                 max_frames=max_frames,
-                max_cycles=max_cycles,
+                max_cycles=cap,
                 stable_occupancy=False,
                 backend=backend,
             )
             simulations += 1
+            timeouts += int(res.timeout)
             return not (res.timeout or res.deadlock) and res.interval <= target, res.timeout
 
         idx, _ = binary_search(below, 0, len(below) - 1, alone)
@@ -271,6 +295,8 @@ def cost_bounded_box(
         corner,
         capped,
         simulations,
+        budget,
+        timeouts,
     )
 
 

@@ -534,6 +534,30 @@ def test_milp_cost_box_finds_optimum_beyond_the_occupancy() -> None:
     assert cheapest == pytest.approx(free.objective)
 
 
+def test_milp_cost_box_lower_bound_runs_are_cycle_capped() -> None:
+    """The lower-bound runs of the cost box have a cycle budget.
+
+    With all other FIFOs unbounded the sources run ahead of the sinks without bound, so a FIFO
+    that throttles a fork fills the FIFOs upstream for as long as its run lasts (ResNet-18 ran
+    out of memory). The default budget must not change a lower bound; a run stopped by a
+    budget counts as not reaching the target, which can only raise a lower bound.
+    """
+    m = forkjoin_graph(n=256, skew=100)
+    ext = m.external_edges
+    widths = {e: m.edges[e].width for e in ext}
+    ladders = default_ladders(widths)
+    target = math.ceil(measure_bottleneck(m).interval)
+    seed = minimize_depths(m, widths, ladders=ladders)
+    box = cost_bounded_box(m, ladders, target, seed.depths)
+    uncapped = cost_bounded_box(m, ladders, target, seed.depths, max_cycles=2**62)
+    assert box.max_cycles > 0 and box.timeouts == 0
+    assert box.lower == uncapped.lower and box.candidates == uncapped.candidates
+    tight = cost_bounded_box(m, ladders, target, seed.depths, max_cycles=10)
+    assert tight.max_cycles == 10 and tight.timeouts > 0
+    assert all(tight.lower[e] >= box.lower[e] for e in ext)
+    assert tight.to_dict()["lower_bound_timeouts"] == tight.timeouts
+
+
 @pytest.mark.slow
 def test_simulator_throughput() -> None:
     """Record the pure-Python event rate on a ~1e6-event graph (M1 acceptance metric)."""

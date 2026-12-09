@@ -82,8 +82,8 @@ if TYPE_CHECKING:
 
     from qonnx.core.modelwrapper import ModelWrapper
 
-#: candidate depths of the synthetic chain (nominal depth == capacity)
-CHAIN_DEPTHS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128]
+#: token width of the synthetic chain in bits (its FIFOs are costed like a model's)
+CHAIN_WIDTH = 8
 
 
 #: results file of a plan run by a single process (and the merged file of a split run)
@@ -114,9 +114,9 @@ class ScalingInstance:
         return _slug(self.label)
 
 
-def synthetic_chain(n: int, burst: int = 8) -> TEGModel:
+def synthetic_chain(n: int, burst: int = 8, width: int = CHAIN_WIDTH) -> TEGModel:
     """``src -> A (reads, idles and writes in bursts of ``burst``) -> B (one token per two cycles)
-    -> sink`` with ``n`` tokens per frame (prototype experiment 1)."""
+    -> sink`` with ``n`` tokens of ``width`` bits per frame (prototype experiment 1)."""
     m = TEGModel()
     src = Chain("src", kind="source")
     src.events(n, 1, writes=["e0"])
@@ -131,18 +131,21 @@ def synthetic_chain(n: int, burst: int = 8) -> TEGModel:
     sink.events(n, 1, reads=["e2"])
     for c in (src, a, b, sink):
         m.add_chain(c)
-    m.new_edge("e0", "src", "A", external=True)
-    m.new_edge("e1", "A", "B", external=True)
-    m.new_edge("e2", "B", "sink", external=True)
+    m.new_edge("e0", "src", "A", external=True, width=width)
+    m.new_edge("e1", "A", "B", external=True, width=width)
+    m.new_edge("e2", "B", "sink", external=True, width=width)
     m.validate()
     return m
 
 
-def chain_instance(n: int, burst: int = 8) -> ScalingInstance:
-    """Build the synthetic chain instance with ``n`` tokens per frame."""
+def chain_instance(n: int, burst: int = 8, max_frames: int = 32) -> ScalingInstance:
+    """Build the synthetic chain instance with ``n`` tokens per frame: target, candidates and
+    objective as for a model (:func:`model_candidates`)."""
     teg = synthetic_chain(n, burst)
-    cands = {e: [(d, d) for d in CHAIN_DEPTHS] for e in teg.external_edges}
-    return ScalingInstance(f"chain n={n}", "chain", teg, teg.bottleneck_interval(), cands)
+    t0 = time.time()
+    target, cands, cost, box_notes = model_candidates(teg, max_frames=max_frames)
+    notes = {"prepare_s": round(time.time() - t0, 1), **box_notes}
+    return ScalingInstance(f"chain n={n}", "chain", teg, target, cands, notes, cost)
 
 
 def model_candidates(
@@ -187,6 +190,8 @@ def model_candidates(
         "lower_bound_cost": built.lower_cost,
         "capped_fifos": len(built.capped),
         "box_simulations": seed.simulations + built.simulations,
+        "box_max_cycles": built.max_cycles,
+        "box_timeouts": built.timeouts,
         "box_time_s": round(time.time() - t0, 1),
     }
     return target, built.candidates, cost, notes
@@ -310,7 +315,8 @@ def run_instance(
             )
         )
         log.info(
-            f"{inst.label}: incumbent {len(incumbents)} at {elapsed:.0f} s, {objective:.0f} bits"
+            f"{inst.label}: incumbent {len(incumbents)} at {elapsed:.0f} s, "
+            f"objective {objective:.0f}"
         )
 
     def on_progress(info: dict[str, object]) -> None:

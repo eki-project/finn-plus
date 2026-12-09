@@ -344,46 +344,39 @@ def dry_run_graph(name: str) -> ModelWrapper:
     return model
 
 
-#: Solve times of pipeline 154066 (seconds, rounded; 2 h = time limit) of the instances that took
-#: a minute or more. Only used to hand out the long instances first when the plan is split
+#: Box plus solve times of pipeline 167598 (seconds, rounded; 2 h = time limit) of the instances
+#: that took a minute or more. Only used to hand out the long instances first when the plan is split
 #: over several tasks; unknown instances get a default by kind (:func:`expected_seconds`).
 SOLVE_TIME_HINTS: dict[str, float] = {
-    "vgg10 prefix 32 nodes": 90,
-    "vgg10 prefix 48 nodes": 180,
-    "cnv-w1a1 prefix 5 nodes": 70,
-    "cnv-w1a1 prefix 7 nodes": 660,
-    "cnv-w1a1 prefix 9 nodes": 7200,
-    "cnv-w1a1 prefix 12 nodes": 6950,
-    "cnv-w1a1 prefix 16 nodes": 7200,
-    "cnv-w1a1 prefix 20 nodes": 7200,
-    "cnv-w1a1 prefix 26 nodes": 7200,
-    "transformer-benchmark prefix 8 nodes": 90,
-    "transformer-benchmark prefix 16 nodes": 7200,
-    "transformer-benchmark prefix 20 nodes": 7210,
-    "transformer-radioml prefix 16 nodes": 150,
-    "transformer-radioml prefix 24 nodes": 330,
-    "transformer-radioml prefix 32 nodes": 70,
-    "transformer-radioml prefix 48 nodes": 7200,
-    "transformer-vision prefix 8 nodes": 2960,
-    "transformer-vision prefix 16 nodes": 700,
-    "transformer-vision prefix 24 nodes": 7200,
-    "transformer-vision prefix 32 nodes": 7200,
-    "vgg10": 270,
-    "transformer-radioml": 7200,
-    "cnv-w1a1": 7200,
-    "gtsrb": 7200,
-    "transformer-benchmark": 7210,
+    "cnv-w1a1 prefix 5 nodes": 100,
+    "cnv-w1a1 prefix 7 nodes": 480,
+    "cnv-w1a1 prefix 9 nodes": 370,
+    "cnv-w1a1 prefix 12 nodes": 600,
+    "cnv-w1a1 prefix 16 nodes": 7210,
+    "cnv-w1a1 prefix 20 nodes": 7210,
+    "cnv-w1a1 prefix 26 nodes": 7220,
+    "transformer-benchmark prefix 12 nodes": 160,
+    "transformer-benchmark prefix 16 nodes": 7270,
+    "transformer-benchmark prefix 20 nodes": 7300,
+    "transformer-radioml prefix 48 nodes": 7210,
+    "transformer-vision prefix 8 nodes": 490,
+    "transformer-vision prefix 16 nodes": 4820,
+    "transformer-vision prefix 24 nodes": 2880,
+    "transformer-vision prefix 32 nodes": 5720,
+    "transformer-radioml": 7220,
+    "cnv-w1a1": 7230,
+    "gtsrb": 7230,
+    "transformer-benchmark": 7300,
 }
 
-#: Models whose size-only entry still takes long: the candidate box needs the abstract
-#: simulation search and the per-FIFO lower bounds on the complete model.
-LARGE_SIZE_ENTRIES = {
-    "mobilenetv1",
-    "resnet18",
-    "transformer-vision",
-    "transformer-language",
-    "transformer-benchmark",
-    "transformer-radioml",
+#: Seconds of the size-only entries that take long (pipeline 167598): the candidate box needs
+#: the abstract simulation search and the per-FIFO lower bounds on the complete model.
+#: ResNet-18 ran out of memory there (lower-bound runs without a cycle cap), an estimate.
+SIZE_TIME_HINTS: dict[str, float] = {
+    "mobilenetv1": 18760,
+    "resnet18": 20000,
+    "transformer-language": 3950,
+    "transformer-vision": 1330,
 }
 
 
@@ -401,7 +394,7 @@ def expected_seconds(spec: dict) -> float:
     if spec["kind"] != "size" and label in SOLVE_TIME_HINTS:
         return SOLVE_TIME_HINTS[label]
     if spec["kind"] == "size":
-        return 1800.0 if spec["name"] in LARGE_SIZE_ENTRIES else 60.0
+        return SIZE_TIME_HINTS.get(spec["name"], 60.0)
     if spec["kind"] == "chain":
         return 1.0 + int(spec["n"]) / 1000.0
     return 120.0
