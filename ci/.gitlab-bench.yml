@@ -391,7 +391,8 @@ QoR Model Fitting:
       when: always
   needs:
     - job: Result Collection
-  timeout: 4h
+  # 2h23m at ~5300 MVAU / ~1500 samples per small operator (Dec 2026); grows with the database
+  timeout: 8h
   script:
     # Isolated venv: the runner's system packages are outdated (e.g. jinja2) and the
     # scikit-learn version must match pyproject.toml so the pickled models load in builds.
