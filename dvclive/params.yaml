@@ -1,0 +1,21 @@
+params:
+  dut: vgg10
+  synth_clk_period_ns: 10
+  auto_fifo_depths: false
+  auto_fifo_strategy: live_fifo
+  generate_outputs:
+  - estimate_reports
+  - bitfile
+  - pynq_driver
+  - deployment_package
+  board: RFSoC2x2
+  shell_flow_type: vivado_zynq
+  validation_dataset: radioml
+  model_path: models/vgg10/radioml_w4a4_small_tidy.onnx
+  target_fps: None
+  folding_config_file: followup_inputs/run_31/folding_config.json
+  fifo_config_file: followup_inputs/run_31/fifo_config.json
+  followup_of_run: 31
+  followup_search: top_down_bnb/interval
+metadata:
+  tool_version: '2024.2'
