@@ -38,6 +38,15 @@ namespace lsp {
             ap_uint<clog2(constants::CHUNKS_PER_BEAT + 1)> index;
         };
 
+        /* Get the value of the index-th parameter pack element. */
+        template<int... Ws>
+        constexpr int getParameterPackValue(size_t index) {
+            constexpr int values[] = {0, Ws...};
+            return values[index + 1];
+        }
+
+
+
         /* Return whether the given number is a power of 2. */
         constexpr bool isPow2(unsigned t) {
             return t != 0 && (t & (t-1)) == 0;
@@ -360,6 +369,12 @@ namespace lsp {
                 #pragma HLS inline
                 return head;
             }
+
+            template<size_t Index, typename T>
+            void set(const T& value) {
+                #pragma HLS inline
+                get<Index>() = value;
+            }
         };
 
         template<typename HeadT, typename NextT, typename... Ts>
@@ -377,6 +392,12 @@ namespace lsp {
             auto& get() {
                 #pragma HLS inline
                 return tail.template get<Index-1>();
+            }
+
+            template<size_t Index, typename T>
+            void set(const T& value) {
+                #pragma HLS inline
+                get<Index>() = value;
             }
         };
 
@@ -402,6 +423,26 @@ namespace lsp {
         R visitTuple(tuple_t<Ts...>& tuple, unsigned index, F f, R fallback) {
             #pragma HLS inline
             return _visitTuple(tuple, index, f, fallback, std::index_sequence_for<Ts...>{});
+        }
+
+        /** Implementation of readStreamAt: one read per stream, only the matching one enabled. */
+        template<int... Ws, size_t... Is>
+        ap_uint<static_cast<int>(maxOf<Ws...>())> _readStreamAt(unsigned index, std::index_sequence<Is...>, hls::stream<ap_uint<Ws>>&... streams) {
+            #pragma HLS inline
+            ap_uint<static_cast<int>(maxOf<Ws...>())> result = 0;
+            // Same expansion as in _visitTuple, including the cast to void against ap_int's comma operator
+            int expanded[] = {0, (index == Is ? ((void) (result = streams.read()), 0) : 0)...};
+            (void) expanded;
+            return result;
+        }
+
+        /** Read one value from the stream at runtime position `index`, zero extended to the widest
+        stream. Blocking: check that this stream is not empty first. If no stream has that index,
+        nothing is read and 0 is returned. */
+        template<int... Ws>
+        ap_uint<static_cast<int>(maxOf<Ws...>())> readStreamAt(unsigned index, hls::stream<ap_uint<Ws>>&... streams) {
+            #pragma HLS inline
+            return _readStreamAt(index, std::make_index_sequence<sizeof...(Ws)>{}, streams...);
         }
     }
 

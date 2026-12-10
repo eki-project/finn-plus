@@ -12,10 +12,14 @@
 namespace lsp {
     namespace sender {
         /* A stream word, zero-padded to whole chunks. It is only partitioned into chunks here; cutting it
-        at beat boundaries is up to the planner and the assembler. */
+        at beat boundaries is up to the planner and the assembler.
+
+        If `blocked` is set, the data has no meaning. This has the benefit of carrying BLOCKED entries the same
+        way as DATA, since they are essentially 0-width data. */
         template<int Chunks, int ChunkWidth>
         struct chunked_word_t {
             ap_uint<Chunks * ChunkWidth> data;
+            bool blocked;
 
             /* Chunk `index` of the word, lowest bits first. A Chunks:1 mux, since chunks are aligned. */
             ap_uint<ChunkWidth> chunk(const ap_uint<clog2(Chunks + 1)> &index) const {
@@ -50,26 +54,27 @@ namespace lsp {
             void run(
                 hls::stream<ap_uint<StreamWidth>> &stream,
                 hls::stream<credit_t> &newCreditLimit,
-                hls::stream<word_t> &out,
-                hls::stream<ap_uint<1>> &blockedOut
+                hls::stream<word_t> &out
             ) {
                 #pragma HLS pipeline II=1
                 const bool hasCredit = helpers::serialBefore(usedCredit, currentCreditLimit);
 
-                // Send blocked messages
-                const bool isBlocked = !stream.empty() && !hasCredit;
-                if (!isBlocked) {
+                // One branch per case, so that `out` is written at most once per call
+                const bool hasData = !stream.empty();
+                if (hasCredit) {
                     blockedCounter = 0; // next stall reports at once
+
+                    // Pass one word per call. Its credit is used up as soon as it is read.
+                    if (hasData) {
+                        out.write(word_t{stream.read(), false});
+                        usedCredit++;
+                    }
+                } else if (!hasData) {
+                    blockedCounter = 0; // not blocked: next stall reports at once
                 } else if (blockedCounter != 0) {
                     blockedCounter--;
-                } else if (blockedOut.write_nb(1)) {
+                } else if (out.write_nb(word_t{0, true})) {
                     blockedCounter = BlockedRepeatInterval; // repeat while the stall lasts
-                }
-
-                // Pass one word per call. Its credit is used up as soon as it is read.
-                if (hasCredit && !stream.empty()) {
-                    out.write(word_t{stream.read()});
-                    usedCredit++;
                 }
 
                 // Only now update credit. Comes last so that there is no dependency to the new read.

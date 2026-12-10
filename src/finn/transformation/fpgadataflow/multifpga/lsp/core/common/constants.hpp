@@ -82,6 +82,12 @@ namespace lsp {
         // ---------------------------------------------------------------------------------------
 
         constexpr int STREAM_ID_WIDTH = 10;
+        // Reserved stream ID of a filler: a segment header with chunks = 0 that fills a 1-chunk hole
+        // at the end of a beat, where no data segment fits. The receiver skips it without an answer,
+        // unlike a BLOCKED report, so no connection may use this ID for a stream
+        constexpr int FILLER_STREAM_ID = (1 << STREAM_ID_WIDTH) - 1;
+        // Every stream ID except the filler's
+        constexpr int MAX_STREAMS_PER_CONNECTION = FILLER_STREAM_ID;
         // Width of a data segment header, one chunk
         constexpr int SEGMENT_HEADER_WIDTH = 64;
         // Largest payload a segment can carry: a segment never crosses a beat, so at most

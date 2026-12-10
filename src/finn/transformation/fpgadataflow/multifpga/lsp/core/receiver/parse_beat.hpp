@@ -128,7 +128,8 @@ namespace lsp {
                         segment.chunks = CHUNKS_PER_BEAT - 1 - i;
                     }
                     decoded.nextHeaderStart[i] = (i + 1 + segment.chunks);
-                    decoded.blockedValid[i] = segment.chunks == 0;
+                    // A filler is no BLOCKED report, so that it triggers no ACK
+                    decoded.blockedValid[i] = segment.chunks == 0 && segment.stream != FILLER_STREAM_ID;
                     decoded.payloadValidMask[i] = makeMask<CHUNKS_PER_BEAT>(segment.chunks, i+1);
                     decoded.streamIDs[i] = segment.stream;
                 }

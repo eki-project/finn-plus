@@ -74,6 +74,10 @@ namespace lsp {
         struct ctrl_status_t {
             static constexpr int STREAMS = Streams;
             static_assert(Streams >= 1, "A connection has at least one stream");
+            static_assert(
+                Streams <= constants::MAX_STREAMS_PER_CONNECTION,
+                "Too many streams: the stream IDs must leave FILLER_STREAM_ID free"
+            );
 
             // Next expected FSN: the cumulative ACK, and the FSN a NACK replays from. A state, so
             // every status carries the current value

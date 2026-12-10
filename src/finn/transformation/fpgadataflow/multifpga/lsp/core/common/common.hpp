@@ -216,9 +216,16 @@ namespace lsp {
             static constexpr int PAYLOAD_WIDTH = PayloadWidth;
             static constexpr int WIDTH = HEADER_WIDTH + PayloadWidth;
 
+            /** Pack only the header, one chunk. The sender writes headers and payload chunks separately. */
+            ap_uint<HEADER_WIDTH> packHeader() const {
+                ap_uint<HEADER_WIDTH> header = 0;
+                helpers::packFrom<HEADER_WIDTH, 0>(header, stream, validBytesLastChunk, chunks, _reserved);
+                return header;
+            }
+
             ap_uint<WIDTH> pack() const {
                 ap_uint<WIDTH> segment = 0;
-                helpers::packFrom<WIDTH, 0>(segment, stream, validBytesLastChunk, chunks, _reserved, payload);
+                helpers::packFrom<WIDTH, 0>(segment, packHeader(), payload);
                 return segment;
             }
 
@@ -259,6 +266,18 @@ namespace lsp {
                 "Payload width must be a multiple of the chunk size"
             );
         };
+
+        /** The packed header of a filler: a segment without payload that fills a single chunk left at
+        the end of a beat, where no data segment fits. The receiver skips it without an answer. */
+        inline ap_uint<lsp::constants::SEGMENT_HEADER_WIDTH> fillerHeader() {
+            // The payload width does not matter: only the header is packed
+            data_segment_t<lsp::constants::MAX_SEGMENT_PAYLOAD_WIDTH> filler;
+            filler.stream = lsp::constants::FILLER_STREAM_ID;
+            filler.validBytesLastChunk = 0;
+            filler.chunks = 0;
+            filler._reserved = 0;
+            return filler.packHeader();
+        }
 
 
         struct credit_record_t {
