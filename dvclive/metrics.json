@@ -1,0 +1,159 @@
+{
+    "status": "ok",
+    "estimate": {
+        "resources": {
+            "LUT": 9354.0,
+            "DSP": 0.0,
+            "BRAM_18K": 45.0,
+            "URAM": 0.0
+        },
+        "performance": {
+            "critical_path_cycles": 252,
+            "max_cycles": 64,
+            "max_cycles_node_name": "MVAU_hls_1",
+            "estimated_throughput_fps": 1562500.0,
+            "estimated_latency_ns": 2520.0
+        }
+    },
+    "hls_estimate": {
+        "resources": {
+            "LUT": 20827.0,
+            "FF": 1676.0,
+            "DSP": 0.0,
+            "DSP48E": 0.0,
+            "BRAM_18K": 0.0,
+            "URAM": 0.0
+        }
+    },
+    "empirical_estimate": {
+        "resources": {
+            "LUT": 7351.0,
+            "DSP": 0.0,
+            "BRAM_18K": 51.0,
+            "URAM": 0.0
+        },
+        "power": {
+            "power": 385.86221309908177
+        }
+    },
+    "synth": {
+        "resources": {
+            "LUT": 18353,
+            "FF": 21015,
+            "SRL": 1343,
+            "DSP": 0,
+            "BRAM_18K": 2,
+            "BRAM_36K": 19,
+            "URAM": 0
+        },
+        "timing": {
+            "WNS": 2.441,
+            "met": 1
+        }
+    },
+    "measurement": {
+        "power": {
+            "idle_experiment": {
+                "avg_0V85_power": 1942.5633333333335,
+                "avg_1V2_PL_power": 48.03333333333333,
+                "avg_total_power": 1990.5966666666666,
+                "min_0V85_power": 1942.5633333333335,
+                "min_1V2_PL_power": 48.03333333333333,
+                "min_total_power": 1990.5966666666666,
+                "max_0V85_power": 1942.5633333333335,
+                "max_1V2_PL_power": 48.03333333333333,
+                "max_total_power": 1990.5966666666666
+            },
+            "instrumentation_experiment": {
+                "avg_0V85_power": 2043.6505921052633,
+                "avg_1V2_PL_power": 48.03947368421051,
+                "avg_total_power": 2091.6900657894744,
+                "min_0V85_power": 2043.6505921052633,
+                "min_1V2_PL_power": 48.03947368421051,
+                "min_total_power": 2091.6900657894744,
+                "max_0V85_power": 2043.6505921052633,
+                "max_1V2_PL_power": 48.03947368421051,
+                "max_total_power": 2091.6900657894744
+            },
+            "throughput_experiment": {
+                "avg_0V85_power": 1918.125,
+                "avg_1V2_PL_power": 48.0,
+                "avg_total_power": 1966.125,
+                "min_0V85_power": 1918.125,
+                "min_1V2_PL_power": 48.0,
+                "min_total_power": 1966.125,
+                "max_0V85_power": 1918.125,
+                "max_1V2_PL_power": 48.0,
+                "max_total_power": 1966.125
+            },
+            "validate_experiment": {
+                "avg_0V85_power": 2080.8892499999997,
+                "avg_1V2_PL_power": 48.04,
+                "avg_total_power": 2128.92925,
+                "min_0V85_power": 2080.8892499999997,
+                "min_1V2_PL_power": 48.04,
+                "min_total_power": 2128.92925,
+                "max_0V85_power": 2080.8892499999997,
+                "max_1V2_PL_power": 48.04,
+                "max_total_power": 2128.92925
+            },
+            "avg_0V85_power": 2043.6505921052633,
+            "avg_1V2_PL_power": 48.03947368421051,
+            "avg_total_power": 2091.6900657894744,
+            "min_0V85_power": 2043.6505921052633,
+            "min_1V2_PL_power": 48.03947368421051,
+            "min_total_power": 2091.6900657894744,
+            "max_0V85_power": 2043.6505921052633,
+            "max_1V2_PL_power": 48.03947368421051,
+            "max_total_power": 2091.6900657894744,
+            "dyn_0V85_power": 101.08725877192978,
+            "dyn_1V2_PL_power": 0.006140350877181788,
+            "dyn_total_power": 101.0933991228078
+        },
+        "report_experiment_instrumentation": {
+            "latency_ms": 0.00902,
+            "min_pipeline_depth": 3.14,
+            "checksum": 1,
+            "interval_cycles": 70,
+            "min_latency_cycles": 220,
+            "frequency_mhz": 100,
+            "throughput_fps": 1428571,
+            "pipeline_depth": 12.89,
+            "error": false,
+            "latency_cycles": 902,
+            "min_latency_ms": 0.0022
+        },
+        "report_dma_validate": {
+            "top-1_accuracy_min": 91.86829268292684,
+            "num_mismatches_reproduced": 0,
+            "top-1_accuracy": 91.86829268292684,
+            "num_passes": 1,
+            "num_prediction_mismatches": 0,
+            "top-1_accuracy_max": 91.86829268292684
+        }
+    },
+    "time": {
+        "step_qonnx_to_finn": 0,
+        "step_tidy_up": 0,
+        "step_streamline": 1,
+        "step_convert_to_hw": 0,
+        "step_minimize_bit_width_initial": 0,
+        "step_create_dataflow_partition": 0,
+        "step_specialize_layers": 0,
+        "step_target_fps_parallelization": 0,
+        "step_apply_folding_config": 0,
+        "step_minimize_bit_width": 0,
+        "step_transpose_decomposition": 0,
+        "step_generate_estimate_reports": 1,
+        "step_assign_ddr_weight_offsets": 0,
+        "step_generate_hardware": 546,
+        "step_create_stitched_ip": 64,
+        "step_measure_rtlsim_performance": 0,
+        "step_out_of_context_synthesis": 0,
+        "step_prepare_synthesis": 0,
+        "step_synthesize_bitfile": 542,
+        "step_make_driver": 0,
+        "step_deployment_package": 0,
+        "total_build_time": 1154
+    }
+}
