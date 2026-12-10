@@ -1,0 +1,21 @@
+params:
+  dut: cybsec
+  synth_clk_period_ns: 10
+  auto_fifo_depths: true
+  auto_fifo_strategy: distributed_sim
+  fifo_cost_model: primitives
+  teg_milp_solver: gurobi
+  teg_milp_time_limit: 7200
+  teg_milp_max_constraints: 5000000
+  teg_milp_fallback_to_abstract_sim: false
+  generate_outputs:
+  - estimate_reports
+  - bitfile
+  - pynq_driver
+  - deployment_package
+  board: RFSoC2x2
+  shell_flow_type: vivado_zynq
+  validation_dataset: unswnb15
+  model_path: models/cybsec/unsw_nb15-mlp-w2a2.onnx
+metadata:
+  tool_version: '2024.2'
