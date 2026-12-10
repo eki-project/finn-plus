@@ -139,6 +139,38 @@ CASES = [
         RFSOC,
         "Thresholding_rtl",
     ),
+    # transformer-style node: 3 channels, BRAM trigger above every stage, URAM never
+    (
+        "thresholding",
+        {
+            **_THR,
+            "backend": "rtl",
+            "ch": 3,
+            "pe": 1,
+            "mem_mode": None,
+            "ram_style": None,
+            "depth_trigger_bram": 8192,
+            "depth_trigger_uram": 2**31,
+        },
+        RFSOC,
+        "Thresholding_rtl",
+    ),
+    # composite channel count with stage-relative triggers (CF = 3: stages 3, 6, 12, 24)
+    (
+        "thresholding",
+        {
+            **_THR,
+            "backend": "rtl",
+            "ch": 96,
+            "pe": 32,
+            "mem_mode": None,
+            "ram_style": None,
+            "depth_trigger_bram": 6,
+            "depth_trigger_uram": 24,
+        },
+        RFSOC,
+        "Thresholding_rtl",
+    ),
     ("swg", _SWG, RFSOC, "ConvolutionInputGenerator_rtl"),
     (
         "swg",
@@ -188,6 +220,19 @@ CASES = [
     (
         "pool",
         {**_POOL, "function": "QuantAvgPool", "idt": "UINT8", "odt": "UINT4"},
+        RFSOC,
+        "Pool_hls",
+    ),
+    # global pooling as pool_from_reduce infers it (ReduceSum -> AccPool, ReduceMean -> AvgPool)
+    (
+        "pool",
+        {**_POOL, "function": "AccPool", "idt": "UINT4", "k": [1, 64], "odim": [1, 1]},
+        RFSOC,
+        "Pool_hls",
+    ),
+    (
+        "pool",
+        {**_POOL, "function": "AvgPool", "idt": "INT8", "k": [7, 7], "odim": [1, 1]},
         RFSOC,
         "Pool_hls",
     ),
@@ -269,6 +314,13 @@ INVALID = [
     ("fifo", {**_FIFO, "depth": 1}),
     ("dwc", {**_DWC, "in_elems": 5}),  # does not divide ch
     ("pool", {**_POOL, "odt": "INT4"}),
+    ("pool", {**_POOL, "function": "AccPool", "odt": "INT8", "odim": [1, 1]}),  # derived odt
+    ("pool", {**_POOL, "function": "SumPool"}),
+    # 64 PEs x 18 bit window sums (INT8 over 1024 elements) = 1152 bit > shell limit
+    (
+        "pool",
+        {**_POOL, "function": "AccPool", "ch": 64, "pe": 64, "k": [1, 1024], "odim": [1, 1]},
+    ),
     ("fmpadding", {**_FMP, "padding": [0, 0, 0, 0]}),
     ("eltwise", {**_ELT, "pe": 3}),
     ("eltwise", {**_ELT, "backend": "rtl"}),
@@ -698,3 +750,84 @@ def test_da_mvau_model_and_missing_coverage():
     hls_model, _ = mvau.make_model({**_MVAU_DA, "backend": "hls"}, RFSOC)
     hls_node = hls_model.graph.node[0]
     assert uncovered_variant(hls_node, getHWCustomOp(hls_node)) is None
+
+
+def test_global_pool_output_datatypes_match_the_built_node():
+    """validate() predicts the output datatype the build derives (stream-width checks)."""
+    from qonnx.core.datatype import DataType
+
+    from finn.benchmarking.dut.pool import output_datatype
+
+    cls = MICROBENCH_DUTS["pool"]
+    for function, idt, k in [
+        ("AccPool", "UINT4", [1, 64]),
+        ("AccPool", "INT2", [3, 3]),
+        ("AvgPool", "INT8", [7, 7]),
+    ]:
+        params = {**_POOL, "function": function, "idt": idt, "k": k, "odim": [1, 1]}
+        assert cls.validate(params) is None
+        model, info = cls.make_model(params, RFSOC)
+        expected = output_datatype(function, DataType[idt], None, k[0] * k[1])
+        assert info["odt"] == expected.name
+
+
+def test_sampled_thresholding_triggers_and_channels():
+    """Stage-relative triggers are valid, cover every split point and the channel mixture
+    keeps the power-of-two range as the majority."""
+    from qonnx.core.datatype import DataType
+
+    from finn.benchmarking.dut.thresholding import COMPOSITE_CHANNELS
+    from finn.qor.features import thresholding_memory_bits
+
+    cls = MICROBENCH_DUTS["thresholding"]
+    rng = random.Random(0)
+    space = cls.param_space()
+    groups = {"pow2": 0, "composite": 0, "small": 0}
+    patterns = set()
+    n = 3000
+    for _ in range(n):
+        params = sample_params(space, rng)
+        ch = int(params["ch"])
+        if ch < 16:
+            groups["small"] += 1
+        elif ch in COMPOSITE_CHANNELS:
+            groups["composite"] += 1
+        else:
+            assert ch & (ch - 1) == 0
+            groups["pow2"] += 1
+        if params["backend"] != "rtl":
+            assert params["depth_trigger_bram"] == params["depth_trigger_uram"] == 0
+            continue
+        bram, uram = params["depth_trigger_bram"], params["depth_trigger_uram"]
+        assert not (bram and uram and uram < bram)
+        odt_bits = DataType[params["odt"]].bitwidth()
+        bits = thresholding_memory_bits("rtl", ch, int(params["pe"]), odt_bits, 8, bram, uram)
+        patterns.add(tuple(c for c, b in bits.items() if b))
+    assert abs(groups["pow2"] / n - 0.65) < 0.04
+    assert abs(groups["composite"] / n - 0.20) < 0.04
+    assert abs(groups["small"] / n - 0.15) < 0.04
+    # every single style and the three-way split occur
+    assert {
+        ("mem_bits_auto",),
+        ("mem_bits_distributed",),
+        ("mem_bits_block",),
+        ("mem_bits_ultra",),
+    } <= patterns
+    assert ("mem_bits_distributed", "mem_bits_block", "mem_bits_ultra") in patterns
+
+
+def test_sampled_pool_functions_and_global_windows():
+    cls = MICROBENCH_DUTS["pool"]
+    rng = random.Random(1)
+    space = cls.param_space()
+    seen = set()
+    for _ in range(400):
+        params = sample_params(space, rng)
+        seen.add(params["function"])
+        if params["function"] in ("AccPool", "AvgPool"):
+            k_h, k_w = params["k"]
+            assert params["odim"] == [1, 1] and params["odt"] is None
+            assert 2 <= k_h * k_w <= 1024 and (k_h == 1 or k_h == k_w)
+        else:
+            assert params["odim"] == [8, 8]
+    assert seen == {"MaxPool", "QuantAvgPool", "AccPool", "AvgPool"}

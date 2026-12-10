@@ -13,7 +13,10 @@ from finn.qor.features import (
     broadcast_kind,
     datatype_features,
     parse_datatype,
+    pool_window,
     spec_for_op_type,
+    thresholding_memory_bits,
+    thresholding_stage_style,
 )
 
 pytestmark = pytest.mark.qor
@@ -201,3 +204,56 @@ def test_op_types_unique():
         for op_type in spec.op_types:
             assert op_type not in seen, f"{op_type} claimed by {seen[op_type]} and {spec.name}"
             seen[op_type] = spec.name
+
+
+@pytest.mark.parametrize(
+    "depth,bram,uram,expected",
+    [
+        (64, 0, 0, "auto"),  # no trigger: Vivado decides
+        (64, 128, 0, "distributed"),  # below a set BRAM trigger: forced distributed
+        (128, 128, 0, "block"),
+        (512, 128, 512, "ultra"),  # URAM has priority
+        (256, 0, 512, "auto"),  # only URAM trigger, not reached
+        (512, 0, 512, "ultra"),
+    ],
+)
+def test_thresholding_stage_style_follows_the_rtl(depth, bram, uram, expected):
+    assert thresholding_stage_style(depth, bram, uram) == expected
+
+
+def test_thresholding_memory_bits():
+    # ch 64 / pe 8 -> CF 8, 4 stages of depth 8, 16, 32, 64, 8-bit thresholds, 8 PEs
+    bits = thresholding_memory_bits("rtl", 64, 8, 4, 8, 16, 64)
+    assert bits == {
+        "mem_bits_distributed": 8 * 8 * 8,
+        "mem_bits_block": 8 * (16 + 32) * 8,
+        "mem_bits_ultra": 8 * 64 * 8,
+        "mem_bits_auto": 0,
+    }
+    total = 8 * (8 + 16 + 32 + 64) * 8
+    for triggers in [(0, 0), (8, 0), (0, 8), (1 << 20, 1 << 31)]:
+        assert sum(thresholding_memory_bits("rtl", 64, 8, 4, 8, *triggers).values()) == total
+    # out-of-range triggers map onto the sampled outcome they are equivalent to: BRAM 8192 and
+    # URAM 2^31 on 3 channels = BRAM trigger above the deepest stage (CF * 2^M)
+    assert thresholding_memory_bits("rtl", 3, 1, 4, 8, 8192, 2**31) == thresholding_memory_bits(
+        "rtl", 3, 1, 4, 8, 3 * 2**4, 0
+    )
+    # multi-set nodes: SETS * 2^clog2(CF) entries per stage
+    assert thresholding_memory_bits("rtl", 3, 1, 1, 8, 0, 0, sets=2)["mem_bits_auto"] == 2 * 4 * 8
+    assert not any(thresholding_memory_bits("hls", 64, 8, 4, 8, 16, 64).values())
+
+
+def test_pool_window_feature():
+    df = pd.DataFrame({"k_h": [7, 1], "k_w": [7, 49]})
+    assert [pool_window(h, w) for h, w in zip(df["k_h"], df["k_w"])] == [49, 49]
+    row = {
+        "params.function": "AccPool",
+        "params.idt": "UINT4",
+        "dut_info.odt": "UINT10",
+        "params.ch": 64,
+        "params.pe": 4,
+        "params.k": [1, 64],
+        "dut_info.accum_bits": 10,
+    }
+    derived = SPECS["pool"].derive_db_columns(pd.DataFrame([row]))
+    assert derived["window"].iloc[0] == 64

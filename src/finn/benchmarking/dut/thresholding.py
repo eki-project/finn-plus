@@ -2,6 +2,8 @@
 
 import math
 import numpy as np
+import random
+from dataclasses import dataclass
 from onnx import TensorProto, helper
 from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
@@ -18,7 +20,16 @@ from finn.benchmarking.dut.microbench_base import (
     specialize_single_node,
     stream_width_ok,
 )
-from finn.benchmarking.param_space import Choice, Conditional, Divisor, Fixed, ParamSpace, Pow2Range
+from finn.benchmarking.param_space import (
+    Choice,
+    Conditional,
+    Divisor,
+    Fixed,
+    IntRange,
+    Mixture,
+    ParamSpace,
+    Pow2Range,
+)
 from finn.transformation.fpgadataflow.minimize_weight_bit_width import MinimizeWeightBitWidth
 from finn.util.basic import MAX_ALLOWED_AP_INT_W, is_versal
 
@@ -26,6 +37,58 @@ from finn.util.basic import MAX_ALLOWED_AP_INT_W, is_versal
 def _is_int_type(name: str) -> bool:
     """Whether the datatype name is an INT/UINT type."""
     return name.startswith(("INT", "UINT"))
+
+
+#: Channel counts f * 2^e (f = 3, 5, 7) from 17 to 1024: the composite counts of real networks
+#: (96, 192, 384, ...). Unlike arbitrary integers they keep power-of-two divisors, so the PE
+#: choice is not forced to 1.
+COMPOSITE_CHANNELS = sorted(
+    f * 2**e for f in (3, 5, 7) for e in range(11) if 16 < f * 2**e <= 1024
+)
+
+#: Channel dimension: the established power-of-two range keeps most of the draws, the rest
+#: covers composite counts and small (< 16) channel counts, which real models use (e.g. 3)
+CHANNELS = Mixture(
+    (
+        (0.65, Pow2Range(16, 1024)),
+        (0.20, Choice(COMPOSITE_CHANNELS)),
+        (0.15, IntRange(1, 15)),
+    )
+)
+
+
+@dataclass(frozen=True)
+class StageDepthTrigger:
+    """Depth trigger of the RTL backend, drawn relative to the stage memory depths.
+
+    The RTL only compares the trigger against the stage depths ``CF * 2^s`` (``CF = ch/pe``,
+    ``s < odt bits``), so absolute values mostly collapse onto the same outcome (every stage
+    on one side). Drawing the stage the trigger applies from, uniformly over all distinct
+    outcomes, covers every split point: BRAM: off, from stage 0..M-1, or above all stages
+    (M; forces every stage to distributed RAM); URAM: off or from a stage at or above the
+    BRAM one (a URAM trigger above all stages is the same as off). URAM stays off in half of
+    the draws: uniform over its outcomes, a single "off" among up to nine start stages would
+    put URAM into ~57 % of the RTL samples (absolute triggers: ~10 %). HLS: 0 (no triggers).
+    """
+
+    kind: str  # "bram" or "uram"
+    #: Probability that the URAM trigger is off
+    uram_off: float = 0.5
+
+    def sample(self, rng: random.Random, partial: dict) -> int:
+        """Draw the trigger; ``partial`` holds ch, pe, odt, backend (and the BRAM trigger)."""
+        if partial.get("backend") != "rtl":
+            return 0
+        cf = int(partial["ch"]) // int(partial["pe"])
+        stages = DataType[partial["odt"]].bitwidth()
+        if self.kind == "bram":
+            return rng.choice([0] + [cf * 2**s for s in range(stages + 1)])
+        bram = int(partial.get("depth_trigger_bram") or 0)
+        first = (bram // cf).bit_length() - 1 if bram else 0
+        starts = [cf * 2**s for s in range(first, stages)]
+        if not starts or rng.random() < self.uram_off:
+            return 0
+        return rng.choice(starts)
 
 
 class bench_thresholding(MicrobenchDUT):
@@ -112,7 +175,7 @@ class bench_thresholding(MicrobenchDUT):
             "odt": Choice(
                 ["UINT1", "UINT2", "INT2", "UINT3", "UINT4", "INT4", "UINT6", "UINT8", "INT8"]
             ),
-            "ch": Pow2Range(16, 1024),
+            "ch": CHANNELS,
             "pe": Divisor("ch", pow2=True, hi=64),
             "nhw": Fixed([1, 8, 8]),
             "mem_mode": Conditional(
@@ -122,12 +185,10 @@ class bench_thresholding(MicrobenchDUT):
             "ram_style": Conditional(
                 "backend", {"rtl": Fixed(None)}, Choice(["distributed", "block"])
             ),
-            "depth_trigger_bram": Conditional(
-                "backend", {"hls": Fixed(0)}, Choice([0, 32, 64, 128, 256, 512, 1024])
-            ),
-            "depth_trigger_uram": Conditional(
-                "backend", {"hls": Fixed(0)}, Choice([0, 0, 1024, 2048, 4096, 8192, 16384])
-            ),
+            # relative to the stage depths; the QoR features encode the selected RAM styles
+            # (finn.qor.features.thresholding_memory_bits), not the raw values
+            "depth_trigger_bram": StageDepthTrigger("bram"),
+            "depth_trigger_uram": StageDepthTrigger("uram"),
         }
 
     @classmethod

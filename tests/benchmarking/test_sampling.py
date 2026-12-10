@@ -9,7 +9,15 @@ import json
 import random
 import threading
 
-from finn.benchmarking.param_space import Choice, Conditional, Divisor, Fixed, Pow2Range
+from finn.benchmarking.param_space import (
+    Choice,
+    Conditional,
+    Divisor,
+    Fixed,
+    IntRange,
+    Mixture,
+    Pow2Range,
+)
 from finn.benchmarking.sampling import (
     build_space,
     dimension_from_config,
@@ -199,3 +207,19 @@ def test_publish_expanded_first_writer_wins(tmp_path):
     # the late caller gets the published expansion, not its own
     assert results["late"] == first
     assert json.loads((tmp_path / "bench_config_exp.json").read_text()) == first
+
+
+def test_mixture_weights_and_config_form():
+    mix = Mixture(((3.0, Choice(["a"])), (1.0, IntRange(1, 3))))
+    rng = random.Random(0)
+    draws = [mix.sample(rng, {}) for _ in range(4000)]
+    assert abs(draws.count("a") / len(draws) - 0.75) < 0.03
+    assert set(draws) == {"a", 1, 2, 3}
+    cfg = {
+        "type": "mixture",
+        "components": [
+            {"weight": 3, "dim": ["a"]},
+            {"weight": 1, "dim": {"type": "int", "lo": 1, "hi": 3}},
+        ],
+    }
+    assert dimension_from_config(cfg) == mix

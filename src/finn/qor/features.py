@@ -116,6 +116,87 @@ def broadcast_kind(rhs_shape: list, out_shape: list) -> str:
     return "other"
 
 
+#: Memory styles of the RTL thresholding stages (see :func:`thresholding_memory_bits`)
+THRESHOLD_MEM_STYLES = ("distributed", "block", "ultra", "auto")
+THRESHOLD_MEM_COLS = [f"mem_bits_{style}" for style in THRESHOLD_MEM_STYLES]
+
+
+def thresholding_stage_style(depth: int, depth_trigger_bram: int, depth_trigger_uram: int) -> str:
+    """RAM style of one threshold stage memory of ``depth`` entries, as the RTL picks it
+    (``RAM_STYLE`` in finn-rtllib/thresholding/hdl/thresholding.sv): URAM from the URAM
+    trigger on, BRAM from the BRAM trigger on, forced distributed below a set BRAM trigger
+    and left to Vivado ("auto") if neither trigger applies. A trigger of 0 is off."""
+    if depth_trigger_uram and depth >= depth_trigger_uram:
+        return "ultra"
+    if depth_trigger_bram and depth >= depth_trigger_bram:
+        return "block"
+    return "distributed" if depth_trigger_bram else "auto"
+
+
+def thresholding_memory_bits(
+    backend: str | None,
+    ch: int,
+    pe: int,
+    odt_bits: int,
+    tdt_bits: int,
+    depth_trigger_bram: int | None,
+    depth_trigger_uram: int | None,
+    sets: int = 1,
+) -> dict[str, int]:
+    """Threshold memory bits per RAM style of a Thresholding node (``mem_bits_<style>``).
+
+    The depth triggers of the RTL backend only matter through the style they select for each
+    of the ``odt_bits`` stage memories (depth ``CF * 2^stage``, ``CF = ch / pe``, times the
+    number of threshold sets for multi-set nodes; width ``tdt_bits``; one memory per PE).
+    Encoding this outcome instead of the raw trigger values maps triggers far outside the
+    sampled range (e.g. 2^31 as "never URAM") onto the equivalent sampled hardware. HLS
+    nodes have no triggers (ram_style/mem_mode describe their memories): all zero.
+    """
+    bits = dict.fromkeys(THRESHOLD_MEM_COLS, 0)
+    if backend != "rtl":
+        return bits
+    bram, uram = int(depth_trigger_bram or 0), int(depth_trigger_uram or 0)
+    cf = int(ch) // int(pe)
+    base = sets * 2 ** max(cf - 1, 0).bit_length() if sets > 1 else cf
+    for stage in range(int(odt_bits)):
+        depth = base * 2**stage
+        style = thresholding_stage_style(depth, bram, uram)
+        bits[f"mem_bits_{style}"] += int(pe) * depth * int(tdt_bits)
+    return bits
+
+
+def _thresholding_memory_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Add :data:`THRESHOLD_MEM_COLS` to the thresholding database (see THRESHOLDING_SPEC)."""
+    rows = [
+        thresholding_memory_bits(
+            r["params.backend"],
+            r["params.ch"],
+            r["params.pe"],
+            r["odt_bitwidth"],
+            r["tdt_bitwidth"],
+            None if pd.isna(r.get("params.depth_trigger_bram")) else r["params.depth_trigger_bram"],
+            None if pd.isna(r.get("params.depth_trigger_uram")) else r["params.depth_trigger_uram"],
+        )
+        for _, r in df.iterrows()
+    ]
+    for col in THRESHOLD_MEM_COLS:
+        df[col] = [row[col] for row in rows]
+    return df
+
+
+def pool_window(k_h: int, k_w: int) -> int:
+    """Return the number of pooling window elements.
+
+    Pool_hls only sees ``K = k_h * k_w``, so a 1x49 and a 7x7 window are the same circuit."""
+    return int(k_h) * int(k_w)
+
+
+def _pool_window_column(df: pd.DataFrame) -> pd.DataFrame:
+    """Add the ``window`` column to the pool database (see POOL_SPEC)."""
+    df["window"] = [pool_window(h, w) for h, w in zip(df["k_h"], df["k_w"], strict=True)]
+    return df
+
+
 def _deriver(
     datatype_cols: dict[str, str] | None = None,
     split_cols: dict[str, list[str]] | None = None,
@@ -273,12 +354,12 @@ THRESHOLDING_SPEC = OperatorFeatureSpec(
         # HLS only (None for RTL)
         "params.mem_mode",
         "params.ram_style",
-        # RTL only (0 for HLS)
-        "params.depth_trigger_bram",
-        "params.depth_trigger_uram",
+        # RTL only (0 for HLS): threshold memory bits per RAM style the depth triggers select
+        *THRESHOLD_MEM_COLS,
     ],
     derive_db_columns=_deriver(
-        datatype_cols={"idt": "params.idt", "odt": "params.odt", "tdt": "dut_info.tdt"}
+        datatype_cols={"idt": "params.idt", "odt": "params.odt", "tdt": "dut_info.tdt"},
+        extra=_thresholding_memory_columns,
     ),
     irrelevant_param_cols=["params.nhw"],
     dut_info_keys=["pe", "num_steps", "tdt", "tmem"],
@@ -392,13 +473,14 @@ POOL_SPEC = OperatorFeatureSpec(
         "odt_bitwidth",
         "params.ch",
         "params.pe",
-        "k_h",
-        "k_w",
+        # window elements k_h * k_w (the HLS code only sees their product)
+        "window",
         "dut_info.accum_bits",
     ],
     derive_db_columns=_deriver(
         datatype_cols={"idt": "params.idt", "odt": "dut_info.odt"},
         split_cols={"params.k": ["k_h", "k_w"]},
+        extra=_pool_window_column,
     ),
     # output image size is only the loop bound
     irrelevant_param_cols=["params.odim"],

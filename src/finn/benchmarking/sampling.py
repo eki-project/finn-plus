@@ -41,6 +41,7 @@ from finn.benchmarking.param_space import (
     Fixed,
     FloatRange,
     IntRange,
+    Mixture,
     ParamSpace,
     Pow2Range,
     sample_params,
@@ -83,7 +84,8 @@ class SampleStats:
 
 def dimension_from_config(cfg: Any) -> Dimension:
     """Build a dimension from its config form: a list (uniform choice), a scalar (fixed) or
-    a dict ``{type: choice|pow2|int|float, ...}``."""
+    a dict ``{type: choice|pow2|int|float|fixed|mixture, ...}``; a mixture lists
+    ``components: [{weight: w, dim: <dimension config>}, ...]``."""
     if isinstance(cfg, dict) and "type" in cfg:
         kind = cfg["type"]
         if kind == "choice":
@@ -100,6 +102,13 @@ def dimension_from_config(cfg: Any) -> Dimension:
             )
         if kind == "fixed":
             return Fixed(cfg["value"])
+        if kind == "mixture":
+            return Mixture(
+                tuple(
+                    (float(c.get("weight", 1.0)), dimension_from_config(c["dim"]))
+                    for c in cfg["components"]
+                )
+            )
         raise ValueError(f"unknown dimension type {kind!r}")
     if isinstance(cfg, list):
         return Choice(list(cfg))

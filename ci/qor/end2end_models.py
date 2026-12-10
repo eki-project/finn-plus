@@ -245,18 +245,25 @@ def predict_nodes(nodes: pd.DataFrame, model_sets: dict[str, ModelSetLike]) -> p
     for name, models in model_sets.items():
         for key in targets:
             nodes[f"{name}.{key}"] = np.nan
+        # numeric features outside any of the set's training ranges (QoREstimator.out_of_range)
+        nodes[f"{name}.extrapolated"] = ""
         for idx, row in nodes.iterrows():
             if not row["operator"] or not isinstance(row["features"], dict):
                 continue
             features = pd.DataFrame([row["features"]])
+            outside: set[str] = set()
             for key, target in targets.items():
                 est = models.get(row["op_type"], target)
                 if est is None or not est.covers(features):
                     continue
+                out_of_range = getattr(est, "out_of_range", None)  # model sets are duck-typed
+                if out_of_range is not None:
+                    outside.update(out_of_range(features))
                 try:
                     nodes.loc[idx, f"{name}.{key}"] = float(est.predict(features))
                 except Exception as e:  # report the node, keep evaluating
                     logger.warning("%s: %s/%s on %s: %s", name, row["op_type"], key, row["node"], e)
+            nodes.loc[idx, f"{name}.extrapolated"] = ",".join(sorted(outside))
     return nodes
 
 
@@ -416,6 +423,14 @@ def main() -> int:
                 "dir": path,
                 "models": int((provenance["set"] == name).sum()) if not provenance.empty else 0,
                 "nodes_with_lut_prediction": coverage[name],
+                # nodes per operator with numeric features outside the training range
+                "extrapolated_nodes": {
+                    str(op): int(n)
+                    for op, n in nodes[nodes[f"{name}.extrapolated"] != ""]
+                    .groupby("operator")
+                    .size()
+                    .items()
+                },
             }
             for name, path in spec.items()
         },

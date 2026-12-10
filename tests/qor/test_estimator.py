@@ -111,9 +111,17 @@ def test_fit_predict_save_load_and_covers(tmp_path):
     unseen["params.ram_style"] = "ultra"
     assert not est.covers(unseen)
 
+    # numeric features outside the fitted range are reported, not refused
+    assert est.out_of_range(row) == []
+    wide = row.copy()
+    wide["params.mw"] = df["params.mw"].max() * 2
+    assert est.out_of_range(wide) == ["params.mw"]
+    assert est.covers(wide)
+
     est.save(str(tmp_path))
     loaded = QoREstimator.load(str(tmp_path), "mvau", RESOURCE_TARGETS["LUT"])
     assert loaded.predict(row) == pred
+    assert loaded.out_of_range(wide) == ["params.mw"]
     assert QoREstimator.available_models(str(tmp_path)) == [("mvau", RESOURCE_TARGETS["LUT"])]
     assert loaded.covers(row) and not loaded.covers(unseen)
 

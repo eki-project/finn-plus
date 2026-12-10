@@ -344,6 +344,23 @@ class QoREstimator:
                 return False
         return True
 
+    def out_of_range(self, features: pd.DataFrame) -> list[str]:
+        """Numeric feature columns of ``features`` outside the range seen at fit time (recorded
+        in the metadata). The model still predicts there, but extrapolates: trees continue the
+        nearest leaf, others whatever their form implies. Empty for models fitted before the
+        ranges were recorded."""
+        ranges = self.metadata.get("numeric_ranges") or {}
+        outside = []
+        for col, (lo, hi) in ranges.items():
+            if col not in features.columns:
+                continue
+            value = features[col].iloc[0]
+            if value is None or pd.isna(value):
+                continue
+            if float(value) < lo or float(value) > hi:
+                outside.append(col)
+        return outside
+
     def _fit_metadata(self, df: pd.DataFrame) -> dict[str, Any]:
         """Describe the fitted pipeline and its training data for the JSON sidecar."""
         if self.pipeline is None:
@@ -369,6 +386,14 @@ class QoREstimator:
             "categories": {
                 c: sorted({"None" if pd.isna(v) else str(v) for v in df[c].tolist()})
                 for c in categorical
+            },
+            # observed [min, max] per numeric feature column, see out_of_range()
+            "numeric_ranges": {
+                c: [float(df[c].min()), float(df[c].max())]
+                for c in self.feature_cols
+                if c not in categorical
+                and pd.api.types.is_numeric_dtype(df[c])
+                and df[c].notna().any()
             },
             "regressor": type(regressor).__name__,
             "regressor_params": _jsonable(regressor.get_params()),

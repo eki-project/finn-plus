@@ -165,6 +165,23 @@ class Fixed:
         return self.value
 
 
+@dataclass(frozen=True)
+class Mixture:
+    """Draw a component with the given (unnormalized) weight, then a value from it.
+
+    Extends a dimension's range without giving up its established distribution: e.g. 65 %
+    of the draws from the old range, 35 % from new regions. The components should not
+    overlap, otherwise shared values get the summed probability."""
+
+    components: tuple[tuple[float, Dimension], ...]
+
+    def sample(self, rng: random.Random, partial: dict) -> Any:
+        """Draw a value of this dimension; ``partial`` holds the already sampled parameters."""
+        weights = [w for w, _ in self.components]
+        dim = rng.choices([d for _, d in self.components], weights=weights, k=1)[0]
+        return dim.sample(rng, partial)
+
+
 #: Parameter name -> dimension, in sampling order (conditional dimensions after their deps)
 ParamSpace = dict[str, Dimension]
 

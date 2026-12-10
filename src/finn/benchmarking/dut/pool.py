@@ -1,5 +1,7 @@
-"""Pool (HLS) microbenchmark DUT: MaxPool and QuantAvgPool."""
+"""Pool (HLS) microbenchmark DUT: MaxPool, QuantAvgPool and the global AccPool/AvgPool."""
 
+import random
+from dataclasses import dataclass
 from onnx import TensorProto, helper
 from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
@@ -14,7 +16,15 @@ from finn.benchmarking.dut.microbench_base import (
     output_words_ok,
     stream_width_ok,
 )
-from finn.benchmarking.param_space import Choice, Conditional, Divisor, Fixed, ParamSpace, Pow2Range
+from finn.benchmarking.param_space import (
+    Choice,
+    Conditional,
+    Divisor,
+    Fixed,
+    IntRange,
+    ParamSpace,
+    Pow2Range,
+)
 from finn.transformation.fpgadataflow.minimize_accumulator_width import MinimizeAccumulatorWidth
 
 
@@ -28,6 +38,46 @@ def quant_avg_pool_accum_bits(ibits: int, k: int) -> int:
     return int((2**ibits - 1) * k * k).bit_length()
 
 
+#: Functions with a sliding window (from MaxPool/AveragePool layers)
+WINDOW_FUNCTIONS = ("MaxPool", "QuantAvgPool")
+#: Functions FINN infers from ReduceSum/ReduceMean (pool_from_reduce): global pooling
+GLOBAL_FUNCTIONS = ("AccPool", "AvgPool")
+FUNCTIONS = WINDOW_FUNCTIONS + GLOBAL_FUNCTIONS
+
+
+def accumulator_datatype(idt: DataType, window: int) -> DataType:
+    """Accumulator datatype of a window sum (as ``Pool._get_accumulator_datatype``)."""
+    minimum, maximum = window * idt.min(), window * idt.max()
+    if abs(minimum) > abs(maximum):
+        return DataType.get_smallest_possible(minimum)
+    return DataType.get_smallest_possible(maximum)
+
+
+def output_datatype(function: str, idt: DataType, odt_name: str | None, window: int) -> DataType:
+    """Output datatype the built node gets: the window sum for AccPool, the input datatype for
+    MaxPool and AvgPool, the configured ``odt`` for QuantAvgPool."""
+    if function == "AccPool":
+        return accumulator_datatype(idt, window)
+    if function == "QuantAvgPool":
+        return DataType[odt_name]
+    return idt
+
+
+@dataclass(frozen=True)
+class GlobalWindow:
+    """Pooling window of a global AccPool/AvgPool: log-uniform over 2..1024 elements, half as
+    1D ``[1, L]`` (e.g. 1x64 over a sequence), half square ``[n, n]`` (e.g. 7x7 over an image).
+    The circuit only depends on the number of elements (``K`` of the HLS code), the shapes
+    keep the recorded parameters realistic."""
+
+    def sample(self, rng: random.Random, partial: dict) -> list[int]:
+        """Draw a ``[kh, kw]`` window."""
+        if rng.random() < 0.5:
+            return [1, IntRange(2, 1024, log=True).sample(rng, partial)]
+        n = IntRange(2, 32, log=True).sample(rng, partial)
+        return [n, n]
+
+
 class bench_pool(MicrobenchDUT):
     """Microbenchmark DUT of the pooling (Pool HLS)
     operator; parameters in ``PARAMS``.
@@ -36,9 +86,10 @@ class bench_pool(MicrobenchDUT):
     NAME = "pool"
     OP_TYPES = ("Pool_hls",)
     PARAMS: ClassVar[dict[str, str]] = {
-        "function": "MaxPool or QuantAvgPool",
+        "function": "MaxPool, QuantAvgPool, AccPool or AvgPool",
         "idt": "input datatype (integer)",
-        "odt": "QuantAvgPool only: output datatype (None for MaxPool, which keeps idt)",
+        "odt": "QuantAvgPool only: output datatype (None otherwise: MaxPool and AvgPool keep "
+        "idt, AccPool outputs the window sum)",
         "ch": "channels",
         "pe": "channel parallelism (must divide ch)",
         "k": "kernel size [kh, kw] (square for QuantAvgPool)",
@@ -49,8 +100,8 @@ class bench_pool(MicrobenchDUT):
     def validate(params: dict) -> str | None:
         """Reason why ``params`` cannot be built, or None if the configuration is valid."""
         function = params.get("function")
-        if function not in ("MaxPool", "QuantAvgPool"):
-            return "function must be MaxPool or QuantAvgPool"
+        if function not in FUNCTIONS:
+            return f"function must be one of {', '.join(FUNCTIONS)}"
         if not _is_int_type(params["idt"]):
             return "idt must be an INT/UINT datatype"
         idt = DataType[params["idt"]]
@@ -60,11 +111,11 @@ class bench_pool(MicrobenchDUT):
             return "pe must divide ch"
         if min(k_h, k_w) < 1:
             return "kernel must be >= 1"
-        if function == "MaxPool":
-            reason = check_foreign(params, ["odt"], "MaxPool keeps the input datatype")
+        if function != "QuantAvgPool":
+            reason = check_foreign(params, ["odt"], f"{function} derives its output datatype")
             if reason:
                 return reason
-            odt = idt
+            odt = output_datatype(function, idt, None, k_h * k_w)
         else:
             odt_name = params.get("odt")
             if odt_name is None or not _is_int_type(odt_name):
@@ -89,15 +140,24 @@ class bench_pool(MicrobenchDUT):
     def param_space(cls) -> ParamSpace:
         """Return the sampling dimensions of this DUT (see ``finn.benchmarking.param_space``)."""
         return {
-            "function": Choice(["MaxPool", "QuantAvgPool"]),
+            "function": Choice(list(FUNCTIONS)),
             "idt": Choice(["UINT2", "INT2", "UINT4", "INT4", "UINT8", "INT8"]),
             "odt": Conditional(
-                "function", {"MaxPool": Fixed(None)}, Choice(["UINT2", "INT2", "UINT4", "INT4"])
+                "function",
+                {"QuantAvgPool": Choice(["UINT2", "INT2", "UINT4", "INT4"])},
+                Fixed(None),
             ),
             "ch": Pow2Range(16, 1024),
             "pe": Divisor("ch", pow2=True, hi=64),
-            "k": Choice([[2, 2], [2, 2], [3, 3], [7, 7]]),
-            "odim": Fixed([8, 8]),
+            "k": Conditional(
+                "function",
+                {f: GlobalWindow() for f in GLOBAL_FUNCTIONS},
+                Choice([[2, 2], [2, 2], [3, 3], [7, 7]]),
+            ),
+            # global pooling reduces the whole input to one output pixel
+            "odim": Conditional(
+                "function", {f: Fixed([1, 1]) for f in GLOBAL_FUNCTIONS}, Fixed([8, 8])
+            ),
         }
 
     @classmethod
@@ -105,13 +165,16 @@ class bench_pool(MicrobenchDUT):
         """Build the single-node model for ``params`` and return it with its dut_info."""
         function = params["function"]
         idt = DataType[params["idt"]]
-        odt = idt if function == "MaxPool" else DataType[params["odt"]]
         ch, pe = int(params["ch"]), int(params["pe"])
         k_h, k_w = (int(x) for x in params["k"])
         odim_h, odim_w = (int(x) for x in params["odim"])
+        odt = output_datatype(function, idt, params.get("odt"), k_h * k_w)
         if function == "QuantAvgPool":
             accum_bits = quant_avg_pool_accum_bits(idt.bitwidth(), k_h)
             size = max(accum_bits - odt.bitwidth(), 0)
+        elif function in GLOBAL_FUNCTIONS:
+            # as pool_from_reduce sets it (MinimizeAccumulatorWidth below recomputes it)
+            accum_bits, size = accumulator_datatype(idt, k_h * k_w).bitwidth(), 0
         else:
             accum_bits, size = 0, 0
 

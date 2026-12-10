@@ -24,7 +24,9 @@ variables:
   # that reference classes of finn.qor, so code that predates a class cannot load them. Bump
   # this whenever newly stored models would be unloadable by older checkouts, which keep
   # using their own directory (models without a subdirectory belong to the first version).
-  QOR_MODEL_SUBDIR: "v2"
+  # v3: thresholding (RAM-style memory bits instead of raw depth triggers) and pool (window
+  # instead of k_h/k_w) changed their feature columns; v2 checkouts would fail on v3 models.
+  QOR_MODEL_SUBDIR: "v3"
   # Set (to the number in the CI_<id> exchange directory of an earlier bench child pipeline)
   # to re-run only Result Collection and the QoR jobs on that directory: no builds, no
   # measurements. Lets a fixed collector process 20 h of builds without repeating them.

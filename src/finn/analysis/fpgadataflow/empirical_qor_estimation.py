@@ -29,7 +29,9 @@ from finn.qor.features import (
     SPECS,
     broadcast_kind,
     datatype_features,
+    pool_window,
     spec_for_op_type,
+    thresholding_memory_bits,
 )
 from finn.qor.model_set import QoRModelSet
 from finn.util.basic import getHWCustomOp
@@ -143,18 +145,34 @@ def _thresholding_features(
     model: ModelWrapper, node: NodeProto, inst: HWCustomOp  # noqa: ARG001 (uniform signature)
 ) -> dict:
     """Feature row of a Thresholding node (see ``THRESHOLDING_SPEC``)."""
-    hls = backend_of(node) == "hls"
+    backend = backend_of(node)
+    hls = backend == "hls"
+    odt_bits = _dt(inst, "outputDataType").bitwidth()
+    tdt_bits = _dt(inst, "weightDataType").bitwidth()
+    # threshold sets of multi-set (MLO / multi-DNN) RTL nodes deepen every stage memory
+    # ($SETS$ in ThresholdingRTL.prepare_codegen_rtl_values: mlo_max_iter, else bodies, else 1)
+    sets = 1
+    if not hls:
+        sets = int(inst.get_nodeattr("mlo_max_iter") or inst.get_nodeattr("bodies") or 1)
     return {
-        "params.backend": backend_of(node),
+        "params.backend": backend,
         **datatype_features("idt", inst.get_nodeattr("inputDataType")),
         **datatype_features("odt", inst.get_nodeattr("outputDataType")),
         "params.ch": inst.get_nodeattr("NumChannels"),
         "params.pe": inst.get_nodeattr("PE"),
-        "tdt_bitwidth": _dt(inst, "weightDataType").bitwidth(),
+        "tdt_bitwidth": tdt_bits,
         "params.mem_mode": inst.get_nodeattr("mem_mode") if hls else None,
         "params.ram_style": inst.get_nodeattr("ram_style") if hls else None,
-        "params.depth_trigger_bram": 0 if hls else inst.get_nodeattr("depth_trigger_bram"),
-        "params.depth_trigger_uram": 0 if hls else inst.get_nodeattr("depth_trigger_uram"),
+        **thresholding_memory_bits(
+            backend,
+            inst.get_nodeattr("NumChannels"),
+            inst.get_nodeattr("PE"),
+            odt_bits,
+            tdt_bits,
+            None if hls else inst.get_nodeattr("depth_trigger_bram"),
+            None if hls else inst.get_nodeattr("depth_trigger_uram"),
+            sets,
+        ),
     }
 
 
@@ -261,8 +279,7 @@ def _pool_features(
         "odt_bitwidth": _dt(inst, "OutputDataType").bitwidth(),
         "params.ch": inst.get_nodeattr("Channels"),
         "params.pe": inst.get_nodeattr("PE"),
-        "k_h": k_h,
-        "k_w": k_w,
+        "window": pool_window(k_h, k_w),
         "dut_info.accum_bits": inst.get_nodeattr("AccumBits"),
     }
 
@@ -401,6 +418,14 @@ def empirical_res_estimation(
                     res,
                 )
                 continue
+            outside = est.out_of_range(features)
+            if outside:
+                logger.info(
+                    "%s: %s features outside the training range (%s), the model extrapolates",
+                    node.name,
+                    res,
+                    ", ".join(outside),
+                )
             result[res] = est.predict(features)
         res_dict[node.name] = result
     return res_dict
