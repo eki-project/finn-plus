@@ -62,11 +62,15 @@ class SpaceConfig:
 
     The defaults describe small CIFAR-10 classifiers. Weights are relative (they need not sum
     to one); a weight of zero removes a production. Choice lists are sampled uniformly.
+
+    An ``input_shape`` of height 1 (``(C, 1, L)``) makes the space one-dimensional: kernels,
+    strides and pooling windows are the same scalar genes but only extend along the width.
     """
 
     #: Name of the task (dataset) the space is built for, see ``finn.nas.tasks``.
     task: str = "cifar10"
-    #: ``(C, H, W)`` of the network input and the number of output logits.
+    #: ``(C, H, W)`` of the network input (``(C, 1, L)`` for sequences) and the number of
+    #: output logits.
     input_shape: tuple[int, int, int] = (3, 32, 32)
     num_classes: int = 10
 

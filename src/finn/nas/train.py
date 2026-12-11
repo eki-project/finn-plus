@@ -65,6 +65,12 @@ class TrainResult:
     #: The loss became non-finite; training was stopped.
     diverged: bool = False
     error: str | None = None
+    #: Dataset-specific metrics of the final network. For a dataset with sample groups
+    #: (``ImageDataset.val_group``, key ``k``): ``val_acc_by_<k>`` maps every group name to its
+    #: validation accuracy and ``val_acc_<k>_<name>`` repeats the one of the last group, e.g.
+    #: ``val_acc_by_snr_db`` and ``val_acc_snr_db_30`` for RadioML; likewise ``test_acc_...``
+    #: when the test split is evaluated. Empty otherwise.
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dictionary."""
@@ -116,6 +122,62 @@ def accuracy(
     finally:
         model.train(was_training)
     return correct / max(1, images.shape[0])
+
+
+@torch.no_grad()
+def accuracy_by_group(
+    model: torch.nn.Module,
+    images: torch.Tensor,
+    labels: torch.Tensor,
+    groups: torch.Tensor,
+    num_groups: int,
+    batch_size: int = 1000,
+    input_fn: Callable[[torch.Tensor], torch.Tensor] = to_input,
+) -> list[float]:
+    """Top-1 accuracy of ``model`` (put into eval mode) per group of stored samples.
+
+    ``groups`` holds the group index of every sample; a group without samples reports NaN.
+    """
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    correct = torch.zeros(num_groups, dtype=torch.float64, device=device)
+    total = torch.zeros_like(correct)
+    try:
+        for start in range(0, images.shape[0], batch_size):
+            x = input_fn(images[start : start + batch_size].to(device))
+            y = labels[start : start + batch_size].to(device)
+            group = groups[start : start + batch_size].to(device)
+            hits = (model(x).argmax(dim=1) == y).to(correct.dtype)
+            correct.index_add_(0, group, hits)
+            total.index_add_(0, group, torch.ones_like(hits))
+    finally:
+        model.train(was_training)
+    return (correct / total).tolist()
+
+
+def _group_metrics(
+    model: torch.nn.Module, dataset: ImageDataset, split: str, batch_size: int
+) -> dict[str, Any]:
+    """Return the per-group accuracy entries of ``TrainResult.extra`` for ``split`` (``"val"``
+    or ``"test"``); empty for a dataset without groups."""
+    groups = getattr(dataset, f"{split}_group")
+    if groups is None or not dataset.group_names:
+        return {}
+    names, key = dataset.group_names, dataset.group_key
+    values = accuracy_by_group(
+        model,
+        getattr(dataset, f"{split}_x"),
+        getattr(dataset, f"{split}_y"),
+        groups,
+        len(names),
+        batch_size,
+        dataset.to_input,
+    )
+    return {
+        f"{split}_acc_by_{key}": dict(zip(names, values, strict=True)),
+        f"{split}_acc_{key}_{names[-1]}": values[-1],
+    }
 
 
 def train(
@@ -197,10 +259,12 @@ def train(
         if result.val_acc:
             result.final_val_acc = result.val_acc[-1]
             result.best_val_acc = max(result.val_acc)
+            result.extra.update(_group_metrics(model, dataset, "val", cfg.eval_batch_size))
         if eval_test and not result.diverged:
             result.test_acc = accuracy(
                 model, dataset.test_x, dataset.test_y, cfg.eval_batch_size, dataset.to_input
             )
+            result.extra.update(_group_metrics(model, dataset, "test", cfg.eval_batch_size))
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:

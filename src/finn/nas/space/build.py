@@ -1,5 +1,10 @@
 """Genotype -> Brevitas network. The only module of this package that imports torch.
 
+All layers are 2-D. A one-dimensional network (input ``(C, 1, L)``, see
+:func:`finn.nas.space.shapes.is_one_d`) is built from the same layers with windows of height 1
+(``QuantConv2d`` with a ``(1, k)`` kernel, ``(1, k)`` pooling), which is the form FINN's 1-D
+sliding-window, padding and pooling operators consume without any additional build step.
+
 Multi-bit weights and activations use Brevitas' default quantizers (per-tensor floating-point
 scales from weight statistics resp. from runtime activation statistics that training learns),
 so a candidate is quantized the way a hand-written Brevitas model is. One bit stays bipolar with
@@ -44,6 +49,7 @@ from finn.nas.space.shapes import (
     infer_shapes,
     is_image,
     same_padding,
+    window_2d,
 )
 
 if TYPE_CHECKING:
@@ -220,15 +226,29 @@ def _weight_quant(bits: int) -> dict[str, object]:
     return {"weight_quant": Int8WeightPerTensorFloat, "weight_bit_width": bits}
 
 
-def _conv(node: Node, shape: Shape) -> nn.Module:
-    """Build a quantized convolution; input channels follow from the current shape."""
+def _window(value: int, one_d: bool, neutral: int = 1) -> int | tuple[int, int]:
+    """Return the window argument of a 2-D layer for the scalar gene ``value``.
+
+    One-dimensional networks get the anisotropic pair ``(neutral, value)``, i.e. a window along
+    the width only; 2-D networks keep the scalar (a square window).
+    """
+    return window_2d(value, one_d, neutral) if one_d else value
+
+
+def _conv(node: Node, shape: Shape, one_d: bool = False) -> nn.Module:
+    """Build a quantized convolution; input channels follow from the current shape.
+
+    A one-dimensional network gets a ``(1, k)`` kernel on its ``(C, 1, L)`` feature map, which
+    FINN maps with its 1-D sliding-window generator.
+    """
     channels = shape[0]
+    pad = same_padding(node["kernel"]) if node["padding"] == "same" else 0
     return QuantConv2d(
         in_channels=channels,
         out_channels=channels if node["depthwise"] else node["out_channels"],
-        kernel_size=node["kernel"],
-        stride=node["stride"],
-        padding=same_padding(node["kernel"]) if node["padding"] == "same" else 0,
+        kernel_size=_window(node["kernel"], one_d),
+        stride=_window(node["stride"], one_d),
+        padding=_window(pad, one_d, 0),
         groups=channels if node["depthwise"] else 1,
         bias=False,
         **_weight_quant(node["weight_bits"]),
@@ -241,23 +261,26 @@ def _linear(in_features: int, out_features: int, bits: int) -> nn.Module:
 
 
 def _terminal(
-    node: Node, shape: Shape, fmt: IntFormat | None
+    node: Node, shape: Shape, fmt: IntFormat | None, one_d: bool
 ) -> tuple[nn.Module, IntFormat | None]:
-    """Build the module of a terminal applied to ``shape``; also return its output format."""
+    """Build the module of a terminal applied to ``shape``; also return its output format.
+
+    ``one_d``: the network is one-dimensional, windows only extend along the width.
+    """
     kind = node["kind"]
     if kind == "quant_act":
         return quant_activation(node["bits"])
     if kind == "identity":
         return nn.Identity(), fmt
     if kind == "maxpool":
-        return nn.MaxPool2d(node["kernel"], node["stride"]), fmt
+        return nn.MaxPool2d(_window(node["kernel"], one_d), _window(node["stride"], one_d)), fmt
     if kind == "avgpool":
         if fmt is None:
-            return nn.AvgPool2d(node["kernel"]), None
-        pool = TruncAvgPool(node["kernel"], fmt)
+            return nn.AvgPool2d(_window(node["kernel"], one_d)), None
+        pool = TruncAvgPool(_window(node["kernel"], one_d), fmt)
         return pool, pool.out_format
     if kind == "conv":
-        return _conv(node, shape), None
+        return _conv(node, shape, one_d), None
     if kind == "linear":
         return _linear(shape[0], node["out_features"], node["weight_bits"]), None
     if kind == "relu_float":
@@ -295,7 +318,7 @@ class Branching(nn.Module):
 
 
 def _module(
-    node: Node, shape: Shape, fmt: IntFormat | None, nonneg: bool
+    node: Node, shape: Shape, fmt: IntFormat | None, nonneg: bool, one_d: bool
 ) -> tuple[nn.Module, Shape, IntFormat | None, bool]:
     """Build the module of a body node; return it with its output shape, integer format and
     whether its output is known to be non-negative."""
@@ -303,18 +326,18 @@ def _module(
     if kind == "sequential":
         layers = []
         for child in node["children"]:
-            layer, shape, fmt, nonneg = _module(child, shape, fmt, nonneg)
+            layer, shape, fmt, nonneg = _module(child, shape, fmt, nonneg, one_d)
             layers.append(layer)
         return nn.Sequential(*layers), shape, fmt, nonneg
     if kind == "branching":
-        built = [_module(child, shape, fmt, nonneg) for child in node["children"]]
+        built = [_module(child, shape, fmt, nonneg, one_d) for child in node["children"]]
         out_shape = aggregate(node["agg"], [branch_out for _, branch_out, _, _ in built])
         all_nonneg = all(branch_nonneg for _, _, _, branch_nonneg in built)
         module = Branching([m for m, _, _, _ in built], node["agg"], node["join_bits"], all_nonneg)
         return module, out_shape, None, all_nonneg
-    module, out_fmt = _terminal(node, shape, fmt)
+    module, out_fmt = _terminal(node, shape, fmt, one_d)
     out_nonneg = _terminal_nonneg(kind, node.get("bits"), nonneg)
-    return module, apply_terminal(node, shape)[0], out_fmt, out_nonneg
+    return module, apply_terminal(node, shape, one_d)[0], out_fmt, out_nonneg
 
 
 class GenotypeNet(nn.Module):
@@ -326,7 +349,9 @@ class GenotypeNet(nn.Module):
         info = infer_shapes(genotype)
         head = genotype["head"]
         self.input_quant, fmt = input_quantizer(genotype["input_bits"])
-        self.body, body_out, fmt, _ = _module(genotype["body"], info.input_shape, fmt, False)
+        self.body, body_out, fmt, _ = _module(
+            genotype["body"], info.input_shape, fmt, False, info.one_d
+        )
         if not is_image(body_out) or head["kind"] == "flatten" or body_out[1:] == (1, 1):
             # Vectors need no reduction, and pooling a 1x1 map is the same as flattening it.
             self.reduce: nn.Module = nn.Flatten(1)

@@ -47,7 +47,8 @@ measure of the default quality signal and of the reports), `--proxies/--no-proxi
 the zero-cost proxies of every candidate; on by default except with a `train:<epochs>`
 quality, required for a proxy quality; needs `--data-root`), `--mutation-prob 0.3`,
 `--crossover-prob 0.9`, `--seed`, `--space-config space.json` (`finn.nas.space.SpaceConfig` as
-JSON). Use the same seed for all variants: generation 0 of every NSGA-II variant and the first
+JSON; its `task` selects the dataset `--data-root` points to, e.g. `ci/nas/radioml.json` with
+the RadioML directory, see the [NAS README](../README.md#radioml-task)). Use the same seed for all variants: generation 0 of every NSGA-II variant and the first
 generation of the random run then draw the same genotypes, so differences only come from the
 feedback.
 

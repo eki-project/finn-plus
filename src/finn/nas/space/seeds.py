@@ -1,7 +1,8 @@
 """Hand-written seed architectures that lie inside the search space.
 
 As in einspace, seeds give a search known-good starting points next to random samples. They
-are ordinary genotypes built with the constructors of :mod:`finn.nas.space.genotype`.
+are ordinary genotypes built with the constructors of :mod:`finn.nas.space.genotype`. Seeds
+belong to a task: :data:`SEEDS` are the CIFAR-10 ones, :data:`TASK_SEEDS` lists all of them.
 """
 
 from __future__ import annotations
@@ -102,7 +103,42 @@ def depthwise_separable(weight_bits: int = 4, act_bits: int = 4) -> Genotype:
     return make_genotype(body, head_kind="gap", head_weight_bits=weight_bits)
 
 
-#: Seed constructors by name; call without arguments for the default variant.
+#: ``(C, 1, L)`` input and number of classes of RadioML 2018.01A (I/Q frames of 1024 samples).
+RADIOML_INPUT_SHAPE = (2, 1, 1024)
+RADIOML_NUM_CLASSES = 24
+
+
+def vgg10_like(weight_bits: int = 4, act_bits: int = 4) -> Genotype:
+    """FINN's RadioML VGG-10 as a one-dimensional network: 7 conv stages and 2 hidden FC layers.
+
+    Every stage is a padded convolution of 64 filters with kernel 3, batch normalization, a
+    quantized activation and a max pooling by 2, which takes the 1024 samples down to 8; then
+    two fully connected blocks of 128 and the classifier (about 160k parameters at the default
+    4-bit weights and activations). The body is one flat chain: 36 tree nodes, which fits the
+    40-node budget of the RadioML space.
+    """
+    stages: list[Node] = []
+    for _ in range(7):
+        stages += [
+            conv(64, 3, weight_bits=weight_bits),
+            batchnorm(),
+            quant_act(act_bits),
+            maxpool(2, 2),
+        ]
+    dense: list[Node] = []
+    for _ in range(2):
+        dense += [linear(128, weight_bits), batchnorm(), quant_act(act_bits)]
+    return make_genotype(
+        sequential(*stages, flatten(), *dense),
+        head_kind="flatten",
+        head_weight_bits=weight_bits,
+        input_shape=RADIOML_INPUT_SHAPE,
+        num_classes=RADIOML_NUM_CLASSES,
+    )
+
+
+#: Seed constructors of the default (CIFAR-10) space by name; call without arguments for the
+#: default variant.
 SEEDS = {
     "cnv_like": cnv_like,
     "mlp_like": mlp_like,
@@ -110,7 +146,15 @@ SEEDS = {
     "depthwise_separable": depthwise_separable,
 }
 
+#: Seed constructors of every task (``SpaceConfig.task``) by name.
+TASK_SEEDS = {
+    "cifar10": SEEDS,
+    "radioml": {"vgg10_like": vgg10_like},
+}
 
-def seed_genotypes() -> dict[str, Genotype]:
-    """Return the default variant of every seed architecture."""
-    return {name: make() for name, make in SEEDS.items()}
+
+def seed_genotypes(task: str = "cifar10") -> dict[str, Genotype]:
+    """Return the default variant of every seed architecture of ``task``."""
+    if task not in TASK_SEEDS:
+        raise ValueError(f"no seeds for task {task!r}, available: {sorted(TASK_SEEDS)}")
+    return {name: make() for name, make in TASK_SEEDS[task].items()}

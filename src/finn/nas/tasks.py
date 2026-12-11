@@ -46,6 +46,13 @@ def _load_cifar10(root: str | Path, device: torch.device | str = "cpu") -> Image
     return load_cifar10(root, device=device)
 
 
+def _load_radioml(root: str | Path, device: torch.device | str = "cpu") -> ImageDataset:
+    """Load the RadioML 2018.01A subset (late import: torch and h5py)."""
+    from finn.nas.data import load_radioml
+
+    return load_radioml(root, device=device)
+
+
 #: The registered tasks by name.
 TASKS: dict[str, Task] = {}
 
@@ -63,6 +70,17 @@ register_task(
         num_classes=10,
         loader=_load_cifar10,
         description="CIFAR-10 image classification (45k/5k/10k train/validation/test split)",
+    )
+)
+register_task(
+    Task(
+        name="radioml",
+        input_shape=(2, 1, 1024),
+        num_classes=24,
+        loader=_load_radioml,
+        train_defaults={"batch_size": 1024, "augment": False},
+        description="RadioML 2018.01A modulation classification, stratified subset at SNR >= 0 dB "
+        "(98k/25k/25k train/validation/test frames of 2 x 1024 samples, stored as one-row images)",
     )
 )
 

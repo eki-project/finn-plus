@@ -50,6 +50,9 @@ Hyperparameters of the terminals are drawn uniformly from the choice lists of th
 | `flatten` | - | image mode |
 | `identity` | - (as a branch: skip connection) | always |
 
+The same grammar describes one-dimensional networks, see
+[One-dimensional tasks](#one-dimensional-tasks-sequences).
+
 Aggregations: `add` needs equal branch shapes, `concat` needs equal mode and equal H, W
 (channels resp. features are concatenated). Around the body sit a fixed input quantizer
 (`input_bits`) and a classification head (`head.kind` in {gap, flatten}, `head.weight_bits`):
@@ -62,6 +65,51 @@ well-formed in PyTorch (kernel/pool fits the current spatial size, equal shapes 
 linear only in vector mode, flatten only in image mode, spatial size >= 1) and the budgets of
 the config (`max_depth`, `max_nodes`, `max_params`). Nothing filters by divisibility,
 bit-width combinations, layer order or anything else FINN cares about.
+
+## One-dimensional tasks (sequences)
+
+A sequence of length `L` with `C` channels is an image of one row: `input_shape = (C, 1, L)`
+(RadioML: `(2, 1, 1024)`, I and Q as channels). A network whose input has height 1 and a
+width above 1 is one-dimensional (`shapes.is_one_d`); nothing else marks the mode, and the
+genotype format is the same: `kernel`, `stride` and the pooling genes stay scalars. In a
+one-dimensional network
+
+- a convolution has the kernel `(1, k)`, the stride `(1, s)` and pads along the width only
+  (`same` = `(k - 1) // 2` per side), with `k * C_in * C_out` weights (`k * C` if depthwise);
+- max and average pooling use the window `(1, k)` (stride `(1, s)` resp. `(1, k)`);
+- "fits" refers to the length only: an unpadded kernel of 9 needs nine samples;
+- everything else (linear, activations, batch norm, flatten, identity, joins, the head) is
+  unchanged; shapes stay `(C, 1, L)` until a flatten.
+
+The mode is a property of the network's input, not of the current feature map: a 2-D network
+that has shrunk to a single row or pixel keeps its square windows, so the default space is
+unaffected. `build.py` keeps using the 2-D layers (`QuantConv2d` with a `(1, k)` kernel,
+`MaxPool2d((1, k))`, `TruncAvgPool2d((1, k))`), not `QuantConv1d`: that is the form FINN's
+1-D sliding-window generator, padding and pooling operators consume directly, so the oracle's
+step list is the same as for images (a `QuantConv1d` export would need the custom `conv1d`
+build steps of FINN's VGG-10 flow).
+
+What the oracle says about sequences (part `xczu28dr-ffvg1517-2-e`, 5 ns, `StreamlinePlus`):
+
+- Orientation: `(C, 1, L)` with `(1, k)` windows and `(C, L, 1)` with `(k, 1)` windows map to
+  the same hardware with identical estimates; the space uses the former.
+- Mapped: convolutions of every kernel, stride and padding of the RadioML lists
+  (`FMPadding_rtl` + `ConvolutionInputGenerator_rtl` + `MVAU`), depthwise convolutions
+  (`VVAU`), max pooling with stride <= kernel including overlapping windows
+  (`ConvolutionInputGenerator_rtl` + `Pool_hls`), add and concat joins.
+- Not mapped: **average pooling of a sequence**. FINN's conversion of the truncating average
+  pooling (`AvgPoolAndTruncToQuantAvgPool`) only accepts square kernels, so an `avgpool`
+  terminal and the `gap` head (one `(1, L)` window) fail in `step_qonnx_to_finn`
+  (`FRONTEND_FAILED`). Also a max pooling whose stride exceeds its kernel stays an unconverted
+  `MaxPoolNHWC` (`UNMAPPED_LAYER`).
+
+The RadioML space (`ci/nas/radioml.json`) therefore removes what cannot map on a sequence at
+all (`terminal_weights.avgpool = 0`, `head_kinds = ["flatten"]`; in the unrestricted grammar
+37 % of the samples have a global pooling head and 42 % an `avgpool` terminal) and otherwise
+only changes choice lists: conv kernels {1,3,5,7,9}, conv strides {1,2}, out channels
+{16,32,64,128}, max pooling kernels {2,4} with strides {1,2,4}, linear features {32..256},
+`max_params = 1e6`, `max_nodes = 40`, 24 classes. Builder and shape inference support average
+pooling and the `gap` head on sequences all the same (they train); the choice is the config's.
 
 ## Genotype
 
@@ -86,12 +134,13 @@ Plain JSON data; no derived information (shapes, input channels, parameter count
 - `infer_shapes(g)` / `validate(g)` compute in/out shape, parameter count and subtree size of
   every node analytically and raise `InvalidGenotypeError` (with the node path and reason)
   for ill-formed genotypes. `validate(g, config)` additionally checks membership in the space
-  (task, budgets, every value in its choice list). Shapes are `(C, H, W)` in image mode and
-  `(F,)` in vector mode.
+  (task, budgets, every value in its choice list). Shapes are `(C, H, W)` in image mode
+  (`(C, 1, L)` for sequences) and `(F,)` in vector mode.
 - `count_params(g)` counts conv/linear weights (no biases), the scale and shift of batch
   normalization and the head's weights, not the learned quantizer scales (one scalar each).
   It equals `sum(p.numel() for p in build.weight_parameters(to_module(g)))`.
-- `describe(g)` renders one indented line per node with its output shape, for logs.
+- `describe(g)` renders one indented line per node with its output shape, for logs (a
+  one-dimensional network is marked on the input line).
 - Head kind after a body that ends in vector mode is a neutral gene (two genotypes that only
   differ in it build the same network but have different hashes).
 
@@ -175,6 +224,14 @@ two strided depthwise + pointwise blocks, gap head, w4a4). `tests/nas/test_space
 also checks a concat join and a skip from the input quantizer, and documents a neighbour
 that FINN rejects (global average pooling of a float tensor).
 
+Seeds belong to a task: `seed_genotypes()` / `SEEDS` are the CIFAR-10 seeds above,
+`seed_genotypes("radioml")` (all tasks: `TASK_SEEDS`) returns `vgg10_like`, FINN's RadioML
+VGG-10 as a genotype of the RadioML space: seven stages of conv (64 filters, kernel 3, padded),
+batch norm, 4-bit activation and max pooling by 2 (1024 -> 8 samples), two FC blocks of 128
+and the classifier, w4a4, 160,512 parameters. Its body is one flat chain (36 tree nodes, so
+it fits `max_nodes = 40`). It is feasible with the oracle on the RFSoC part and trains with
+the default recipe.
+
 ## Defaults and budgets
 
 `SpaceConfig()` describes CIFAR-10 classifiers: input `(3, 32, 32)`, 10 classes,
@@ -200,4 +257,5 @@ about a quarter end in vector mode. Sampling costs a few milliseconds per genoty
 - `build.py` – `to_module`, quantizers, `TruncAvgPool` (the only module importing torch).
 
 Tests: `tests/nas/test_space.py` (torch-free), `tests/nas/test_space_build.py` (torch),
-`tests/nas/test_space_oracle.py` (oracle; the random-sample smoke test is marked `slow`).
+`tests/nas/test_space_oracle.py` (oracle; the random-sample smoke test is marked `slow`); each
+has a `TestOneDimensional` class, and `tests/nas/test_ci_config.py` checks the shipped configs.
