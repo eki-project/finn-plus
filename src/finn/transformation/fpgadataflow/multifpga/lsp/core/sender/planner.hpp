@@ -30,10 +30,10 @@ enum class ChunkType : unsigned char {
 };
 
 /* Internal struct for pipelining stages. Produced by the planner, used by the assembler. */
-template<int Connection, int BufferDepth, int... CWs>
+template<int Connection, int BufferDepth, int... Ws>
 struct _planned_beat_t {
-    static constexpr int Streams = sizeof...(CWs);
-    static constexpr int MaxChunkWidth = maxOf<CWs...>();
+    static constexpr int Streams = sizeof...(Ws);
+    static constexpr int MaxChunkWidth = maxOf<constants::chunksPerWord(Ws)...>();
     using stream_index = ap_uint<clog2(1 + Streams)>;
     using chunk_index = ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)>;
     using wordchunk_index = ap_uint<clog2(1 + MaxChunkWidth)>;
@@ -41,6 +41,10 @@ struct _planned_beat_t {
     // Flag to mark if this planned beat is done, since the planner returns the beat
     // every cycle. Only if isDone is set, can the assembler pick it up.
     bool isDone = false;
+
+    // Mark if this beat is/contains a header. Read by the emitter to construct the
+    // matching assembled_beat_t
+    bool isHeader;
 
     // Per chunk: Which stream does the data come from? Also set for headers.
     // TODO: Can be removed?
@@ -56,21 +60,26 @@ struct _planned_beat_t {
 };
 
 template<
-    int Connection, utils::ethertype_or_tag Tag, uint64_t SourceMAC, uint64_t TargetMAC, int BufferDepth, int... CWs
+    int Connection, utils::ethertype_or_tag Tag, uint64_t SourceMAC, uint64_t TargetMAC, int BufferDepth, int... Ws
 >
 struct planner_t {
-    static constexpr int Streams = sizeof...(CWs);
+    static constexpr int Streams = sizeof...(Ws);
     static_assert(
         Streams <= constants::MAX_STREAMS_PER_CONNECTION,
         "Too many streams: the stream IDs must leave FILLER_STREAM_ID free"
     );
-    static constexpr int MaxChunkWidth = maxOf<CWs...>();
-    fsn_t currentFSN;
+    // validBytesLastChunk counts whole bytes. The sum of the remainders is 0 only if every one is
+    static_assert(widthSum<(Ws % 8)...>() == 0, "Every stream width must be a multiple of 8 bits");
+    static constexpr int MaxChunkWidth = maxOf<constants::chunksPerWord(Ws)...>();
+    fsn_t currentFSN = 0;
 
     using stream_index = ap_uint<clog2(1 + Streams)>;
     using chunk_index = ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)>;
     using wordchunk_index = ap_uint<clog2(1 + MaxChunkWidth)>;
-    using _planned_beat_t = _planned_beat_t<Connection, BufferDepth, CWs...>;
+    using _planned_beat_t = _planned_beat_t<Connection, BufferDepth, Ws...>;
+    using segment_t = messages::data_segment_t<constants::MAX_SEGMENT_PAYLOAD_WIDTH>;
+    // Width taken from the segment header, so that it follows the message definition
+    using valid_bytes_t = decltype(segment_t::validBytesLastChunk);
 
     /* PLANNER STATE */
     round_robin_selector_t<Streams> selector; // TODO: Parallel select to commit multiple narrow words at once
@@ -84,10 +93,6 @@ struct planner_t {
     // We need to buffer data that will be used later, since hls::stream does not have a preview option.
     chunked_word_t<MaxChunkWidth, constants::CHUNK_SIZE_BITS> bufferedWord;
 
-    // Flag to tell the assembler whether it can start
-    // TODO: maybe can be replaced completely by planned.isDone
-    bool beatPlanned = false;
-
     // Tells the planner to leave space for the Ethernet and LSP headers
     bool isInitialBeat = true;
 
@@ -98,22 +103,24 @@ struct planner_t {
     /* Stage 1: Select a word, one per call, and add it to the staging map.
     The assembler reads this and builds it in one cycle. */
     _planned_beat_t planBeat(
-        hls::stream<chunked_word_t<CWs, constants::CHUNK_SIZE_BITS>>&... inStreams
+        hls::stream<chunked_word_t<constants::chunksPerWord(Ws), constants::CHUNK_SIZE_BITS>>&... inStreams
     ) {
         static stream_index index;
-        static int wordWidthChunks;
+        static wordchunk_index wordWidthChunks;
+        // Valid bytes in the last chunk of the current word
+        static valid_bytes_t lastChunkBytes;
         static _planned_beat_t planned;
 
-        // Don't do anything until the assembler is done
-        // TODO: Maybe add another pipeline stage so the selector can already continue
-        if (beatPlanned) {
-            return planned;
+        // The beat finished in the previous call was returned then and is emitted from the caller's
+        // copy, so this call starts the next beat
+        if (planned.isDone) {
+            planned.isDone = false;
+            planned.isHeader = false;
         }
 
         // The first beat of a frame starts with the L2 header, zero-padded to whole chunks, and the LSP
         // header. The entries start behind them.
         if (isInitialBeat && currentChunk == 0) {
-            planned.isDone = false;
             constexpr int L2Chunks = utils::getOffsetFromEthertype(Tag) / constants::CHUNK_SIZE_BITS;
             static_assert(
                 messages::header_t::WIDTH == constants::CHUNK_SIZE_BITS,
@@ -147,6 +154,7 @@ struct planner_t {
             // Reset flag and start iterating from the next chunk on
             currentChunk = L2Chunks + 1;
             isInitialBeat = false;
+            planned.isHeader = true;
         }
 
         // Search the next ready entry
@@ -156,15 +164,28 @@ struct planner_t {
                 return planned;
             }
             selector.advancePast(index);
-            bufferedWord = readStreamAt(index, inStreams...);
-            wordWidthChunks = bufferedWord.blocked ? 0 : getParameterPackValue<CWs...>(index);
+            bufferedWord = readStreamAt<decltype(bufferedWord)>(index, inStreams...);
+            wordWidthChunks = bufferedWord.blocked ? 0 : getParameterPackValue<constants::chunksPerWord(Ws)...>(index);
+            lastChunkBytes = getParameterPackValue<
+                static_cast<int>((Ws / 8 - 1) % constants::CHUNK_SIZE_BYTES + 1)...
+            >(index);
         }
 
         // Determine the last chunk to write in this beat for this word
         const chunk_index free = constants::CHUNKS_PER_BEAT - currentChunk;
-        const chunk_index remainingInWord = wordWidthChunks - chunkInWord;
+        const wordchunk_index remainingInWord = wordWidthChunks - chunkInWord;
         const bool fitsInBeat = remainingInWord + 1 <= free;
         chunk_index endChunk = fitsInBeat ? chunk_index(currentChunk + 1 + remainingInWord) : chunk_index(constants::CHUNKS_PER_BEAT);
+
+        // Segment header of this word's part in this beat. Only the segment that ends the word has a
+        // partial last chunk; a BLOCKED report has no payload and writes 0.
+        segment_t segment;
+        segment.stream = index;
+        segment.chunks = endChunk - currentChunk - 1;
+        segment.validBytesLastChunk = bufferedWord.blocked
+            ? valid_bytes_t(0)
+            : (fitsInBeat ? lastChunkBytes : valid_bytes_t(constants::CHUNK_SIZE_BYTES));
+        segment._reserved = 0;
 
         // Reserve the required chunks in the beat
         for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
@@ -175,6 +196,7 @@ struct planner_t {
                 planned.selectedStreams[i] = index;
                 if (i == currentChunk) {
                     planned.chunkType[i] = ChunkType::DATA_HEADER;
+                    planned.preparedChunks[i] = segment.packHeader();
                 } else {
                     planned.chunkType[i] = ChunkType::DATA_SEGMENT;
                 }
@@ -197,14 +219,12 @@ struct planner_t {
 
         // a) Insert filler if only one chunk is left - we always need atleast 2: header + payload
         // b) End the beat normally
-        if (currentChunk == constants::CHUNKS_PER_BEAT - 2) {
+        if (currentChunk == constants::CHUNKS_PER_BEAT - 1) {
             planned.preparedChunks[currentChunk] = messages::fillerHeader();
             planned.chunkType[currentChunk] = ChunkType::FILLER_HEADER;
-            beatPlanned = true;
             planned.isDone = true;
             currentChunk = 0;
         } else if (currentChunk == constants::CHUNKS_PER_BEAT) {
-            beatPlanned = true;
             planned.isDone = true;
             currentChunk = 0;
         }
@@ -219,15 +239,26 @@ struct planner_t {
     }
 
     void run(
-        hls::stream<chunked_word_t<CWs, constants::CHUNK_SIZE_BITS>>&... inStreams,
+        hls::stream<chunked_word_t<constants::chunksPerWord(Ws), constants::CHUNK_SIZE_BITS>>&... inStreams,
         hls::stream<ap_uint<1>> &soonFree,
         hls::stream<ap_uint<clog2(1 + BufferDepth)>> &beatsFreed,
         hls::stream<assembled_beat_t> &outBeats
     ) {
         #pragma HLS pipeline II=1
         static _planned_beat_t planned;
-        assembleBeat(planned);
-        planned = planBeat();
+
+        // Emit a new beat if done
+        if (planned.isDone) {
+            ap_uint<constants::BEAT_WIDTH> data;
+            for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
+                #pragma HLS unroll
+                data.range((i+1)*constants::CHUNK_SIZE_BITS - 1, i*constants::CHUNK_SIZE_BITS) = planned.preparedChunks[i];
+            }
+            outBeats.write(assembled_beat_t{data, planned.isHeader});
+        }
+
+        // Plan the new beat
+        planned = planBeat(inStreams...);
     }
 
 };

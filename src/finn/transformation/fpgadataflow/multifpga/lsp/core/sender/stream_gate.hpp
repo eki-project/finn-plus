@@ -21,6 +21,17 @@ namespace lsp {
             ap_uint<Chunks * ChunkWidth> data;
             bool blocked;
 
+            /* Take over the word of a narrower stream, zero extended, so that one register can hold the
+            words of streams with different widths. */
+            template<int OtherChunks>
+            chunked_word_t& operator=(const chunked_word_t<OtherChunks, ChunkWidth>& other) {
+                #pragma HLS inline
+                static_assert(OtherChunks <= Chunks, "Cannot take over a wider word");
+                data = other.data;
+                blocked = other.blocked;
+                return *this;
+            }
+
             /* Chunk `index` of the word, lowest bits first. A Chunks:1 mux, since chunks are aligned. */
             ap_uint<ChunkWidth> chunk(const ap_uint<clog2(Chunks + 1)> &index) const {
                 #pragma HLS inline

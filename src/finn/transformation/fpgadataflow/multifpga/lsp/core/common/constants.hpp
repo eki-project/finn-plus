@@ -52,6 +52,11 @@ namespace lsp {
             "CHUNK_INDEX_WIDTH must be log2(CHUNKS_PER_BEAT)"
         );
 
+        /** Number of chunks of a stream word of `streamWidth` bits, zero-padded to whole chunks. */
+        constexpr int chunksPerWord(int streamWidth) {
+            return (streamWidth + static_cast<int>(CHUNK_SIZE_BITS) - 1) / static_cast<int>(CHUNK_SIZE_BITS);
+        }
+
         // ---------------------------------------------------------------------------------------
         // Frames
         // ---------------------------------------------------------------------------------------

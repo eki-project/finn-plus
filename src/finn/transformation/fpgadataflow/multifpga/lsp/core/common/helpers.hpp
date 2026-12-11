@@ -426,23 +426,24 @@ namespace lsp {
         }
 
         /** Implementation of readStreamAt: one read per stream, only the matching one enabled. */
-        template<int... Ws, size_t... Is>
-        ap_uint<static_cast<int>(maxOf<Ws...>())> _readStreamAt(unsigned index, std::index_sequence<Is...>, hls::stream<ap_uint<Ws>>&... streams) {
+        template<typename R, typename... Ts, size_t... Is>
+        R _readStreamAt(unsigned index, std::index_sequence<Is...>, hls::stream<Ts>&... streams) {
             #pragma HLS inline
-            ap_uint<static_cast<int>(maxOf<Ws...>())> result = 0;
+            R result = R();
             // Same expansion as in _visitTuple, including the cast to void against ap_int's comma operator
             int expanded[] = {0, (index == Is ? ((void) (result = streams.read()), 0) : 0)...};
             (void) expanded;
             return result;
         }
 
-        /** Read one value from the stream at runtime position `index`, zero extended to the widest
-        stream. Blocking: check that this stream is not empty first. If no stream has that index,
-        nothing is read and 0 is returned. */
-        template<int... Ws>
-        ap_uint<static_cast<int>(maxOf<Ws...>())> readStreamAt(unsigned index, hls::stream<ap_uint<Ws>>&... streams) {
+        /** Read one value from the stream at runtime position `index` and assign it to an R, which
+        must take every stream's type, e.g. ap_uint of the widest stream (zero extended). Blocking:
+        check that this stream is not empty first. If no stream has that index, nothing is read and a
+        default constructed R is returned. */
+        template<typename R, typename... Ts>
+        R readStreamAt(unsigned index, hls::stream<Ts>&... streams) {
             #pragma HLS inline
-            return _readStreamAt(index, std::make_index_sequence<sizeof...(Ws)>{}, streams...);
+            return _readStreamAt<R>(index, std::make_index_sequence<sizeof...(Ts)>{}, streams...);
         }
     }
 
