@@ -148,7 +148,8 @@ limits in `ci/.gitlab-nas.yml`):
 | `NAS_EVAL_TIMEOUT` | 300 | seconds per candidate evaluation |
 | `NAS_WORKERS`, `NAS_CPU_CORES`, `NAS_MEM` | 48, 64, 160G | oracle worker processes of the sampling and CPU search jobs and their node (about 2 GB per worker) |
 | `NAS_GPU_WORKERS`, `NAS_GPU_CPU_CORES`, `NAS_GPU_MEM` | 12, 16, 64G | oracle workers of a GPU search arm (the training runs in the main process) and the GPU node |
-| `NAS_EXPORT_SAMPLES`, `NAS_EXPORT_FRONT_LIMIT` | 30, 0 | feasible random samples and front members per arm exported for full builds (0: the whole front) |
+| `NAS_EXPORT_SAMPLES`, `NAS_EXPORT_FRONT_LIMIT` | 60, 40 | feasible random samples and front members per arm exported for full builds, spread over the estimated-LUT range (0: the whole front) |
+| `NAS_FRONT_TRAIN_BASELINE` | 100 | feasible random samples trained with the fronts as the baseline arm of the outcome comparison |
 
 The model sets of `NAS_QOR_SETS` and `NAS_RESCORE_SETS` are copied into
 `<result dir>/qor_models/<NAME>` by the first job, and every later job reads that snapshot (the

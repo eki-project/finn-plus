@@ -48,9 +48,11 @@ variables:
   # Oracle worker processes of a search arm on a GPU node (training runs in the main process)
   NAS_GPU_WORKERS: "12"
   # Feasible random samples exported for full builds (estimate-vs-synthesis fidelity)
-  NAS_EXPORT_SAMPLES: "30"
-  # Front members exported per arm (0: the whole front)
-  NAS_EXPORT_FRONT_LIMIT: "0"
+  NAS_EXPORT_SAMPLES: "60"
+  # Front members exported per arm (0: the whole front), spread over the LUT range
+  NAS_EXPORT_FRONT_LIMIT: "40"
+  # Feasible random samples trained with the fronts as the baseline of the outcome comparison
+  NAS_FRONT_TRAIN_BASELINE: "100"
   # Model generation directory of the QoR model store, for NAS_QOR_SETS / NAS_RESCORE_SETS
   # values such as emp=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR (as in ci/.gitlab-bench.yml)
   QOR_MODEL_SUBDIR: "v2"
@@ -167,13 +169,11 @@ workflow:
       }
       # Every candidate of the sampling and search runs is also estimated with these sets
       NAS_QOR=$(nas_set_args --qor-model-dir "$NAS_QOR_SETS")
-      # PLACEHOLDERS: commands of the other NAS work packages, which are not part of this
-      # branch. Reconcile the command names and whether they take the common FINN options
-      # ($NAS_COMMON, as every command that prepares the FINN environment does) here when
-      # merging; the jobs below append the arguments noted behind each line.
+      # Commands that work on recorded results only take no common FINN options ($NAS_COMMON
+      # is for the commands that prepare the FINN environment).
       NAS_CMD_SNAPSHOT="finn nas snapshot-models" # OUT_DIR --set NAME=DIR ...
       NAS_CMD_RESCORE="finn nas rescore" # OUT_DIR --run RUN_DIR ... --set NAME=DIR ... --device cuda
-      NAS_CMD_TRAIN_FRONTS="finn nas train-fronts $NAS_COMMON" # OUT_DIR --run RUN_DIR ... --data-root DIR --device cuda --epochs-all N --epochs-top N --top N --seed S
+      NAS_CMD_TRAIN_FRONTS="finn nas train-fronts $NAS_COMMON" # OUT_DIR --run RUN_DIR ... --data-root DIR --device cuda ...
       mkdir -p "$NAS_OUT" "$NAS_RUN" "$FINN_NAS_DATA_CACHE"
       # nas_collect <run name>: copy a finished run to the artifacts without its work directory
       nas_collect() {
@@ -397,7 +397,7 @@ NAS Export:
       }
       status=0
       if [ -f "$NAS_OUT/sampling/samples.jsonl" ]; then
-        finn nas export $NAS_COMMON --select feasible --limit $NAS_EXPORT_SAMPLES --seed $NAS_SEED \
+        finn nas export $NAS_COMMON --select feasible --limit $NAS_EXPORT_SAMPLES --stratify LUT --seed $NAS_SEED \
           "$NAS_OUT/sampling" "$NAS_STORE/export/sampling" || status=$?
         nas_collect_export sampling
       else
@@ -409,7 +409,7 @@ NAS Export:
         arm=$(basename "$run")
         arm=${arm#search_}
         if [ -f "$run/summary.json" ]; then
-          finn nas export $NAS_COMMON --select front --limit $NAS_EXPORT_FRONT_LIMIT --seed $NAS_SEED \
+          finn nas export $NAS_COMMON --select front --limit $NAS_EXPORT_FRONT_LIMIT --stratify LUT --seed $NAS_SEED \
             "$NAS_OUT/search_$arm" "$NAS_STORE/export/$arm" || status=$?
           nas_collect_export "$arm"
         else
@@ -498,6 +498,7 @@ NAS Train Fronts:
   needs:
     - job: Build
       pipeline: $PARENT_PIPELINE_ID
+    - job: NAS Sample
     - job: "NAS Search: graded_synflow"
       optional: true
     - job: "NAS Search: binary_synflow"
@@ -526,10 +527,12 @@ NAS Train Fronts:
         echo "No search runs, nothing to train"
         exit 0
       fi
+      # The feasible random samples are the baseline arm of the outcome comparison
+      if [ -f "$NAS_OUT/sampling/samples.jsonl" ]; then runs="$runs --run $NAS_OUT/sampling"; fi
       status=0
       $NAS_CMD_TRAIN_FRONTS "$NAS_RUN/train_fronts" $runs $NAS_DATA --device cuda \
         --epochs-all $NAS_FRONT_TRAIN_EPOCHS_ALL --epochs-top $NAS_FRONT_TRAIN_EPOCHS_TOP \
-        --top $NAS_FRONT_TRAIN_TOP --seed $NAS_SEED || status=$?
+        --top $NAS_FRONT_TRAIN_TOP --baseline $NAS_FRONT_TRAIN_BASELINE --seed $NAS_SEED || status=$?
       nas_collect train_fronts
       exit $status
   artifacts:
@@ -643,14 +646,21 @@ NAS Report:
         if [ -f "$run/records.jsonl" ]; then args="$args --search ${run%/}"; fi
       done
       if [ -d "$NAS_OUT/groundtruth" ]; then args="$args --groundtruth $NAS_OUT/groundtruth"; fi
-      # PLACEHOLDER: the outcome comparison of the report expects ground-truth directories
-      # (training.jsonl); "NAS Train Fronts" replaced the old front ground truth, so this
-      # only applies once its output (or a link to it) is provided as groundtruth_front. The
-      # report options for train_fronts/, long_train/ and rescore/ are added with their
-      # work packages.
-      if [ -f "$NAS_OUT/groundtruth/training.jsonl" ] && [ -f "$NAS_OUT/groundtruth_front/training.jsonl" ]; then
-        args="$args --outcome-random $NAS_OUT/groundtruth --outcome-front $NAS_OUT/groundtruth_front"
+      # Outcome per arm after the post-search training, cost axis re-scorable with rescore/
+      if [ -f "$NAS_OUT/train_fronts/config.json" ]; then
+        args="$args --fronts $NAS_OUT/train_fronts"
+        if [ -d "$NAS_OUT/rescore" ]; then args="$args --rescore $NAS_OUT/rescore"; fi
       fi
+      # Short-training fidelity study: needs at least two epoch budgets
+      fidelity=""
+      count=0
+      for run in "$NAS_OUT"/long_train/epochs_*/; do
+        if [ -f "$run/training.jsonl" ]; then
+          fidelity="$fidelity --train-fidelity ${run%/}"
+          count=$((count + 1))
+        fi
+      done
+      if [ "$count" -ge 2 ]; then args="$args $fidelity"; fi
       status=0
       if [ -n "$args" ]; then
         finn nas report $args "$NAS_OUT/report" || status=$?
