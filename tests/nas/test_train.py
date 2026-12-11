@@ -130,3 +130,36 @@ class TestTrain:
 
         result = train(Broken(), dataset, TrainConfig(epochs=1, batch_size=32))
         assert result.error is not None and "RuntimeError" in result.error
+
+
+@pytest.mark.util
+class TestTasks:
+    """The task registry and the dataset-specific input handling."""
+
+    def test_registry(self) -> None:
+        from finn.nas.space import SpaceConfig
+        from finn.nas.tasks import TASKS, get_task
+
+        task = get_task(SpaceConfig().task)
+        assert task.name == "cifar10" and task.name in TASKS
+        assert task.input_shape == tuple(SpaceConfig().input_shape)
+        assert task.num_classes == SpaceConfig().num_classes
+        with pytest.raises(ValueError, match="unknown task"):
+            get_task("imagenet")
+
+    def test_dataset_input_and_augmentation_hooks(self) -> None:
+        x = torch.arange(2 * 3 * 8 * 8, dtype=torch.uint8).reshape(2, 3, 8, 8)
+        y = torch.zeros(2, dtype=torch.long)
+        default = ImageDataset(x, y, x, y, x, y, num_classes=10)
+        assert torch.equal(default.to_input(x), to_input(x))
+        generator = torch.Generator().manual_seed(0)
+        assert default.augment(x, generator).shape == x.shape
+        custom = ImageDataset(
+            x.float(), y, x.float(), y, x.float(), y, 10, input_fn=lambda b: b / 2, augment_fn=False
+        )
+        assert torch.equal(custom.to_input(custom.train_x), x.float() / 2)
+        assert custom.augment(custom.train_x, generator) is custom.train_x
+        moved = custom.to("cpu")
+        assert moved.input_fn is custom.input_fn and moved.augment_fn is False
+        inputs, _ = proxy_batch(custom, 2, seed=0)
+        assert inputs.max() <= x.max() / 2

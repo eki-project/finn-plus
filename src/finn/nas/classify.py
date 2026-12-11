@@ -483,6 +483,12 @@ def classify_failure(
         return partition
     if "Only a single StreamingDataflowPartition" in msg:
         return Failure(FailureCategory.UNMAPPED_LAYER, stage, None, None, msg)
+    if "partition depends on itself" in msg:
+        # The partitioning found hardware layers on both sides of a node that stays unmapped
+        # (a cycle between partitions): a property of the topology, not an oracle failure.
+        return Failure(
+            FailureCategory.UNMAPPED_LAYER, stage, node_attr or tb_node, op_attr or tb_op, msg
+        )
 
     # 3. Stage defaults. FINN's "<node name>: <problem>" messages name the offending node
     # more precisely than the traceback, which only knows the node being processed.

@@ -8,8 +8,12 @@ loader worker processes entirely, which is what dominates the run time for such 
 from __future__ import annotations
 
 import torch
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @dataclass
@@ -28,6 +32,12 @@ class ImageDataset:
     test_x: torch.Tensor
     test_y: torch.Tensor
     num_classes: int
+    #: Converts a stored batch to the network input (default: :func:`to_input`, ``uint8``
+    #: pixels to Q1.7). Datasets of other tasks store their samples differently.
+    input_fn: Callable[[torch.Tensor], torch.Tensor] | None = None
+    #: Training augmentation of a stored batch, ``augment_fn(batch, generator)`` (default:
+    #: :func:`augment`, crop and flip). ``False`` disables augmentation for the dataset.
+    augment_fn: Callable[[torch.Tensor, torch.Generator], torch.Tensor] | bool | None = None
 
     @property
     def input_shape(self) -> tuple[int, int, int]:
@@ -36,20 +46,27 @@ class ImageDataset:
 
     def to(self, device: torch.device | str) -> ImageDataset:
         """Return a copy with all tensors on ``device``."""
-        return ImageDataset(
-            *(
-                t.to(device)
-                for t in (
-                    self.train_x,
-                    self.train_y,
-                    self.val_x,
-                    self.val_y,
-                    self.test_x,
-                    self.test_y,
-                )
-            ),
-            num_classes=self.num_classes,
+        return replace(
+            self,
+            train_x=self.train_x.to(device),
+            train_y=self.train_y.to(device),
+            val_x=self.val_x.to(device),
+            val_y=self.val_y.to(device),
+            test_x=self.test_x.to(device),
+            test_y=self.test_y.to(device),
         )
+
+    def to_input(self, batch: torch.Tensor) -> torch.Tensor:
+        """Convert a stored batch to the float tensor the networks consume."""
+        return (self.input_fn or to_input)(batch)
+
+    def augment(self, batch: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+        """Apply the training augmentation of the dataset to a stored batch."""
+        if self.augment_fn is False:
+            return batch
+        if self.augment_fn is None or self.augment_fn is True:
+            return augment(batch, generator)
+        return self.augment_fn(batch, generator)
 
 
 def to_input(images: torch.Tensor) -> torch.Tensor:
@@ -124,4 +141,4 @@ def proxy_batch(
     generator = torch.Generator().manual_seed(seed)
     idx = torch.randperm(dataset.train_x.shape[0], generator=generator)[:batch_size]
     idx = idx.to(dataset.train_x.device)
-    return to_input(dataset.train_x[idx]), dataset.train_y[idx]
+    return dataset.to_input(dataset.train_x[idx]), dataset.train_y[idx]

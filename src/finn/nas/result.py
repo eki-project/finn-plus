@@ -68,10 +68,19 @@ class EvalResult:
     failure_op_type: str | None = None
     failure_message: str | None = None
 
-    #: Summed estimates over all HW nodes, e.g. ``{"LUT": 1234.0, "BRAM_18K": 2.0, ...}``.
+    #: Summed estimates over all HW nodes, e.g. ``{"LUT": 1234.0, "BRAM_18K": 2.0, ...}``, of
+    #: the cost model named by ``cost_model`` (the one the budget is checked against).
     resources_total: dict[str, float] = field(default_factory=dict)
-    #: Per-node estimates as returned by ``res_estimation``.
+    #: Per-node estimates of that cost model, shaped like the result of ``res_estimation``.
     resources_per_node: dict[str, dict[str, float]] = field(default_factory=dict)
+    #: Cost model behind ``resources_total`` (see ``finn.nas.cost``).
+    cost_model: str = "analytical"
+    #: The estimates of every configured cost model:
+    #: ``{cost model: {"total": {resource: value}, "per_node": {node: {resource: value}}}}``.
+    estimates: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Feature row of every hardware node as the QoR models see it (layout of a build's
+    #: ``qor_node_features.json``), for re-scoring the candidate with other model sets.
+    node_features: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: Per-node expected cycles per frame.
     cycles_per_node: dict[str, int] = field(default_factory=dict)
     max_cycles: int | None = None
@@ -79,14 +88,22 @@ class EvalResult:
     critical_path_cycles: int | None = None
     est_fps: float | None = None
     est_latency_ns: float | None = None
-    #: ``resources_total[r] / (device[r] * max_utilization)`` per resource; > 1 means the
-    #: candidate does not fit the configured board. Empty if no board is configured.
+    #: ``resources_total[r] / budget[r]`` per resource; > 1 means the candidate exceeds the
+    #: budget. The budget is ``OracleConfig.resource_budget`` if set, otherwise the capacity of
+    #: the configured board times ``max_utilization``. Empty without either.
     device_fit: dict[str, float] = field(default_factory=dict)
     #: Aggregated op and parameter counts (``op_mac``, ``param_weight``, ...).
     op_and_param_counts: dict[str, float] = field(default_factory=dict)
     #: Per-node folding/implementation attributes (PE, SIMD, ram_style, ...).
     folding: dict[str, dict[str, Any]] = field(default_factory=dict)
     throughput_target_missed: bool = False
+    #: Cycles per frame the throughput target allows (``None`` for a fixed folding).
+    target_cycles: int | None = None
+    #: The candidate folded for other throughput targets (``OracleConfig.throughput_sweep``),
+    #: one entry per target: ``target_fps``, ``target_cycles``, ``max_cycles``, ``est_fps``,
+    #: ``target_met``, ``legal`` and ``estimates`` (``{cost model: totals}``), or ``error``.
+    #: Extra data only: the verdict and ``resources_total`` belong to the configured target.
+    throughput_sweep: list[dict[str, Any]] = field(default_factory=list)
     #: ``[name, op_type]`` of nodes at the graph boundary that stay unmapped (host-side).
     unmapped_boundary_nodes: list[list[str]] = field(default_factory=list)
     #: FINN warnings emitted during the evaluation.

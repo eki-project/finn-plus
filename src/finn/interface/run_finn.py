@@ -1373,6 +1373,32 @@ def oracle_options(f: Callable) -> Callable[..., Any]:
             help="Streamlining of the frontend: FINN+'s exhaustive StreamlinePlus or the "
             "builder's default step_streamline.",
         ),
+        click.option(
+            "--resource-budget",
+            default=None,
+            help="Explicit resource budget as RESOURCE=VALUE[,...], e.g. LUT=20000,BRAM_18K=50. "
+            "Replaces the budget derived from the board (capacity times utilization).",
+        ),
+        click.option(
+            "--qor-model-dir",
+            "qor_model_dirs",
+            multiple=True,
+            help="Empirical QoR model set to estimate every candidate with, as NAME=DIRECTORY "
+            "(directory with fitted finn.qor models). Repeatable; all sets are recorded.",
+        ),
+        click.option(
+            "--cost-model",
+            default="analytical",
+            show_default=True,
+            help="Cost model behind the reported resources and the budget check: analytical "
+            "or the NAME of a --qor-model-dir.",
+        ),
+        click.option(
+            "--throughput-sweep",
+            default=None,
+            help="Additional throughput targets (frames per second, comma separated) to fold "
+            "and estimate every candidate for; recorded as extra data.",
+        ),
     ]
     for decorator in reversed(decorators):
         f = decorator(f)
@@ -1391,6 +1417,10 @@ def make_oracle_config(
     cache_path: Path | None,
     keep_artifacts: str,
     streamline: str,
+    resource_budget: str | None,
+    qor_model_dirs: tuple[str, ...],
+    cost_model: str,
+    throughput_sweep: str | None,
     work_dir: Path,
 ) -> Any:
     """Build an ``OracleConfig`` from the ``oracle_options`` values (late import of finn.nas)."""
@@ -1400,6 +1430,27 @@ def make_oracle_config(
         raise click.UsageError("Specify the target with --fpga-part or --board.")
     if (target_fps is None) == (folding_config is None):
         raise click.UsageError("Specify exactly one of --target-fps and --folding-config.")
+    budget: dict[str, float] | None = None
+    if resource_budget:
+        try:
+            budget = {
+                key.strip(): float(value)
+                for key, value in (item.split("=", 1) for item in resource_budget.split(","))
+            }
+        except ValueError:
+            raise click.UsageError(
+                "--resource-budget expects RESOURCE=VALUE[,RESOURCE=VALUE...]"
+            ) from None
+    model_dirs: dict[str, str] = {}
+    for item in qor_model_dirs:
+        name, sep, directory = item.partition("=")
+        if not sep or not name or not directory:
+            raise click.UsageError("--qor-model-dir expects NAME=DIRECTORY")
+        model_dirs[name] = str(Path(directory).expanduser().absolute())
+    try:
+        sweep = tuple(int(t) for t in throughput_sweep.split(",")) if throughput_sweep else ()
+    except ValueError:
+        raise click.UsageError("--throughput-sweep expects comma separated integers") from None
     if folding_config is not None:
         folding = FoldingSpec(
             kind="fixed",
@@ -1419,6 +1470,10 @@ def make_oracle_config(
         work_dir=str(work_dir),
         keep_artifacts=keep_artifacts,  # type: ignore[arg-type]
         streamline=streamline,  # type: ignore[arg-type]
+        resource_budget=budget,
+        qor_model_dirs=model_dirs,
+        cost_model=cost_model,
+        throughput_sweep=sweep,
         cache_path=str(cache_path.expanduser().absolute()) if cache_path is not None else None,
     )
 
@@ -1465,6 +1520,10 @@ def nas_eval(
     cache_path: Path | None,
     keep_artifacts: str,
     streamline: str,
+    resource_budget: str | None,
+    qor_model_dirs: tuple[str, ...],
+    cost_model: str,
+    throughput_sweep: str | None,
     model: Path,
 ) -> None:
     """Evaluate a model with the NAS oracle."""
@@ -1488,6 +1547,10 @@ def nas_eval(
         cache_path,
         keep_artifacts,
         streamline,
+        resource_budget,
+        qor_model_dirs,
+        cost_model,
+        throughput_sweep,
         Path(),  # replaced below once the settings are known
     )
     settings = FINNSettings.init(
@@ -1581,6 +1644,10 @@ def nas_sample(
     cache_path: Path | None,
     keep_artifacts: str,
     streamline: str,
+    resource_budget: str | None,
+    qor_model_dirs: tuple[str, ...],
+    cost_model: str,
+    throughput_sweep: str | None,
     count: int,
     seed: int,
     space_config: Path | None,
@@ -1615,6 +1682,10 @@ def nas_sample(
         cache_path,
         keep_artifacts,
         streamline,
+        resource_budget,
+        qor_model_dirs,
+        cost_model,
+        throughput_sweep,
         output_dir / "work",
     )
     settings = FINNSettings.init(
@@ -1638,10 +1709,10 @@ def nas_sample(
     )
     batch_tensors = None
     if proxies:
-        from finn.nas.data import load_cifar10
         from finn.nas.data import proxy_batch as draw_proxy_batch
+        from finn.nas.tasks import get_task
 
-        dataset = load_cifar10(data_root, device="cpu")
+        dataset = get_task(space.task).load(data_root, device="cpu")
         batch_tensors = draw_proxy_batch(dataset, proxy_batch, seed=seed)
     evaluator = EvaluatorConfig(
         oracle=oracle,
@@ -1707,10 +1778,16 @@ def nas_sample(
     "--proxy", default="nwot", show_default=True, help="Zero-cost proxy used as objective."
 )
 @click.option(
+    "--quality",
+    default=None,
+    help="Quality signal behind the quality (or proxy) objective: proxy:<measure>, params or "
+    "train:<epochs> (short training of the feasible candidates). Default: proxy:<--proxy>.",
+)
+@click.option(
     "--objectives",
     default="proxy,LUT,BRAM,cycles",
     show_default=True,
-    help="Comma separated objectives from proxy, LUT, BRAM, URAM, DSP, cycles.",
+    help="Comma separated objectives from quality (alias proxy), LUT, BRAM, URAM, DSP, cycles.",
 )
 @click.option("--mutation-prob", type=float, default=0.3, show_default=True)
 @click.option("--crossover-prob", type=float, default=0.9, show_default=True)
@@ -1775,12 +1852,17 @@ def nas_search(
     cache_path: Path | None,
     keep_artifacts: str,
     streamline: str,
+    resource_budget: str | None,
+    qor_model_dirs: tuple[str, ...],
+    cost_model: str,
+    throughput_sweep: str | None,
     budget: int,
     population: int,
     algorithm: str,
     feasibility: str,
     violation: str,
     proxy: str,
+    quality: str | None,
     objectives: str,
     mutation_prob: float,
     crossover_prob: float,
@@ -1820,6 +1902,10 @@ def nas_search(
         cache_path,
         keep_artifacts,
         streamline,
+        resource_budget,
+        qor_model_dirs,
+        cost_model,
+        throughput_sweep,
         output_dir / "work",
     )
     settings = FINNSettings.init(
@@ -1844,6 +1930,7 @@ def nas_search(
             budget=budget,
             objectives=objective_names,
             proxy=proxy,
+            quality=quality,
             feasibility=feasibility,  # type: ignore[arg-type]
             violation=violation,  # type: ignore[arg-type]
             mutation_prob=mutation_prob,
@@ -1859,10 +1946,10 @@ def nas_search(
     )
     batch_tensors = None
     if proxies:
-        from finn.nas.data import load_cifar10
         from finn.nas.data import proxy_batch as draw_proxy_batch
+        from finn.nas.tasks import get_task
 
-        dataset = load_cifar10(data_root, device="cpu")
+        dataset = get_task(space.task).load(data_root, device="cpu")
         batch_tensors = draw_proxy_batch(dataset, proxy_batch, seed=seed)
     evaluator = EvaluatorConfig(
         oracle=oracle,
@@ -1914,13 +2001,21 @@ def nas_search(
 )
 @click.option("--epochs", type=int, default=10, show_default=True)
 @click.option("--lr", type=float, default=None, help="Peak learning rate (default: recipe).")
-@click.option("--batch-size", type=int, default=256, show_default=True)
+@click.option(
+    "--batch-size", type=int, default=None, help="Training batch size (default: the task's)."
+)
 @click.option("--seed", type=int, default=0, show_default=True)
 @click.option(
     "--data-root",
     type=click.Path(path_type=Path),
     required=True,
-    help="CIFAR-10 directory (downloaded on first use).",
+    help="Dataset directory of the task (CIFAR-10 is downloaded on first use).",
+)
+@click.option(
+    "--task",
+    default=None,
+    help="Task to train on (see finn.nas.tasks). Default: the task of the run in RECORDS_DIR "
+    "(its config.json), else cifar10.",
 )
 @click.option("--device", default=None, help="Torch device (default: cuda if available).")
 @click.argument("records_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
@@ -1936,9 +2031,10 @@ def nas_groundtruth(
     selection: str,
     epochs: int,
     lr: float | None,
-    batch_size: int,
+    batch_size: int | None,
     seed: int,
     data_root: Path,
+    task: str | None,
     device: str | None,
     records_dir: Path,
     output_dir: Path,
@@ -1965,18 +2061,26 @@ def nas_groundtruth(
     # Late imports because we need prepare_finn to setup remaining dependencies first
     import torch
 
-    from finn.nas.data import load_cifar10
     from finn.nas.experiments.ground_truth import GroundTruthConfig, run_ground_truth
     from finn.nas.experiments.sampling import RECORDS_FILE
+    from finn.nas.tasks import get_task
     from finn.nas.train import TrainConfig
 
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
-    train_cfg = TrainConfig(epochs=epochs, batch_size=batch_size, seed=seed)
+    if task is None:
+        run_config = records_dir / "config.json"
+        task = "cifar10"
+        if run_config.exists():
+            task = json.loads(run_config.read_text()).get("space", {}).get("task", task)
+    task_def = get_task(task)
+    train_cfg = TrainConfig(**{**task_def.train_defaults, "epochs": epochs, "seed": seed})
+    if batch_size is not None:
+        train_cfg.batch_size = batch_size
     if lr is not None:
         train_cfg.lr = lr
     config = GroundTruthConfig(count=count, selection=selection, seed=seed, train=train_cfg)
-    dataset = load_cifar10(data_root, device=device)
+    dataset = task_def.load(data_root, device=device)
     records = records_dir / RECORDS_FILE
     if not records.exists():
         records = records_dir / "records.jsonl"

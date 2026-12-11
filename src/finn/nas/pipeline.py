@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from functools import partial
+from dataclasses import replace
 from pathlib import Path
 from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
@@ -22,7 +22,6 @@ from finn.analysis.fpgadataflow.dataflow_performance import dataflow_performance
 from finn.analysis.fpgadataflow.exp_cycles_per_layer import exp_cycles_per_layer
 from finn.analysis.fpgadataflow.folding_violations import folding_violations
 from finn.analysis.fpgadataflow.op_and_param_counts import aggregate_dict_keys, op_and_param_counts
-from finn.analysis.fpgadataflow.res_estimation import res_estimation
 from finn.builder.build_dataflow import resolve_build_steps
 from finn.builder.build_dataflow_config import DataflowBuildConfig, estimate_only_dataflow_steps
 from finn.nas.classify import (
@@ -33,7 +32,8 @@ from finn.nas.classify import (
     classify_unmapped,
     first_line,
 )
-from finn.nas.folding import make_policy
+from finn.nas.cost import make_cost_models, node_features
+from finn.nas.folding import TargetFpsFolding, make_policy
 from finn.nas.hashing import finn_version
 from finn.nas.logcapture import CapturedLogs, capture_finn_logs
 from finn.nas.result import EvalResult, FailureCategory
@@ -46,6 +46,7 @@ from finn.util.settings import get_settings, initialize_dummy_settings
 
 if TYPE_CHECKING:
     from finn.nas.config import OracleConfig
+    from finn.nas.cost import CostModel
 
 #: Build steps executed before folding, in order: the builder's estimate-only flow up to the
 #: folding step. Deriving the list keeps the oracle in sync when steps are added to the regular
@@ -201,45 +202,123 @@ def folding_snapshot(model: ModelWrapper) -> dict[str, dict[str, Any]]:
     return snapshot
 
 
-def device_fit(oc: OracleConfig, totals: dict[str, float]) -> dict[str, float]:
-    """Fraction of the configured board's resources the estimates would occupy."""
+def resource_budget(oc: OracleConfig) -> dict[str, float]:
+    """Return the resource budget of the oracle: explicit, or the board's usable capacity."""
+    if oc.resource_budget:
+        return {r: float(v) for r, v in oc.resource_budget.items() if float(v) > 0}
     if oc.board is None or oc.board not in platforms:
         return {}
     platform = platforms[oc.board]()
     available = available_resources_on_platform(platform, list(oc.considered_resources))
-    fit: dict[str, float] = {}
-    for res in oc.considered_resources:
-        capacity = available.get(res, 0) * oc.max_utilization
-        if capacity > 0:
-            fit[res] = float(totals.get(res, 0.0)) / capacity
-    return fit
+    budget = {r: available.get(r, 0) * oc.max_utilization for r in oc.considered_resources}
+    return {r: float(v) for r, v in budget.items() if v > 0}
+
+
+def device_fit(oc: OracleConfig, totals: dict[str, float]) -> dict[str, float]:
+    """Fraction of the resource budget the estimates would occupy, per resource."""
+    return {r: float(totals.get(r, 0.0)) / cap for r, cap in resource_budget(oc).items()}
 
 
 def collect_estimates(
-    model: ModelWrapper, cfg: DataflowBuildConfig, oc: OracleConfig, result: EvalResult
+    model: ModelWrapper,
+    cfg: DataflowBuildConfig,
+    oc: OracleConfig,
+    result: EvalResult,
+    cost_models: list[CostModel] | None = None,
 ) -> ModelWrapper:
-    """Fill the estimate fields of ``result`` (what ``step_generate_estimate_reports`` writes)."""
+    """Fill the estimate fields of ``result`` (what ``step_generate_estimate_reports`` writes).
+
+    Every cost model is evaluated and recorded; the one named by ``oc.cost_model`` provides
+    ``resources_total``. A cost model that is not the selected one may fail without failing
+    the candidate (its entry then carries the error).
+    """
     fpga_part = cfg._resolve_fpga_part()  # noqa: SLF001
+    clk_ns = float(cfg.synth_clk_period_ns)
     ops = model.analysis(op_and_param_counts)
     result.op_and_param_counts = {k: float(v) for k, v in ops.get("total", {}).items()}
     result.cycles_per_node = {k: int(v) for k, v in model.analysis(exp_cycles_per_layer).items()}
-    per_node = model.analysis(partial(res_estimation, fpgapart=fpga_part))
-    result.resources_per_node = {
-        n: {k: float(v) for k, v in r.items()} for n, r in per_node.items()
-    }
-    result.resources_total = aggregate_dict_keys(per_node)
+    result.estimates = {}
+    for cost_model in cost_models if cost_models is not None else make_cost_models(oc):
+        try:
+            per_node = cost_model.estimate(model, fpga_part, clk_ns)
+        except Exception as exc:
+            if cost_model.name == oc.cost_model:
+                raise
+            result.estimates[cost_model.name] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+            continue
+        result.estimates[cost_model.name] = {
+            "total": {k: float(v) for k, v in aggregate_dict_keys(per_node).items()},
+            "per_node": per_node,
+        }
+    selected = result.estimates[oc.cost_model]
+    result.cost_model = oc.cost_model
+    result.resources_per_node = selected["per_node"]
+    result.resources_total = selected["total"]
+    if oc.record_node_features:
+        try:
+            result.node_features = node_features(model, clk_ns)
+        except Exception as exc:  # the features are extra data, never a reason to fail
+            result.node_features = {"": {"error": f"{type(exc).__name__}: {exc}"[:300]}}
     model = model.transform(AnnotateCycles())
     perf = model.analysis(dataflow_performance)
     result.max_cycles = int(perf["max_cycles"])
     result.max_cycles_node = str(perf["max_cycles_node_name"])
     result.critical_path_cycles = int(perf["critical_path_cycles"])
-    clk_ns = float(cfg.synth_clk_period_ns)
     if result.max_cycles > 0:
         result.est_fps = (1e9 / clk_ns) / result.max_cycles
     result.est_latency_ns = result.critical_path_cycles * clk_ns
     result.device_fit = device_fit(oc, result.resources_total)
     result.folding = folding_snapshot(model)
     return model
+
+
+def sweep_throughput(
+    prefold: ModelWrapper,
+    cfg: DataflowBuildConfig,
+    oc: OracleConfig,
+    cost_models: list[CostModel],
+    logs: CapturedLogs,
+) -> list[dict[str, Any]]:
+    """Fold the candidate for every target of ``oc.throughput_sweep`` and estimate it.
+
+    ``prefold`` is the model in front of the folding step, so only folding, bit-width
+    minimization and the estimates are repeated per target. A point that cannot be evaluated
+    carries an ``error`` instead of failing the candidate.
+    """
+    points: list[dict[str, Any]] = []
+    saved_target = cfg.target_fps
+    plain = replace(oc, record_node_features=False)
+    minimize = resolve_build_steps(cfg, list_as_input=["step_minimize_bit_width"])[0]
+    try:
+        for target in oc.throughput_sweep:
+            point: dict[str, Any] = {"target_fps": int(target)}
+            try:
+                outcome = TargetFpsFolding(target_fps=int(target)).apply(prefold, cfg, logs)
+                folded = outcome.model
+                violations = folded.analysis(folding_violations, apply_to_subgraphs=True)
+                point["legal"] = not violations and not outcome.unhandled_op_types
+                folded = minimize(folded, cfg)
+                scratch = EvalResult()
+                collect_estimates(folded, cfg, plain, scratch, cost_models)
+                point["target_cycles"] = outcome.target_cycles
+                point["max_cycles"] = scratch.max_cycles
+                point["est_fps"] = scratch.est_fps
+                point["target_met"] = (
+                    scratch.max_cycles is not None
+                    and outcome.target_cycles is not None
+                    and scratch.max_cycles <= outcome.target_cycles
+                )
+                point["estimates"] = {
+                    name: entry.get("total", entry) for name, entry in scratch.estimates.items()
+                }
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:
+                point["error"] = f"{type(exc).__name__}: {first_line(exc)}"[:300]
+            points.append(point)
+    finally:
+        cfg.target_fps = saved_target
+    return points
 
 
 def run_pipeline(
@@ -341,6 +420,7 @@ def _run_stages(
     try:
         cfg = make_build_config(oc, cand_dir)
         policy = make_policy(oc.folding)
+        cost_models = make_cost_models(oc)
     except Exception as exc:
         return ("config", exc, None, None, None, None, None)
 
@@ -380,6 +460,7 @@ def _run_stages(
 
     notify("folding")
     t0 = time.perf_counter()
+    prefold = model
     try:
         outcome = policy.apply(model, cfg, logs)
     except (KeyboardInterrupt, SystemExit):
@@ -390,6 +471,7 @@ def _run_stages(
     timings["folding"] = time.perf_counter() - t0
     model = outcome.model
     result.throughput_target_missed = not outcome.target_met
+    result.target_cycles = outcome.target_cycles
     # The legality check of every hardware layer's folding (what step_apply_folding_config runs
     # for a folding file): SetFolding can produce foldings a layer cannot implement, which
     # otherwise only surface when code is generated.
@@ -434,13 +516,18 @@ def _run_stages(
     notify("estimate")
     t0 = time.perf_counter()
     try:
-        model = collect_estimates(model, cfg, oc, result)
+        model = collect_estimates(model, cfg, oc, result, cost_models)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:
         timings["estimate"] = time.perf_counter() - t0
         return ("estimate", exc, model, None, None, None, None)
     timings["estimate"] = time.perf_counter() - t0
+    if oc.throughput_sweep:
+        notify("sweep")
+        t0 = time.perf_counter()
+        result.throughput_sweep = sweep_throughput(prefold, cfg, oc, cost_models, logs)
+        timings["sweep"] = time.perf_counter() - t0
     if outcome.target_cycles is not None and result.max_cycles is not None:
         # The precise criterion: the slowest layer needs more cycles per frame than the target.
         result.throughput_target_missed = result.max_cycles > outcome.target_cycles
@@ -465,7 +552,7 @@ def _run_stages(
             None,
             None,
             FailureCategory.RESOURCE_BUDGET_EXCEEDED,
-            "Estimated resources exceed the board budget for: "
+            "Estimated resources exceed the budget for: "
             + ", ".join(f"{r} ({result.device_fit[r]:.2f}x)" for r in over),
             None,
             None,

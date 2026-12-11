@@ -1,4 +1,5 @@
 {
+  "task": "cifar10",
   "input_shape": [
     3,
     32,

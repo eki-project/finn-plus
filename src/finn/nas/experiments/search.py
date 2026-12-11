@@ -142,6 +142,7 @@ def _duplicate_of(original: CandidateEvaluation) -> CandidateEvaluation:
         hash=original.hash,
         result=copy.deepcopy(original.result),
         proxies=copy.deepcopy(original.proxies),
+        training=copy.deepcopy(original.training),
         params=original.params,
         nodes=original.nodes,
         seconds=0.0,
@@ -164,8 +165,8 @@ def run_search(
     population that keeps proposing known genotypes must not run forever. Duplicates are not
     re-evaluated but copy the earlier verdict (``meta["duplicate_of"]``).
     """
-    if "proxy" in search_config.objectives and not evaluator_config.compute_proxies:
-        raise ValueError('objective "proxy" needs compute_proxies=True on the evaluator')
+    if search_config.needs_proxies and not evaluator_config.compute_proxies:
+        raise ValueError("a proxy quality objective needs compute_proxies=True on the evaluator")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     records_path = out_dir / RECORDS_FILE

@@ -145,27 +145,29 @@ def run_sampling(
         f"{len(existing)} records exist, {len(pending)} of {count} genotypes to evaluate "
         f"({skipped} draws skipped: already evaluated or drawn twice)"
     )
+    # Records are written in the order the evaluations finish (``meta["index"]`` keeps the
+    # draw order): no worker waits for the slowest candidate of a batch.
     chunk = chunk_size or max(1, 4 * max(1, n_workers))
     t_start = time.perf_counter()
     evaluated = 0
+    feasible = 0
     with GenotypeEvaluator(
         evaluator_config, out_dir / "work", n_workers=n_workers, proxy_batch=proxy_batch
     ) as evaluator:
-        for start in range(0, len(pending), chunk):
-            batch = pending[start : start + chunk]
-            evaluations = evaluator.evaluate(
-                [g for _, g in batch], seeds=[seed * 100003 + i for i, _ in batch]
-            )
-            for (index, _), evaluation in zip(batch, evaluations, strict=True):
-                evaluation.meta = {"index": index, "seed": seed}
-            append_records(records_path, evaluations)
-            evaluated += len(batch)
-            feasible = sum(e.result.feasible for e in evaluations)
-            elapsed = time.perf_counter() - t_start
-            say(
-                f"{evaluated}/{len(pending)} evaluated, {feasible}/{len(batch)} feasible in "
-                f"this chunk, {elapsed / evaluated:.2f} s per candidate"
-            )
+        stream = evaluator.evaluate_stream(
+            [g for _, g in pending], seeds=[seed * 100003 + i for i, _ in pending]
+        )
+        for position, evaluation in stream:
+            evaluation.meta = {"index": pending[position][0], "seed": seed}
+            append_records(records_path, [evaluation])
+            evaluated += 1
+            feasible += evaluation.result.feasible
+            if evaluated % chunk == 0 or evaluated == len(pending):
+                elapsed = time.perf_counter() - t_start
+                say(
+                    f"{evaluated}/{len(pending)} evaluated, {feasible} feasible so far, "
+                    f"{elapsed / evaluated:.2f} s per candidate"
+                )
     summary = summarize(read_records(records_path))
     summary["skipped_draws"] = skipped
     (out_dir / SUMMARY_FILE).write_text(json.dumps(summary, indent=2))

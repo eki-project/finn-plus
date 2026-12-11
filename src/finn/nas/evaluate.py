@@ -14,7 +14,7 @@ import signal
 import tempfile
 import time
 import torch
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
@@ -26,7 +26,7 @@ from finn.nas.result import EvalResult, FailureCategory
 from finn.nas.threads import single_threaded_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     from finn.nas.space.genotype import Genotype
 
@@ -60,6 +60,9 @@ class CandidateEvaluation:
     result: EvalResult
     #: Zero-cost proxy scores (``finn.nas.zc.ProxyResult.to_dict()``), if computed.
     proxies: dict[str, Any] | None = None
+    #: Outcome of a training of the candidate (``finn.nas.train.TrainResult.to_dict()``), if
+    #: one was run, e.g. the short in-loop training behind a ``train:<epochs>`` quality signal.
+    training: dict[str, Any] | None = None
     params: int = 0
     nodes: int = 0
     seconds: float = 0.0
@@ -344,3 +347,59 @@ class GenotypeEvaluator:
             for g, s in zip(genotypes, seeds, strict=True)
         ]
         return [CandidateEvaluation.from_dict(f.result()) for f in futures]
+
+    def evaluate_stream(
+        self,
+        genotypes: Iterable[Genotype],
+        seeds: Sequence[int] | None = None,
+        max_in_flight: int | None = None,
+    ) -> Iterator[tuple[int, CandidateEvaluation]]:
+        """Evaluate ``genotypes`` and yield ``(index, evaluation)`` as each one finishes.
+
+        Unlike :meth:`evaluate` no worker waits for the slowest candidate of a batch: at most
+        ``max_in_flight`` (default: twice the workers) tasks are submitted at a time and a new
+        one follows every finished one, so the pool stays busy when evaluation times differ
+        by orders of magnitude. Results arrive out of order; ``index`` is the position of the
+        genotype in the input.
+        """
+        genotypes = list(genotypes)
+        if seeds is None:
+            seeds = list(range(len(genotypes)))
+        if self._pool is None:
+            for index, (genotype, seed) in enumerate(zip(genotypes, seeds, strict=True)):
+                yield index, evaluate_genotype(
+                    genotype,
+                    self.config,
+                    self.work_dir,
+                    seed,
+                    self.proxy_batch,
+                    self.calibration_inputs,
+                )
+            return
+        config_dict = self.config.to_dict()
+        limit = max_in_flight or max(1, 2 * self.n_workers)
+        tasks = iter(enumerate(zip(genotypes, seeds, strict=True)))
+        pending: dict[Any, int] = {}
+
+        def submit_next() -> bool:
+            """Submit the next genotype, if any is left."""
+            item = next(tasks, None)
+            if item is None:
+                return False
+            index, (genotype, seed) = item
+            assert self._pool is not None
+            future = self._pool.submit(
+                _worker_task, genotype, config_dict, str(self.work_dir), seed
+            )
+            pending[future] = index
+            return True
+
+        while len(pending) < limit and submit_next():
+            pass
+        while pending:
+            done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+            for future in done:
+                index = pending.pop(future)
+                yield index, CandidateEvaluation.from_dict(future.result())
+            while len(pending) < limit and submit_next():
+                pass

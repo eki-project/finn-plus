@@ -64,7 +64,9 @@ class SpaceConfig:
     to one); a weight of zero removes a production. Choice lists are sampled uniformly.
     """
 
-    #: Task: ``(C, H, W)`` of the network input and the number of output logits.
+    #: Name of the task (dataset) the space is built for, see ``finn.nas.tasks``.
+    task: str = "cifar10"
+    #: ``(C, H, W)`` of the network input and the number of output logits.
     input_shape: tuple[int, int, int] = (3, 32, 32)
     num_classes: int = 10
 

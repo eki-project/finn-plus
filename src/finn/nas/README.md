@@ -79,6 +79,30 @@ knobs, jobs and how to synthesize the exported fronts are described in
 
 Results of category `TIMEOUT`, `INTERNAL_ERROR` and `CONFIG_ERROR` are never cached.
 
+## Cost models, budget, throughput
+
+- **Cost models** (`finn.nas.cost`): every candidate is estimated with FINN's analytical models
+  and with each empirical QoR model set listed in `OracleConfig.qor_model_dirs` (name ->
+  directory of fitted `finn.qor` estimators; `--qor-model-dir NAME=DIR`). All of them are stored
+  in `EvalResult.estimates` (`{cost model: {"total": ..., "per_node": ...}}`); the one named by
+  `OracleConfig.cost_model` (`--cost-model`, default `analytical`) provides `resources_total`,
+  i.e. what a search optimizes and what the budget is checked against. `node_features` holds
+  the QoR feature row of every hardware node (the layout of a build's
+  `qor_node_features.json`), so a recorded candidate can be re-scored with any model set later.
+- **Budget**: `OracleConfig.resource_budget` (`--resource-budget LUT=20000,BRAM_18K=50`) is an
+  explicit budget for the listed resources; without it the budget is the capacity of the
+  configured board times `max_utilization`. `device_fit` is the share of the budget used.
+- **Throughput**: `FoldingSpec.target_fps` is a minimum on the estimated frame rate
+  (`max_cycles <= target_cycles`). With `require_target_met` a miss is infeasible
+  (`THROUGHPUT_TARGET_MISSED`); a faster folding is neither rejected nor rewarded.
+  `OracleConfig.throughput_sweep` (`--throughput-sweep 100,10000`) folds and estimates every
+  candidate for further targets as extra data (`EvalResult.throughput_sweep`); the verdict and
+  `resources_total` always belong to the configured target.
+- **Tasks** (`finn.nas.tasks`): a search space names its task (`SpaceConfig.task`); the task
+  provides the dataset loader and training defaults to all experiment drivers.
+- **Quality signal of a search** (`SearchConfig.quality`, `--quality`): `proxy:<measure>`,
+  `params` or `train:<epochs>` behind the `quality` objective (older name: `proxy`).
+
 ## How failures are classified
 
 FINN+ signals incompatibility in different ways: typed node errors (`FINNUnsupportedOpError`

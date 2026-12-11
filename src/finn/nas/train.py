@@ -13,10 +13,12 @@ import torch
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from finn.nas.data import augment, to_input
+from finn.nas.data import to_input
 from finn.nas.space.build import is_scale_parameter
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from finn.nas.data import ImageDataset
 
 
@@ -84,7 +86,7 @@ def _initial_logit_scale(
     """Return a learnable scalar that standardizes the logits of one training batch."""
     model.train()
     with torch.no_grad():
-        x = to_input(dataset.train_x[:batch_size].to(device))
+        x = dataset.to_input(dataset.train_x[:batch_size].to(device))
         std = float(model(x).float().std())
     value = 1.0 / std if math.isfinite(std) and std > 1e-6 else 1.0
     return torch.nn.Parameter(torch.tensor(value, device=device))
@@ -92,16 +94,23 @@ def _initial_logit_scale(
 
 @torch.no_grad()
 def accuracy(
-    model: torch.nn.Module, images: torch.Tensor, labels: torch.Tensor, batch_size: int = 1000
+    model: torch.nn.Module,
+    images: torch.Tensor,
+    labels: torch.Tensor,
+    batch_size: int = 1000,
+    input_fn: Callable[[torch.Tensor], torch.Tensor] = to_input,
 ) -> float:
-    """Top-1 accuracy of ``model`` (put into eval mode) on ``uint8`` images."""
+    """Top-1 accuracy of ``model`` (put into eval mode) on stored samples.
+
+    ``input_fn`` converts a stored batch to the network input (default: ``uint8`` images).
+    """
     was_training = model.training
     model.eval()
     device = next(model.parameters()).device
     correct = 0
     try:
         for start in range(0, images.shape[0], batch_size):
-            x = to_input(images[start : start + batch_size].to(device))
+            x = input_fn(images[start : start + batch_size].to(device))
             y = labels[start : start + batch_size].to(device)
             correct += int((model(x).argmax(dim=1) == y).sum().item())
     finally:
@@ -158,8 +167,8 @@ def train(
                     continue  # batch norm cannot handle a single sample
                 images = dataset.train_x[idx]
                 if cfg.augment:
-                    images = augment(images, generator)
-                x = to_input(images.to(device))
+                    images = dataset.augment(images, generator)
+                x = dataset.to_input(images.to(device))
                 y = dataset.train_y[idx].to(device)
                 for group in optimizer.param_groups:
                     group["lr"] = lr_at(step, total_steps, cfg)
@@ -180,7 +189,7 @@ def train(
                 break
             result.train_loss.append(running / max(1, batches))
             result.val_acc.append(
-                accuracy(model, dataset.val_x, dataset.val_y, cfg.eval_batch_size)
+                accuracy(model, dataset.val_x, dataset.val_y, cfg.eval_batch_size, dataset.to_input)
             )
             result.epochs_run += 1
             if cfg.max_seconds is not None and time.perf_counter() - t_start > cfg.max_seconds:
@@ -189,7 +198,9 @@ def train(
             result.final_val_acc = result.val_acc[-1]
             result.best_val_acc = max(result.val_acc)
         if eval_test and not result.diverged:
-            result.test_acc = accuracy(model, dataset.test_x, dataset.test_y, cfg.eval_batch_size)
+            result.test_acc = accuracy(
+                model, dataset.test_x, dataset.test_y, cfg.eval_batch_size, dataset.to_input
+            )
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:

@@ -38,9 +38,11 @@ if TYPE_CHECKING:
     from finn.nas.space import SearchSpace
     from finn.nas.space.genotype import Genotype
 
-#: Objective name -> Optuna direction. ``proxy`` is a zero-cost proxy score (higher is
-#: better); the others are resource estimates and the initiation interval (``max_cycles``).
+#: Objective name -> Optuna direction. ``quality`` is the quality signal of the candidate
+#: (higher is better, see ``SearchConfig.quality``; ``proxy`` is its older name); the others
+#: are resource estimates and the initiation interval (``max_cycles``).
 OBJECTIVE_DIRECTIONS: dict[str, str] = {
+    "quality": "maximize",
     "proxy": "maximize",
     "LUT": "minimize",
     "BRAM": "minimize",
@@ -91,6 +93,11 @@ POST_ESTIMATE_CATEGORIES = frozenset(
 )
 #: Number of violation levels: the stage groups plus the post-estimate group.
 VIOLATION_LEVELS = len(STAGE_GROUPS) + 1
+#: Objective names that stand for the quality signal.
+QUALITY_OBJECTIVES = frozenset({"quality", "proxy"})
+#: Kinds of quality signals: a zero-cost proxy (``proxy:<measure>``), the parameter count
+#: (``params``) or the validation accuracy after a short training (``train:<epochs>``).
+QUALITY_KINDS = ("proxy", "params", "train")
 
 
 @dataclass
@@ -118,6 +125,11 @@ class SearchConfig:
     objectives: list[str] = field(default_factory=lambda: ["proxy", "LUT", "BRAM", "cycles"])
     #: Zero-cost proxy measure behind the ``proxy`` objective.
     proxy: str = "nwot"
+    #: Quality signal behind the ``quality`` (or ``proxy``) objective: ``"proxy:<measure>"``,
+    #: ``"params"`` or ``"train:<epochs>"`` (best validation accuracy of a short training of
+    #: the feasible candidates, stored in ``CandidateEvaluation.training``). ``None`` means
+    #: ``"proxy:<proxy>"``.
+    quality: str | None = None
     feasibility: Literal["constraint", "discard"] = "constraint"
     violation: Literal["binary", "graded"] = "graded"
     #: Probability of mutating a child after crossover (a child identical to a parent is
@@ -144,6 +156,11 @@ class SearchConfig:
             raise ValueError(f"unknown violation kind {self.violation!r}")
         if self.population_size < 2:
             raise ValueError("population_size must be at least 2")
+        kind, _, arg = self.quality_spec.partition(":")
+        if kind not in QUALITY_KINDS or (kind == "proxy" and not arg):
+            raise ValueError(f"unknown quality signal {self.quality_spec!r}")
+        if kind == "train" and not (arg.isdigit() and int(arg) > 0):
+            raise ValueError(f"quality 'train:<epochs>' needs a positive epoch count: {arg!r}")
         for name in ("mutation_prob", "crossover_prob"):
             if not 0.0 <= getattr(self, name) <= 1.0:
                 raise ValueError(f"{name} must be within [0, 1]")
@@ -152,6 +169,27 @@ class SearchConfig:
     def directions(self) -> list[str]:
         """Optuna directions of the objectives, in order."""
         return [OBJECTIVE_DIRECTIONS[o] for o in self.objectives]
+
+    @property
+    def quality_spec(self) -> str:
+        """The quality signal as ``kind[:argument]`` (the proxy objective by default)."""
+        return self.quality if self.quality is not None else f"proxy:{self.proxy}"
+
+    @property
+    def has_quality_objective(self) -> bool:
+        """Whether one of the objectives is the quality signal."""
+        return any(o in QUALITY_OBJECTIVES for o in self.objectives)
+
+    @property
+    def train_epochs(self) -> int:
+        """Epochs of the in-loop training behind the quality objective (0: no training)."""
+        kind, _, arg = self.quality_spec.partition(":")
+        return int(arg) if kind == "train" and self.has_quality_objective else 0
+
+    @property
+    def needs_proxies(self) -> bool:
+        """Whether the quality objective is a zero-cost proxy score."""
+        return self.has_quality_objective and self.quality_spec.startswith("proxy:")
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dictionary."""
@@ -185,7 +223,30 @@ def violation_of(config: SearchConfig, result: EvalResult) -> float:
         return 0.0
     if config.violation == "binary":
         return 1.0
-    return 1.0 - violation_level(result) / VIOLATION_LEVELS
+    level = violation_level(result)
+    violation = 1.0 - level / VIOLATION_LEVELS
+    if level == VIOLATION_LEVELS - 1:
+        violation *= post_estimate_severity(result)
+    return violation
+
+
+def post_estimate_severity(result: EvalResult) -> float:
+    """Scale in ``(0.5, 1]`` of the last violation level: how far a candidate missed a limit.
+
+    A candidate that passed every step and only misses the throughput target or exceeds the
+    resource budget is graded by the factor it is off (logarithmically, saturating at 10x),
+    so the search is drawn towards the limit instead of seeing one flat penalty. Anything
+    without such a factor (strict code generation) counts as the full level.
+    """
+    ratio = 0.0
+    if result.failure_category == FailureCategory.THROUGHPUT_TARGET_MISSED:
+        if result.max_cycles and result.target_cycles:
+            ratio = result.max_cycles / result.target_cycles
+    elif result.failure_category == FailureCategory.RESOURCE_BUDGET_EXCEEDED:
+        ratio = max(result.device_fit.values(), default=0.0)
+    if ratio <= 1.0:
+        return 1.0
+    return 0.5 + 0.5 * min(1.0, math.log10(ratio))
 
 
 def proxy_score(evaluation: CandidateEvaluation, measure: str) -> float | None:
@@ -198,6 +259,21 @@ def proxy_score(evaluation: CandidateEvaluation, measure: str) -> float | None:
     return float(score)
 
 
+def quality_score(evaluation: CandidateEvaluation, spec: str) -> float | None:
+    """Return the quality signal ``spec`` of an evaluation, ``None`` if it is not available."""
+    kind, _, arg = spec.partition(":")
+    if kind == "proxy":
+        return proxy_score(evaluation, arg)
+    if kind == "params":
+        return float(evaluation.params)
+    if kind == "train":
+        accuracy = (evaluation.training or {}).get("best_val_acc")
+        if accuracy is None or not math.isfinite(accuracy):
+            return None
+        return float(accuracy)
+    raise ValueError(f"unknown quality signal {spec!r}")
+
+
 def objective_values(config: SearchConfig, evaluation: CandidateEvaluation) -> list[float] | None:
     """Return the objective vector of a feasible evaluation, ``None`` if it is infeasible."""
     result = evaluation.result
@@ -205,8 +281,8 @@ def objective_values(config: SearchConfig, evaluation: CandidateEvaluation) -> l
         return None
     values: list[float] = []
     for name in config.objectives:
-        if name == "proxy":
-            score = proxy_score(evaluation, config.proxy)
+        if name in QUALITY_OBJECTIVES:
+            score = quality_score(evaluation, config.quality_spec)
             values.append(MISSING_PROXY_VALUE if score is None else score)
         elif name == "cycles":
             values.append(float(result.max_cycles if result.max_cycles is not None else 0))

@@ -76,6 +76,10 @@ class TestSearchConfig:
             {"violation": "linear"},
             {"population_size": 1},
             {"mutation_prob": 1.5},
+            {"quality": "accuracy"},
+            {"quality": "proxy:"},
+            {"quality": "train:0"},
+            {"quality": "train:few"},
         ],
     )
     def test_rejects_bad_settings(self, kwargs: dict[str, Any]) -> None:
@@ -112,6 +116,31 @@ class TestViolation:
         assert violation_of(graded, EvalResult.failed("???", FailureCategory.INTERNAL_ERROR)) == 1.0
         assert violation_of(graded, EvalResult(feasible=True)) == 0.0
 
+    def test_post_estimate_violation_grows_with_the_miss(self) -> None:
+        graded = SearchConfig(violation="graded")
+        level = 1 / VIOLATION_LEVELS
+
+        def over_budget(fit: float) -> float:
+            result = EvalResult.failed("estimate", FailureCategory.RESOURCE_BUDGET_EXCEEDED)
+            result.device_fit = {"LUT": fit, "BRAM_18K": 0.1}
+            return violation_of(graded, result)
+
+        def too_slow(cycles: int) -> float:
+            result = EvalResult.failed("folding", FailureCategory.THROUGHPUT_TARGET_MISSED)
+            result.max_cycles, result.target_cycles = cycles, 1000
+            return violation_of(graded, result)
+
+        for miss in (over_budget, too_slow):
+            arg = (lambda f: f) if miss is over_budget else (lambda f: int(1000 * f))
+            values = [miss(arg(f)) for f in (1.01, 1.5, 3.0, 10.0, 50.0)]
+            assert values == sorted(values) and len(set(values[:4])) == 4
+            assert level / 2 < values[0] < values[3] == pytest.approx(level) == values[4]
+        # still below every candidate that failed an earlier stage
+        assert over_budget(100.0) < violation_of(
+            graded,
+            EvalResult.failed("step_minimize_bit_width", FailureCategory.DATATYPE_UNSUPPORTED),
+        )
+
     def test_binary(self) -> None:
         binary = SearchConfig(violation="binary")
         for stage, category in [
@@ -135,6 +164,35 @@ class TestViolation:
         evaluation.result = EvalResult.failed("export", FailureCategory.EXPORT_FAILED)
         assert objective_values(config, evaluation) is None
         assert INFEASIBLE_VALUE["maximize"] < MISSING_PROXY_VALUE < 0 < INFEASIBLE_VALUE["minimize"]
+
+    def test_quality_signals(self) -> None:
+        result = EvalResult(feasible=True, resources_total={"LUT": 10.0})
+        evaluation = CandidateEvaluation(
+            genotype={},
+            hash="x",
+            result=result,
+            proxies={"scores": {"synflow": 7.0}, "errors": {}},
+            params=1234,
+        )
+        proxy = SearchConfig(objectives=["quality", "LUT"], quality="proxy:synflow")
+        assert objective_values(proxy, evaluation) == [7.0, 10.0]
+        assert proxy.needs_proxies and proxy.train_epochs == 0
+        # the old objective name and the old proxy field keep working
+        legacy = SearchConfig(objectives=["proxy", "LUT"], proxy="synflow")
+        assert legacy.quality_spec == "proxy:synflow"
+        assert objective_values(legacy, evaluation) == [7.0, 10.0]
+        params = SearchConfig(objectives=["quality", "LUT"], quality="params")
+        assert objective_values(params, evaluation) == [1234.0, 10.0]
+        assert not params.needs_proxies
+        train = SearchConfig(objectives=["quality", "LUT"], quality="train:3")
+        assert train.train_epochs == 3 and not train.needs_proxies
+        assert objective_values(train, evaluation) == [MISSING_PROXY_VALUE, 10.0]
+        evaluation.training = {"best_val_acc": 0.42}
+        assert objective_values(train, evaluation) == [0.42, 10.0]
+        again = CandidateEvaluation.from_dict(json.loads(json.dumps(evaluation.to_dict())))
+        assert again.training == {"best_val_acc": 0.42}
+        # without a quality objective nothing is trained
+        assert SearchConfig(objectives=["LUT", "BRAM"], quality="train:3").train_epochs == 0
 
 
 @pytest.mark.util

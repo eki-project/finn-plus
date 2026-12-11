@@ -64,6 +64,19 @@ class TestEvaluator:
         again = type(local[0]).from_dict(json.loads(json.dumps(local[0].to_dict())))
         assert again.result.feasible and again.genotype == local[0].genotype
 
+    def test_stream_yields_every_evaluation_with_its_index(self, tmp_path: Path) -> None:
+        seeds = seed_genotypes()
+        genotypes = [seeds["mlp_like"], seeds["cnv_like"], seeds["mlp_like"]]
+        config = _evaluator_config(tmp_path)
+        with GenotypeEvaluator(config, tmp_path / "w0", n_workers=0) as evaluator:
+            local = dict(evaluator.evaluate_stream(genotypes))
+        with GenotypeEvaluator(config, tmp_path / "w2", n_workers=2) as evaluator:
+            pooled = dict(evaluator.evaluate_stream(genotypes, max_in_flight=2))
+        assert sorted(local) == sorted(pooled) == [0, 1, 2]
+        for index, genotype in enumerate(genotypes):
+            assert local[index].genotype == pooled[index].genotype == genotype
+            assert local[index].result.resources_total == pooled[index].result.resources_total
+
     def test_timeout_is_reported(self, tmp_path: Path) -> None:
         config = _evaluator_config(tmp_path, timeout_s=0.001)
         with GenotypeEvaluator(config, tmp_path / "w", n_workers=0) as evaluator:

@@ -66,6 +66,23 @@ class OracleConfig:
 
     considered_resources: tuple[str, ...] = ("LUT", "BRAM_18K", "URAM", "DSP")
     max_utilization: float = 0.7
+    #: Explicit resource budget, e.g. ``{"LUT": 20000, "BRAM_18K": 50}``. Replaces the
+    #: board-derived budget (capacity times ``max_utilization``) for the budget check; only
+    #: the listed resources are checked. Needed when the device is much larger than any
+    #: candidate or has no entry in ``finn.util.platforms``.
+    resource_budget: dict[str, float] | None = None
+    #: Cost model behind ``resources_total`` and the budget check: ``"analytical"`` or a key
+    #: of ``qor_model_dirs`` (see ``finn.nas.cost``).
+    cost_model: str = "analytical"
+    #: Empirical QoR model sets to evaluate for every candidate: name -> directory with fitted
+    #: ``finn.qor`` estimators. All of them are recorded in ``EvalResult.estimates``.
+    qor_model_dirs: dict[str, str] = field(default_factory=dict)
+    #: Record the QoR feature row of every hardware node (``EvalResult.node_features``).
+    record_node_features: bool = True
+    #: Additional throughput targets (frames per second) every candidate that reaches the
+    #: estimates is folded for as well (``EvalResult.throughput_sweep``). Folding and
+    #: estimation are a small fraction of an evaluation, the frontend is not repeated.
+    throughput_sweep: tuple[int, ...] = ()
     #: Unmapped nodes at the graph start/end (which FINN leaves to the host) count as
     #: infeasible, except pure layout ops such as the NCHW->NHWC input transpose. Off, a network
     #: without input quantizer passes with its entire first layer missing from the estimates.
@@ -81,6 +98,7 @@ class OracleConfig:
         """Convert to a JSON-serializable dictionary."""
         d = asdict(self)
         d["considered_resources"] = list(self.considered_resources)
+        d["throughput_sweep"] = list(self.throughput_sweep)
         return d
 
     @classmethod
@@ -92,6 +110,8 @@ class OracleConfig:
             kwargs["folding"] = FoldingSpec(**kwargs["folding"])
         if "considered_resources" in kwargs:
             kwargs["considered_resources"] = tuple(kwargs["considered_resources"])
+        if "throughput_sweep" in kwargs:
+            kwargs["throughput_sweep"] = tuple(int(t) for t in kwargs["throughput_sweep"])
         return cls(**kwargs)
 
     def hash_relevant(self) -> dict[str, Any]:
@@ -111,6 +131,10 @@ class OracleConfig:
             "dataflow_cfg_overrides": self.dataflow_cfg_overrides,
             "considered_resources": list(self.considered_resources),
             "max_utilization": self.max_utilization,
+            "resource_budget": self.resource_budget,
+            "cost_model": self.cost_model,
+            "qor_model_dirs": self.qor_model_dirs,
+            "throughput_sweep": list(self.throughput_sweep),
             "boundary_unmapped_is_failure": self.boundary_unmapped_is_failure,
             "float_interior_is_failure": self.float_interior_is_failure,
         }
