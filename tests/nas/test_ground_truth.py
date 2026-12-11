@@ -94,3 +94,49 @@ def test_run_ground_truth_trains_and_resumes(tmp_path: Path) -> None:
     # resuming trains nothing new
     again = run_ground_truth(records_path, tmp_path / "gt", config, dataset, "cpu")
     assert again["trained"] == 2
+
+
+@pytest.mark.util
+def test_selection_is_independent_of_the_training_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs that differ only in ``--epochs`` train the same candidates in the same order.
+
+    The training-fidelity study compares several ground-truth runs of one sampling run
+    candidate by candidate, so the selection must depend on the records, the count and the
+    selection mode only.
+    """
+    import finn.nas.experiments.ground_truth as ground_truth
+    from finn.nas.train import TrainResult
+
+    records = _records(14, feasible_every=1)
+    reference = select_candidates(records, GroundTruthConfig(count=5))
+    for epochs, seed in ((3, 0), (10, 0), (100, 0), (10, 7)):
+        config = GroundTruthConfig(count=5, seed=seed, train=TrainConfig(epochs=epochs, seed=seed))
+        assert [r.hash for r in select_candidates(records, config)] == [r.hash for r in reference]
+    # ... and the selection does not depend on the order of the records file.
+    shuffled = select_candidates(records[::-1], GroundTruthConfig(count=5))
+    assert [r.hash for r in shuffled] == [r.hash for r in reference]
+
+    def fake_train(
+        model: object, dataset: object, config: TrainConfig, device: object
+    ) -> TrainResult:
+        accuracy = 0.1 + 0.001 * config.epochs
+        return TrainResult(
+            val_acc=[accuracy],
+            final_val_acc=accuracy,
+            best_val_acc=accuracy,
+            epochs_run=config.epochs,
+        )
+
+    monkeypatch.setattr(ground_truth, "train", fake_train)
+    records_path = tmp_path / "samples.jsonl"
+    append_records(records_path, records)
+    trained = {}
+    for epochs in (3, 10, 100):
+        config = GroundTruthConfig(count=5, train=TrainConfig(epochs=epochs))
+        run_ground_truth(records_path, tmp_path / f"gt{epochs}", config, None, "cpu")  # type: ignore[arg-type]
+        rows = [json.loads(line) for line in (tmp_path / f"gt{epochs}" / "training.jsonl").open()]
+        assert all(row["train"]["epochs_run"] == epochs for row in rows)
+        trained[epochs] = [row["hash"] for row in rows]
+    assert trained[3] == trained[10] == trained[100] == [r.hash for r in reference]
