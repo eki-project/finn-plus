@@ -1,0 +1,130 @@
+{
+  "graded_synflow": {
+    "description": "NSGA-II, infeasible candidates as graded constraint violations, synflow as quality, analytical cost",
+    "algorithm": "nsga2",
+    "feasibility": "constraint",
+    "violation": "graded",
+    "quality": "proxy:synflow",
+    "proxy": "synflow",
+    "cost_model": "analytical",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": false
+  },
+  "binary_synflow": {
+    "description": "as graded_synflow with the violation 1.0 for every infeasible candidate",
+    "algorithm": "nsga2",
+    "feasibility": "constraint",
+    "violation": "binary",
+    "quality": "proxy:synflow",
+    "proxy": "synflow",
+    "cost_model": "analytical",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": false
+  },
+  "discard_synflow": {
+    "description": "as graded_synflow with infeasible candidates discarded (no feedback)",
+    "algorithm": "nsga2",
+    "feasibility": "discard",
+    "violation": "graded",
+    "quality": "proxy:synflow",
+    "proxy": "synflow",
+    "cost_model": "analytical",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": false
+  },
+  "random_synflow": {
+    "description": "random search with the objectives of graded_synflow",
+    "algorithm": "random",
+    "feasibility": "constraint",
+    "violation": "graded",
+    "quality": "proxy:synflow",
+    "proxy": "synflow",
+    "cost_model": "analytical",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": false
+  },
+  "graded_params": {
+    "description": "as graded_synflow with the parameter count as quality",
+    "algorithm": "nsga2",
+    "feasibility": "constraint",
+    "violation": "graded",
+    "quality": "params",
+    "proxy": "synflow",
+    "cost_model": "analytical",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": false
+  },
+  "graded_train3": {
+    "description": "as graded_synflow with the validation accuracy after 3 epochs of training as quality",
+    "algorithm": "nsga2",
+    "feasibility": "constraint",
+    "violation": "graded",
+    "quality": "train:3",
+    "proxy": "synflow",
+    "cost_model": "analytical",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": true
+  },
+  "graded_synflow_emp": {
+    "description": "as graded_synflow with the empirical cost model emp",
+    "algorithm": "nsga2",
+    "feasibility": "constraint",
+    "violation": "graded",
+    "quality": "proxy:synflow",
+    "proxy": "synflow",
+    "cost_model": "emp",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": false
+  },
+  "graded_train3_emp": {
+    "description": "as graded_train3 with the empirical cost model emp",
+    "algorithm": "nsga2",
+    "feasibility": "constraint",
+    "violation": "graded",
+    "quality": "train:3",
+    "proxy": "synflow",
+    "cost_model": "emp",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": true
+  }
+}

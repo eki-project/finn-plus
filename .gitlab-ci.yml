@@ -86,48 +86,75 @@ variables:
     description: "Directory with the staged TabPFN checkpoint (tabpfn-v3.5-20260909.safetensors) as seen from the cluster; the job never downloads weights"
     value: "$OTUS_BENCHMARK_DIR_STORE/tabpfn_models"
   # NAS experiments (ci/.gitlab-nas.yml, see ci/nas/README.md). Setting NAS_CFG runs them in
-  # place of the test suite and the benchmarks.
+  # place of the test suite and the benchmarks. One pipeline is one (search space config, seed).
   NAS_CFG:
     description: "Run the NAS experiments: name of a search space config in ci/nas/ (e.g. default); leave empty for the regular pipeline"
     value: ""
+  NAS_ARMS:
+    description: "NAS: search arms to run, space separated names of ci/nas/arms.json (one search job each; empty = sampling only)"
+    value: "graded_synflow random_synflow"
   NAS_SAMPLE_COUNT:
     description: "NAS: random samples to draw through the oracle"
     value: "1000"
   NAS_BUDGET:
-    description: "NAS: trials per search variant"
+    description: "NAS: trials per search arm"
     value: "1000"
   NAS_POPULATION:
     description: "NAS: trials per generation"
     value: "50"
-  NAS_PROXY:
-    description: "NAS: zero-cost proxy used as search objective"
-    value: "synflow"
-  NAS_OBJECTIVES:
-    description: "NAS: search objectives (proxy, LUT, BRAM, URAM, DSP, cycles)"
-    value: "proxy,LUT,BRAM,cycles"
-  NAS_GT_COUNT:
-    description: "NAS: candidates trained for the proxy ground truth"
-    value: "50"
-  NAS_GT_EPOCHS:
-    description: "NAS: training epochs per candidate"
-    value: "10"
-  NAS_BOARD:
-    description: "NAS: oracle target board"
-    value: "Pynq-Z1"
-  NAS_CLK_PERIOD_NS:
-    description: "NAS: oracle clock period in ns"
-    value: "10"
-  NAS_TARGET_FPS:
-    description: "NAS: folding target (frames per second)"
-    value: "1000"
-  NAS_EVAL_TIMEOUT:
-    description: "NAS: time limit per candidate evaluation in seconds"
-    value: "300"
   NAS_SEED:
     description: "NAS: random seed of sampling, search and training"
     value: "0"
+  NAS_FPGA_PART:
+    description: "NAS: oracle target FPGA part"
+    value: "xczu28dr-ffvg1517-2-e"
+  NAS_BOARD:
+    description: "NAS: optional board (finn.util.platforms) for a board-derived resource budget when NAS_RESOURCE_BUDGET is empty; the part stays NAS_FPGA_PART"
+    value: ""
+  NAS_CLK_PERIOD_NS:
+    description: "NAS: oracle clock period in ns"
+    value: "5"
+  NAS_TARGET_FPS:
+    description: "NAS: throughput target of the folding in frames per second; strict, a candidate that misses it is infeasible"
+    value: "1000"
+  NAS_RESOURCE_BUDGET:
+    description: "NAS: explicit resource budget of the oracle as RESOURCE=VALUE[,...], e.g. LUT=20000,BRAM_18K=50 (empty = none)"
+    value: ""
+  NAS_THROUGHPUT_SWEEP:
+    description: "NAS: further throughput targets (fps, comma separated) every candidate is folded and estimated for as extra data, e.g. 100,10000 (empty = none)"
+    value: ""
+  NAS_QOR_SETS:
+    description: "NAS: empirical QoR model sets to snapshot and record for every candidate, space separated NAME=DIR, e.g. emp=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR (empty = analytical estimates only; arms with the cost model emp need a set named emp)"
+    value: ""
+  NAS_RESCORE_SETS:
+    description: "NAS: QoR model sets for the offline re-scoring of all recorded candidates on a GPU node, space separated NAME=DIR (may include the transformer, symbolic and tabpfn sets; empty = no re-scoring)"
+    value: ""
+  NAS_GT_COUNT:
+    description: "NAS: feasible random samples trained for the proxy ground truth"
+    value: "50"
+  NAS_GT_EPOCHS:
+    description: "NAS: training epochs per candidate of the proxy ground truth"
+    value: "10"
+  NAS_LONG_TRAIN_EPOCHS:
+    description: "NAS: run the long-training validation study: feasible random samples trained for 3, 10 and this many epochs (empty = off)"
+    value: ""
+  NAS_LONG_TRAIN_COUNT:
+    description: "NAS: candidates of the long-training validation study"
+    value: "50"
+  NAS_FRONT_TRAIN_EPOCHS_ALL:
+    description: "NAS: post-search training, epochs for every member of the Pareto fronts"
+    value: "3"
+  NAS_FRONT_TRAIN_EPOCHS_TOP:
+    description: "NAS: post-search training, epochs for the best NAS_FRONT_TRAIN_TOP members per arm"
+    value: "30"
+  NAS_FRONT_TRAIN_TOP:
+    description: "NAS: post-search training, front members per arm that get the longer training"
+    value: "100"
+  NAS_EVAL_TIMEOUT:
+    description: "NAS: time limit per candidate evaluation in seconds"
+    value: "300"
   NAS_WORKERS:
-    description: "NAS: parallel oracle worker processes per sampling/search job (about 2 GB each)"
+    description: "NAS: parallel oracle worker processes per sampling/CPU search job (about 2 GB each)"
     value: "48"
 
 workflow:

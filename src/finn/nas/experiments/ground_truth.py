@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from finn.nas.data import ImageDataset
     from finn.nas.evaluate import CandidateEvaluation
+    from finn.nas.train import TrainResult
 
 TRAINING_FILE = "training.jsonl"
 SUMMARY_FILE = "summary.json"
@@ -124,6 +125,27 @@ def read_training(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in f if line.strip()]
 
 
+def train_genotype(
+    genotype: dict[str, Any],
+    dataset: ImageDataset,
+    train_config: TrainConfig,
+    device: torch.device | str,
+    init_seed: int,
+) -> TrainResult:
+    """Build the network of ``genotype`` with weights seeded by ``init_seed`` and train it.
+
+    The one way a candidate is trained from scratch, shared by the ground truth and the
+    training-guided search (``finn.nas.experiments.search``).
+    """
+    import torch
+
+    from finn.nas.space.build import to_module
+
+    torch.manual_seed(init_seed)
+    model = to_module(genotype)
+    return train(model, dataset, train_config, device=device)
+
+
 def run_ground_truth(
     records_path: str | Path,
     out_dir: str | Path,
@@ -136,10 +158,6 @@ def run_ground_truth(
 
     Resumable: candidates with a training record in ``out_dir`` are skipped.
     """
-    import torch
-
-    from finn.nas.space.build import to_module
-
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / CONFIG_FILE).write_text(
@@ -154,9 +172,7 @@ def run_ground_truth(
     say(f"{len(selected)} candidates selected, {len(todo)} to train")
     t_start = time.perf_counter()
     for i, record in enumerate(todo):
-        torch.manual_seed(config.seed)
-        model = to_module(record.genotype)
-        result = train(model, dataset, config.train, device=device)
+        result = train_genotype(record.genotype, dataset, config.train, device, config.seed)
         row = {
             "hash": record.hash,
             "genotype": record.genotype,

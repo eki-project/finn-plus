@@ -260,14 +260,21 @@ def proxy_score(evaluation: CandidateEvaluation, measure: str) -> float | None:
 
 
 def quality_score(evaluation: CandidateEvaluation, spec: str) -> float | None:
-    """Return the quality signal ``spec`` of an evaluation, ``None`` if it is not available."""
+    """Return the quality signal ``spec`` of an evaluation, ``None`` if it is not available.
+
+    The accuracy of a training that raised an error or diverged is not available, whatever
+    the epochs before the failure reached.
+    """
     kind, _, arg = spec.partition(":")
     if kind == "proxy":
         return proxy_score(evaluation, arg)
     if kind == "params":
         return float(evaluation.params)
     if kind == "train":
-        accuracy = (evaluation.training or {}).get("best_val_acc")
+        training = evaluation.training or {}
+        if training.get("error") or training.get("diverged"):
+            return None
+        accuracy = training.get("best_val_acc")
         if accuracy is None or not math.isfinite(accuracy):
             return None
         return float(accuracy)

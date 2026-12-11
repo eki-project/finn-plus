@@ -1,39 +1,59 @@
 # NAS experiments on the cluster (child pipeline of "NAS (Manual)" in .gitlab-ci.yml, triggered
 # when NAS_CFG names a search space config in ci/nas/). See ci/nas/README.md.
 #
-# Stages: the random-sampling baseline and the four search variants run in parallel on CPU
-# nodes, the Pareto fronts and a slice of the feasible samples are exported for full builds, the
-# proxy ground truth trains candidates on a GPU node, and the report renders the figures and
-# copies everything to the persistent result store ($OTUS_NAS_RESULT_DIR_STORE, a scratch
-# directory writable from the compute nodes). The exported models are written to the store
-# directly and stay out of the job artifacts.
+# One pipeline is one (search space config = task, seed). The QoR model sets in use are
+# snapshotted first, then the random-sampling baseline and one search job per selected arm
+# (NAS_ARMS, the arms are defined in ci/nas/arms.json) run in parallel, the Pareto fronts and a
+# slice of the feasible samples are exported for full builds, GPU jobs train candidates (proxy
+# ground truth, long-training study, the fronts) and re-score the recorded candidates with
+# further QoR model sets, and the report renders the figures and copies everything to the
+# persistent result store ($OTUS_NAS_RESULT_DIR_STORE, a scratch directory writable from the
+# compute nodes). The model snapshot and the exported models are written to the store directly
+# and stay out of the job artifacts.
+#
+# Rules this file has to keep (tests/nas/test_ci_config.py checks the structural ones):
+# - A job that exists only for some pipelines (rules with "if") is listed with "optional: true"
+#   in the needs of its dependents; without it the pipeline is rejected when the job is absent.
+# - Export, the GPU jobs and the report run "when: always": they work on whatever finished, and
+#   a job in the needs of the report must never end up skipped, because GitLab starts a
+#   "when: always" job as soon as one of its needs is skipped, i.e. before the others finished.
+# - GitLab cannot build a parallel:matrix from a variable and matrix variables are unreliable
+#   in rules, so every arm of ci/nas/arms.json has its own short job below (same names).
+# - Jobs run in the node-local work directory ($PATH_WORKDIR, where the setup moved the
+#   checkout); GitLab collects artifacts from $CI_PROJECT_DIR/nas_artifacts only.
 include: ci/.gitlab-setup.yml
 
 stages:
+  - prepare
   - evaluate
   - export
-  - groundtruth
+  - train
   - report
 
 variables:
   NAS_CFG:
     description: "Search space config (ci/nas/<NAS_CFG>.json), usually provided by parent pipeline"
     value: ""
+  # The experiment knobs (NAS_ARMS, NAS_FPGA_PART, NAS_QOR_SETS, ...) are declared in
+  # .gitlab-ci.yml and forwarded by the parent pipeline.
   # Slurm sizing of the jobs (overridable as pipeline variables when triggering)
-  NAS_CPU_CORES: "64" # sampling and search: one oracle worker process per core (NAS_WORKERS)
+  NAS_CPU_CORES: "64" # sampling and CPU search arms: one oracle worker process per core (NAS_WORKERS)
   NAS_MEM: "160G" # about 2 GB per worker
-  NAS_SMALL_CPU_CORES: "8" # export and report
+  NAS_SMALL_CPU_CORES: "8" # snapshot, export and report
   NAS_SMALL_MEM: "32G"
   NAS_GPU_PARTITION: "gpu_a40" # the plain "gpu" partition is deprecated on Otus (redirects to gpu_h100)
   NAS_GPU_GRES: "gpu:a40:1"
   NAS_GPU_CPU_CORES: "16"
   NAS_GPU_MEM: "64G"
-  # Search variants (keep in sync with the parallel:matrix of "NAS Search" below)
-  NAS_SEARCH_VARIANTS: "nsga2_graded nsga2_binary nsga2_discard random"
-  # The variant whose Pareto front is trained for the outcome comparison in the report
-  NAS_OUTCOME_VARIANT: "nsga2_graded"
+  # Oracle worker processes of a search arm on a GPU node (training runs in the main process)
+  NAS_GPU_WORKERS: "12"
   # Feasible random samples exported for full builds (estimate-vs-synthesis fidelity)
   NAS_EXPORT_SAMPLES: "30"
+  # Front members exported per arm (0: the whole front)
+  NAS_EXPORT_FRONT_LIMIT: "0"
+  # Model generation directory of the QoR model store, for NAS_QOR_SETS / NAS_RESCORE_SETS
+  # values such as emp=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR (as in ci/.gitlab-bench.yml)
+  QOR_MODEL_SUBDIR: "v2"
 
 workflow:
   name: "nas_$NAS_CFG"
@@ -59,6 +79,22 @@ workflow:
     # Avoid fork-based multiprocessing (see "FINN Test Suite" in .gitlab-ci.yml)
     FINN_MP_START_METHOD: "spawn"
 
+# Slurm allocations: a full CPU node for the oracle workers, a small one, and a GPU node.
+.nas_node_cpu:
+  variables:
+    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $NAS_CPU_CORES --mem $NAS_MEM"
+
+.nas_node_small:
+  variables:
+    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $NAS_SMALL_CPU_CORES --mem $NAS_SMALL_MEM"
+
+.nas_node_gpu:
+  # The GitLab timer also runs while the job waits in the GPU queue (1-2.5 h for an A40, 3 h
+  # seen), so it is far above the default; the Slurm wall time alone bounds the run itself.
+  timeout: 24h
+  variables:
+    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $NAS_GPU_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --gres $NAS_GPU_GRES --cpus-per-task $NAS_GPU_CPU_CORES --mem $NAS_GPU_MEM"
+
 # Common preamble of every job: environment checks and the shared command line pieces.
 # Runs are written to the node-local work directory ($PATH_WORKDIR, where the setup moved the
 # checkout) and collected without their per-candidate build directories into
@@ -74,33 +110,126 @@ workflow:
         echo "ERROR: search space config ci/nas/$NAS_CFG.json not found (NAS_CFG=$NAS_CFG)"
         exit 1
       fi
+      # A misspelled arm would silently run nothing: every name of NAS_ARMS has to be an arm
+      python3 ci/nas/arm_args.py --check $NAS_ARMS
+      # The task (dataset) of the search space selects the dataset directory
+      NAS_TASK=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("task", "cifar10"))' "ci/nas/$NAS_CFG.json")
+      if [ ! -d "$OTUS_NAS_DATASET_DIR/$NAS_TASK" ]; then
+        echo "ERROR: no dataset directory $OTUS_NAS_DATASET_DIR/$NAS_TASK for the task $NAS_TASK of ci/nas/$NAS_CFG.json"
+        exit 1
+      fi
       NAS_OUT="$CI_PROJECT_DIR/nas_artifacts"
       NAS_RUN="$PATH_WORKDIR/nas_runs"
-      NAS_RESULT_NAME="${CI_PIPELINE_CREATED_AT:0:10}_${CI_COMMIT_SHORT_SHA}_${PARENT_PIPELINE_ID}_${NAS_CFG}"
+      NAS_RESULT_NAME="${CI_PIPELINE_CREATED_AT:0:10}_${CI_COMMIT_SHORT_SHA}_${PARENT_PIPELINE_ID}_${NAS_CFG}_s${NAS_SEED}"
       NAS_STORE="$OTUS_NAS_RESULT_DIR_STORE/$NAS_RESULT_NAME"
+      # Snapshot of the QoR model sets of this pipeline (written by "NAS Snapshot")
+      NAS_MODELS="$NAS_STORE/qor_models"
+      # Derived dataset tensors (e.g. the RadioML subset) are cached on the node
+      export FINN_NAS_DATA_CACHE="$PATH_WORKDIR/nas_data_cache"
       NAS_COMMON="--batch --dependency-path ./deps --build-path $FINN_BUILD_DIR --num-default-workers 1"
-      NAS_ORACLE="--board $NAS_BOARD --clk-period-ns $NAS_CLK_PERIOD_NS --target-fps $NAS_TARGET_FPS --eval-timeout $NAS_EVAL_TIMEOUT"
-      NAS_DATA="--data-root $OTUS_NAS_DATASET_DIR/cifar10"
+      NAS_DATA="--data-root $OTUS_NAS_DATASET_DIR/$NAS_TASK"
       NAS_SPACE="--space-config ci/nas/$NAS_CFG.json"
-      mkdir -p "$NAS_OUT" "$NAS_RUN"
+      # Oracle target: part, clock, strict throughput target, optional budget and sweep
+      NAS_ORACLE="--fpga-part $NAS_FPGA_PART --clk-period-ns $NAS_CLK_PERIOD_NS --target-fps $NAS_TARGET_FPS --require-target-met --eval-timeout $NAS_EVAL_TIMEOUT"
+      if [ -n "$NAS_BOARD" ]; then NAS_ORACLE="$NAS_ORACLE --board $NAS_BOARD"; fi
+      if [ -n "$NAS_RESOURCE_BUDGET" ]; then NAS_ORACLE="$NAS_ORACLE --resource-budget $NAS_RESOURCE_BUDGET"; fi
+      if [ -n "$NAS_THROUGHPUT_SWEEP" ]; then NAS_ORACLE="$NAS_ORACLE --throughput-sweep $NAS_THROUGHPUT_SWEEP"; fi
+      # QoR model sets: "NAME=DIR ..." lists. Variables inside the directories (as in
+      # emp=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR) are expanded here if GitLab did not.
+      NAS_QOR_SETS=$(python3 -c 'import os; print(os.path.expandvars(os.environ.get("NAS_QOR_SETS", "")))')
+      NAS_RESCORE_SETS=$(python3 -c 'import os; print(os.path.expandvars(os.environ.get("NAS_RESCORE_SETS", "")))')
+      for item in $NAS_QOR_SETS $NAS_RESCORE_SETS; do
+        case "$item" in
+          *'$'*) echo "ERROR: undefined variable in the model set '$item' (NAS_QOR_SETS / NAS_RESCORE_SETS)"; exit 1 ;;
+          ?*=?*) ;;
+          *) echo "ERROR: model set '$item' is not NAME=DIR (NAS_QOR_SETS / NAS_RESCORE_SETS)"; exit 1 ;;
+        esac
+      done
+      # nas_set_names <set list>: the names of a "NAME=DIR ..." list
+      nas_set_names() {
+        local item
+        for item in $1; do printf '%s ' "${item%%=*}"; done
+      }
+      # nas_set_args <option> <set list>: "<option> NAME=<snapshot directory of NAME>" per set
+      nas_set_args() {
+        local item
+        for item in $2; do printf '%s %s=%s ' "$1" "${item%%=*}" "$NAS_MODELS/${item%%=*}"; done
+      }
+      # nas_require_sets <set list>: fail unless the snapshot of every set of the list exists
+      nas_require_sets() {
+        local item
+        for item in $1; do
+          if [ ! -d "$NAS_MODELS/${item%%=*}" ]; then
+            echo "ERROR: no snapshot of the QoR model set ${item%%=*} under $NAS_MODELS (did NAS Snapshot succeed?)"
+            return 1
+          fi
+        done
+      }
+      # Every candidate of the sampling and search runs is also estimated with these sets
+      NAS_QOR=$(nas_set_args --qor-model-dir "$NAS_QOR_SETS")
+      # PLACEHOLDERS: commands of the other NAS work packages, which are not part of this
+      # branch. Reconcile the command names and whether they take the common FINN options
+      # ($NAS_COMMON, as every command that prepares the FINN environment does) here when
+      # merging; the jobs below append the arguments noted behind each line.
+      NAS_CMD_SNAPSHOT="finn nas snapshot-models" # OUT_DIR --set NAME=DIR ...
+      NAS_CMD_RESCORE="finn nas rescore" # OUT_DIR --run RUN_DIR ... --set NAME=DIR ... --device cuda
+      NAS_CMD_TRAIN_FRONTS="finn nas train-fronts $NAS_COMMON" # OUT_DIR --run RUN_DIR ... --data-root DIR --device cuda --epochs-all N --epochs-top N --top N --seed S
+      mkdir -p "$NAS_OUT" "$NAS_RUN" "$FINN_NAS_DATA_CACHE"
       # nas_collect <run name>: copy a finished run to the artifacts without its work directory
       nas_collect() {
-        rm -rf "${NAS_RUN:?}/${1:?}/work"
+        if [ ! -d "$NAS_RUN/${1:?}" ]; then
+          echo "No output directory $NAS_RUN/$1, nothing to collect"
+          return 0
+        fi
+        rm -rf "${NAS_RUN:?}/$1/work"
         mkdir -p "$NAS_OUT/$1"
         cp -r "$NAS_RUN/$1/." "$NAS_OUT/$1/"
       }
+      # nas_search_runs: "--run <directory>" for every search run in the artifacts
+      nas_search_runs() {
+        local run
+        for run in "$NAS_OUT"/search_*/; do
+          if [ -f "$run/records.jsonl" ]; then printf '%s %s ' --run "${run%/}"; fi
+        done
+      }
       echo "Results of this pipeline are stored under $NAS_STORE"
 
-NAS Sample:
-  extends: .nas_job
-  stage: evaluate
-  variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $NAS_CPU_CORES --mem $NAS_MEM"
+# Copies of the QoR model sets in use, taken once at the start: the model store is overwritten
+# by every fit, and all later jobs of the pipeline (and its summaries) refer to the snapshot.
+NAS Snapshot:
+  extends: [.nas_job, .nas_node_small]
+  stage: prepare
+  rules:
+    - if: $NAS_QOR_SETS || $NAS_RESCORE_SETS
   script:
     - !reference [.nas_env, script]
     - |
+      sets=""
+      for item in $NAS_QOR_SETS $NAS_RESCORE_SETS; do
+        case " $sets " in
+          *" --set $item "*) ;; # the same set in both lists
+          *" --set ${item%%=*}="*) echo "ERROR: QoR model set ${item%%=*} is listed with two directories"; exit 1 ;;
+          *) sets="$sets --set $item" ;;
+        esac
+      done
+      mkdir -p "$NAS_STORE"
+      $NAS_CMD_SNAPSHOT "$NAS_MODELS" $sets
+      du -sh "$NAS_MODELS"
+
+NAS Sample:
+  extends: [.nas_job, .nas_node_cpu]
+  stage: evaluate
+  needs:
+    - job: Build
+      pipeline: $PARENT_PIPELINE_ID
+    - job: NAS Snapshot
+      optional: true
+  script:
+    - !reference [.nas_env, script]
+    - |
+      nas_require_sets "$NAS_QOR_SETS"
       status=0
-      finn nas sample $NAS_COMMON $NAS_ORACLE $NAS_DATA $NAS_SPACE \
+      finn nas sample $NAS_COMMON $NAS_ORACLE $NAS_QOR --cost-model analytical $NAS_DATA $NAS_SPACE \
         --count $NAS_SAMPLE_COUNT --seed $NAS_SEED --workers $NAS_WORKERS \
         "$NAS_RUN/sampling" || status=$?
       nas_collect sampling
@@ -109,57 +238,150 @@ NAS Sample:
     name: "nas_sampling"
     when: always
     paths:
-      - nas_artifacts/
+      - nas_artifacts/sampling/
 
-NAS Search:
-  extends: .nas_job
+# One search run: the arm NAS_ARM of ci/nas/arms.json. Arms that train their candidates extend
+# .nas_search_gpu (GPU node, fewer oracle workers).
+.nas_search:
+  extends: [.nas_job, .nas_node_cpu]
   stage: evaluate
+  needs:
+    - job: Build
+      pipeline: $PARENT_PIPELINE_ID
+    - job: NAS Snapshot
+      optional: true
   variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $NAS_CPU_CORES --mem $NAS_MEM"
-  parallel:
-    matrix:
-      - NAS_VARIANT: "nsga2_graded"
-        NAS_VARIANT_ARGS: "--algorithm nsga2 --feasibility constraint --violation graded"
-      - NAS_VARIANT: "nsga2_binary"
-        NAS_VARIANT_ARGS: "--algorithm nsga2 --feasibility constraint --violation binary"
-      - NAS_VARIANT: "nsga2_discard"
-        NAS_VARIANT_ARGS: "--algorithm nsga2 --feasibility discard"
-      - NAS_VARIANT: "random"
-        NAS_VARIANT_ARGS: "--algorithm random"
+    NAS_SEARCH_NODE: "cpu"
   script:
     - !reference [.nas_env, script]
     - |
+      arm_args=$(python3 ci/nas/arm_args.py "$NAS_ARM")
+      arm_cost_model=$(python3 ci/nas/arm_args.py --field cost_model "$NAS_ARM")
+      arm_gpu=$(python3 ci/nas/arm_args.py --field gpu "$NAS_ARM")
+      if [ "$arm_cost_model" != "analytical" ]; then
+        case " $(nas_set_names "$NAS_QOR_SETS") " in
+          *" $arm_cost_model "*) ;;
+          *)
+            echo "ERROR: arm $NAS_ARM uses the cost model '$arm_cost_model', but NAS_QOR_SETS ('$NAS_QOR_SETS') has no model set of that name"
+            exit 1
+            ;;
+        esac
+      fi
+      nas_require_sets "$NAS_QOR_SETS"
+      if [ "$NAS_SEARCH_NODE" = "gpu" ]; then
+        nvidia-smi
+        node_args="--workers $NAS_GPU_WORKERS --train-device cuda"
+      elif [ "$arm_gpu" = "1" ]; then
+        echo "ERROR: arm $NAS_ARM trains its candidates, its job has to extend .nas_search_gpu"
+        exit 1
+      else
+        node_args="--workers $NAS_WORKERS"
+      fi
       status=0
-      finn nas search $NAS_COMMON $NAS_ORACLE $NAS_DATA $NAS_SPACE $NAS_VARIANT_ARGS \
-        --budget $NAS_BUDGET --population $NAS_POPULATION --seed $NAS_SEED --workers $NAS_WORKERS \
-        --proxy $NAS_PROXY --objectives $NAS_OBJECTIVES \
-        "$NAS_RUN/search_$NAS_VARIANT" || status=$?
-      nas_collect "search_$NAS_VARIANT"
+      finn nas search $NAS_COMMON $NAS_ORACLE $NAS_QOR $NAS_DATA $NAS_SPACE $arm_args $node_args \
+        --budget $NAS_BUDGET --population $NAS_POPULATION --seed $NAS_SEED \
+        "$NAS_RUN/search_$NAS_ARM" || status=$?
+      nas_collect "search_$NAS_ARM"
       exit $status
   artifacts:
-    name: "nas_search_$NAS_VARIANT"
+    name: "nas_search_$NAS_ARM"
     when: always
     paths:
-      - nas_artifacts/
+      - nas_artifacts/search_$NAS_ARM/
+
+.nas_search_gpu:
+  extends: [.nas_search, .nas_node_gpu]
+  variables:
+    NAS_SEARCH_NODE: "gpu"
+
+# The arms: one job per entry of ci/nas/arms.json, selected by NAS_ARMS (space separated).
+"NAS Search: graded_synflow":
+  extends: .nas_search
+  variables:
+    NAS_ARM: graded_synflow
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )graded_synflow( |$)/'
+
+"NAS Search: binary_synflow":
+  extends: .nas_search
+  variables:
+    NAS_ARM: binary_synflow
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )binary_synflow( |$)/'
+
+"NAS Search: discard_synflow":
+  extends: .nas_search
+  variables:
+    NAS_ARM: discard_synflow
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )discard_synflow( |$)/'
+
+"NAS Search: random_synflow":
+  extends: .nas_search
+  variables:
+    NAS_ARM: random_synflow
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )random_synflow( |$)/'
+
+"NAS Search: graded_params":
+  extends: .nas_search
+  variables:
+    NAS_ARM: graded_params
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )graded_params( |$)/'
+
+"NAS Search: graded_train3":
+  extends: .nas_search_gpu
+  variables:
+    NAS_ARM: graded_train3
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )graded_train3( |$)/'
+
+"NAS Search: graded_synflow_emp":
+  extends: .nas_search
+  variables:
+    NAS_ARM: graded_synflow_emp
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )graded_synflow_emp( |$)/'
+
+"NAS Search: graded_train3_emp":
+  extends: .nas_search_gpu
+  variables:
+    NAS_ARM: graded_train3_emp
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )graded_train3_emp( |$)/'
 
 # QONNX exports of the Pareto fronts and of a slice of the feasible samples, with bench configs
 # that build them through to synthesis (dut nas_candidate). The models (gigabytes for large
 # fronts) are written to the result store directly, where the bench configs refer to them, so a
 # manual bench pipeline can use them as they are; only the records, summaries and bench configs
-# go to the job artifacts (for the front ground truth and the report).
+# go to the job artifacts (for the report).
 NAS Export:
-  extends: .nas_job
+  extends: [.nas_job, .nas_node_small]
   stage: export
   needs:
     - job: Build
       pipeline: $PARENT_PIPELINE_ID
     - job: NAS Sample
-    - job: NAS Search
+    - job: "NAS Search: graded_synflow"
+      optional: true
+    - job: "NAS Search: binary_synflow"
+      optional: true
+    - job: "NAS Search: discard_synflow"
+      optional: true
+    - job: "NAS Search: random_synflow"
+      optional: true
+    - job: "NAS Search: graded_params"
+      optional: true
+    - job: "NAS Search: graded_train3"
+      optional: true
+    - job: "NAS Search: graded_synflow_emp"
+      optional: true
+    - job: "NAS Search: graded_train3_emp"
+      optional: true
   rules:
     # Also run on failure of previous jobs to export partial results
     - when: always
-  variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $NAS_SMALL_CPU_CORES --mem $NAS_SMALL_MEM"
   script:
     - !reference [.nas_env, script]
     - |
@@ -167,7 +389,10 @@ NAS Export:
       nas_collect_export() {
         mkdir -p "$NAS_OUT/export/$1"
         for f in "$NAS_STORE/export/$1"/*; do
-          case "$f" in *.onnx | *.onnx.data) ;; *) cp "$f" "$NAS_OUT/export/$1/" ;; esac
+          case "$f" in
+            *.onnx | *.onnx.data) ;;
+            *) if [ -f "$f" ]; then cp "$f" "$NAS_OUT/export/$1/"; fi ;;
+          esac
         done
       }
       status=0
@@ -178,13 +403,17 @@ NAS Export:
       else
         echo "No sampling results, nothing to export"
       fi
-      for variant in $NAS_SEARCH_VARIANTS; do
-        if [ -f "$NAS_OUT/search_$variant/summary.json" ]; then
-          finn nas export $NAS_COMMON --select front --seed $NAS_SEED \
-            "$NAS_OUT/search_$variant" "$NAS_STORE/export/$variant" || status=$?
-          nas_collect_export "$variant"
+      # Whatever arms ran: every search run in the artifacts
+      for run in "$NAS_OUT"/search_*/; do
+        if [ ! -d "$run" ]; then continue; fi
+        arm=$(basename "$run")
+        arm=${arm#search_}
+        if [ -f "$run/summary.json" ]; then
+          finn nas export $NAS_COMMON --select front --limit $NAS_EXPORT_FRONT_LIMIT --seed $NAS_SEED \
+            "$NAS_OUT/search_$arm" "$NAS_STORE/export/$arm" || status=$?
+          nas_collect_export "$arm"
         else
-          echo "No results for search variant $variant, nothing to export"
+          echo "No finished search for arm $arm, nothing to export"
         fi
       done
       du -sh "$NAS_STORE/export" 2>/dev/null || true
@@ -198,8 +427,8 @@ NAS Export:
 # Proxy ground truth: short training of the feasible random samples on a GPU node and rank
 # correlation of every zero-cost proxy with the validation accuracy.
 NAS Ground Truth:
-  extends: .nas_job
-  stage: groundtruth
+  extends: [.nas_job, .nas_node_gpu]
+  stage: train
   needs:
     - job: Build
       pipeline: $PARENT_PIPELINE_ID
@@ -208,8 +437,6 @@ NAS Ground Truth:
     # Also run on failure of the sampling job (partial records), and never leave this job
     # skipped: GitLab starts the report as soon as one of its needs is skipped
     - when: always
-  variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $NAS_GPU_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --gres $NAS_GPU_GRES --cpus-per-task $NAS_GPU_CPU_CORES --mem $NAS_GPU_MEM"
   script:
     - !reference [.nas_env, script]
     - |
@@ -229,67 +456,199 @@ NAS Ground Truth:
     paths:
       - nas_artifacts/groundtruth/
 
-# The same training for the Pareto front of one search variant, for the outcome comparison
-# (accuracy of the front versus random feasible candidates) in the report.
-NAS Ground Truth (Front):
-  extends: .nas_job
-  stage: groundtruth
+# Long-training validation of the short trainings (only with NAS_LONG_TRAIN_EPOCHS): the same
+# feasible random samples (same seed, count and selection) trained for 3, 10 and
+# NAS_LONG_TRAIN_EPOCHS epochs, to correlate the short-training rankings with the converged one.
+NAS Long Training:
+  extends: [.nas_job, .nas_node_gpu]
+  stage: train
   needs:
     - job: Build
       pipeline: $PARENT_PIPELINE_ID
-    - job: NAS Export
+    - job: NAS Sample
   rules:
-    - when: always
-  variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $NAS_GPU_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --gres $NAS_GPU_GRES --cpus-per-task $NAS_GPU_CPU_CORES --mem $NAS_GPU_MEM"
+    - if: $NAS_LONG_TRAIN_EPOCHS
+      when: always
   script:
     - !reference [.nas_env, script]
     - |
-      front="$NAS_OUT/export/$NAS_OUTCOME_VARIANT"
-      if [ ! -f "$front/samples.jsonl" ]; then
-        echo "No exported front for $NAS_OUTCOME_VARIANT, skipping"
+      if [ ! -f "$NAS_OUT/sampling/samples.jsonl" ]; then
+        echo "No sampling records, skipping"
         exit 0
       fi
       status=0
-      finn nas groundtruth $NAS_COMMON $NAS_DATA --device cuda \
-        --selection first --count $NAS_GT_COUNT --epochs $NAS_GT_EPOCHS --seed $NAS_SEED \
-        "$front" "$NAS_RUN/groundtruth_front" || status=$?
-      nas_collect groundtruth_front
+      for epochs in 3 10 $NAS_LONG_TRAIN_EPOCHS; do
+        finn nas groundtruth $NAS_COMMON $NAS_DATA --device cuda \
+          --count $NAS_LONG_TRAIN_COUNT --epochs $epochs --seed $NAS_SEED \
+          "$NAS_OUT/sampling" "$NAS_RUN/long_train/epochs_$epochs" || status=$?
+      done
+      nas_collect long_train
       exit $status
   artifacts:
-    name: "nas_groundtruth_front"
+    name: "nas_long_train"
     when: always
     paths:
-      - nas_artifacts/groundtruth_front/
+      - nas_artifacts/long_train/
+
+# Post-search training of the Pareto fronts of all arms that ran, for the outcome comparison
+# (trained accuracy per LUT of the arms).
+NAS Train Fronts:
+  extends: [.nas_job, .nas_node_gpu]
+  stage: train
+  needs:
+    - job: Build
+      pipeline: $PARENT_PIPELINE_ID
+    - job: "NAS Search: graded_synflow"
+      optional: true
+    - job: "NAS Search: binary_synflow"
+      optional: true
+    - job: "NAS Search: discard_synflow"
+      optional: true
+    - job: "NAS Search: random_synflow"
+      optional: true
+    - job: "NAS Search: graded_params"
+      optional: true
+    - job: "NAS Search: graded_train3"
+      optional: true
+    - job: "NAS Search: graded_synflow_emp"
+      optional: true
+    - job: "NAS Search: graded_train3_emp"
+      optional: true
+  rules:
+    # Also run on failure of search jobs (the fronts of the others), and never skipped (see
+    # NAS Ground Truth)
+    - when: always
+  script:
+    - !reference [.nas_env, script]
+    - |
+      runs=$(nas_search_runs)
+      if [ -z "$runs" ]; then
+        echo "No search runs, nothing to train"
+        exit 0
+      fi
+      status=0
+      $NAS_CMD_TRAIN_FRONTS "$NAS_RUN/train_fronts" $runs $NAS_DATA --device cuda \
+        --epochs-all $NAS_FRONT_TRAIN_EPOCHS_ALL --epochs-top $NAS_FRONT_TRAIN_EPOCHS_TOP \
+        --top $NAS_FRONT_TRAIN_TOP --seed $NAS_SEED || status=$?
+      nas_collect train_fronts
+      exit $status
+  artifacts:
+    name: "nas_train_fronts"
+    when: always
+    paths:
+      - nas_artifacts/train_fronts/
+
+# Offline re-scoring of all recorded candidates (sampling and search runs) with further QoR
+# model sets on a GPU node (only with NAS_RESCORE_SETS). A set named tabpfn needs the tabpfn
+# package and the staged checkpoint, set up as for "QoR TabPFN" in ci/.gitlab-bench.yml.
+NAS Rescore:
+  extends: [.nas_job, .nas_node_gpu]
+  stage: train
+  needs:
+    - job: Build
+      pipeline: $PARENT_PIPELINE_ID
+    - job: NAS Snapshot
+      optional: true
+    - job: NAS Sample
+    - job: "NAS Search: graded_synflow"
+      optional: true
+    - job: "NAS Search: binary_synflow"
+      optional: true
+    - job: "NAS Search: discard_synflow"
+      optional: true
+    - job: "NAS Search: random_synflow"
+      optional: true
+    - job: "NAS Search: graded_params"
+      optional: true
+    - job: "NAS Search: graded_train3"
+      optional: true
+    - job: "NAS Search: graded_synflow_emp"
+      optional: true
+    - job: "NAS Search: graded_train3_emp"
+      optional: true
+  rules:
+    - if: $NAS_RESCORE_SETS
+      when: always
+  script:
+    - !reference [.nas_env, script]
+    - 'nvidia-smi || echo "WARNING - nvidia-smi not found, the model sets will predict on the CPU"'
+    - |
+      nas_require_sets "$NAS_RESCORE_SETS"
+      runs=$(nas_search_runs)
+      if [ -f "$NAS_OUT/sampling/samples.jsonl" ]; then runs="--run $NAS_OUT/sampling $runs"; fi
+      if [ -z "$runs" ]; then
+        echo "No runs, nothing to re-score"
+        exit 0
+      fi
+      case " $(nas_set_names "$NAS_RESCORE_SETS") " in
+        *" tabpfn "*)
+          finn-plus-venv/bin/pip install --quiet 'tabpfn~=9.2.0'
+          # the tabpfn package resolves bare checkpoint names against this directory
+          export TABPFN_MODEL_CACHE_DIR=$TABPFN_MODEL_DIR
+          # never start the license/download flow, even if a checkpoint name does not resolve
+          export TABPFN_NO_BROWSER=1
+          ;;
+      esac
+      status=0
+      $NAS_CMD_RESCORE "$NAS_RUN/rescore" $runs $(nas_set_args --set "$NAS_RESCORE_SETS") --device cuda || status=$?
+      nas_collect rescore
+      exit $status
+  artifacts:
+    name: "nas_rescore"
+    when: always
+    paths:
+      - nas_artifacts/rescore/
 
 # Figures and tables from whatever finished, then everything collected so far goes to the
-# result store (next to the exported models).
+# result store (next to the model snapshot and the exported models).
 NAS Report:
-  extends: .nas_job
+  extends: [.nas_job, .nas_node_small]
   stage: report
   needs:
     - job: Build
       pipeline: $PARENT_PIPELINE_ID
     - job: NAS Sample
-    - job: NAS Search
+    - job: "NAS Search: graded_synflow"
+      optional: true
+    - job: "NAS Search: binary_synflow"
+      optional: true
+    - job: "NAS Search: discard_synflow"
+      optional: true
+    - job: "NAS Search: random_synflow"
+      optional: true
+    - job: "NAS Search: graded_params"
+      optional: true
+    - job: "NAS Search: graded_train3"
+      optional: true
+    - job: "NAS Search: graded_synflow_emp"
+      optional: true
+    - job: "NAS Search: graded_train3_emp"
+      optional: true
     - job: NAS Export
     - job: NAS Ground Truth
-    - job: NAS Ground Truth (Front)
+    - job: NAS Long Training
+      optional: true
+    - job: NAS Train Fronts
+    - job: NAS Rescore
+      optional: true
   rules:
     # Also run on failure of previous jobs to report partial results
     - when: always
-  variables:
-    SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $NAS_SMALL_CPU_CORES --mem $NAS_SMALL_MEM"
   script:
     - !reference [.nas_env, script]
     - |
       args=""
-      [ -f "$NAS_OUT/sampling/samples.jsonl" ] && args="$args --sampling $NAS_OUT/sampling"
-      for variant in $NAS_SEARCH_VARIANTS; do
-        [ -f "$NAS_OUT/search_$variant/records.jsonl" ] && args="$args --search $NAS_OUT/search_$variant"
+      if [ -f "$NAS_OUT/sampling/samples.jsonl" ]; then args="$args --sampling $NAS_OUT/sampling"; fi
+      for run in "$NAS_OUT"/search_*/; do
+        if [ -f "$run/records.jsonl" ]; then args="$args --search ${run%/}"; fi
       done
-      [ -d "$NAS_OUT/groundtruth" ] && args="$args --groundtruth $NAS_OUT/groundtruth"
-      if [ -d "$NAS_OUT/groundtruth" ] && [ -d "$NAS_OUT/groundtruth_front" ]; then
+      if [ -d "$NAS_OUT/groundtruth" ]; then args="$args --groundtruth $NAS_OUT/groundtruth"; fi
+      # PLACEHOLDER: the outcome comparison of the report expects ground-truth directories
+      # (training.jsonl); "NAS Train Fronts" replaced the old front ground truth, so this
+      # only applies once its output (or a link to it) is provided as groundtruth_front. The
+      # report options for train_fronts/, long_train/ and rescore/ are added with their
+      # work packages.
+      if [ -f "$NAS_OUT/groundtruth/training.jsonl" ] && [ -f "$NAS_OUT/groundtruth_front/training.jsonl" ]; then
         args="$args --outcome-random $NAS_OUT/groundtruth --outcome-front $NAS_OUT/groundtruth_front"
       fi
       status=0

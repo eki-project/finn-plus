@@ -58,11 +58,12 @@ the oracle's flow through to synthesis, and `finn nas report` renders the figure
 
 ### Running the experiments on the CI
 
-A complete study (sampling baseline, the four search variants, export of the fronts, proxy
-ground truth on a GPU node, report) runs on the cluster as the `NAS (Manual)` child pipeline of
-the GitLab CI: trigger a pipeline with `NAS_CFG=<search space config in ci/nas/>`. Set-up,
-knobs, jobs and how to synthesize the exported fronts are described in
-[ci/nas/README.md](../../../ci/nas/README.md).
+A complete study on one (task, seed) (snapshot of the QoR model sets, sampling baseline, one
+search per selected arm of `ci/nas/arms.json`, export of the fronts, trainings and re-scoring
+on GPU nodes, report) runs on the cluster as the `NAS (Manual)` child pipeline of the GitLab
+CI: trigger a pipeline with `NAS_CFG=<search space config in ci/nas/>` and
+`NAS_ARMS=<arm names>`. Set-up, knobs, arms, jobs and how to synthesize the exported fronts are
+described in [ci/nas/README.md](../../../ci/nas/README.md).
 
 ## Result (`EvalResult`)
 
@@ -101,7 +102,11 @@ Results of category `TIMEOUT`, `INTERNAL_ERROR` and `CONFIG_ERROR` are never cac
 - **Tasks** (`finn.nas.tasks`): a search space names its task (`SpaceConfig.task`); the task
   provides the dataset loader and training defaults to all experiment drivers.
 - **Quality signal of a search** (`SearchConfig.quality`, `--quality`): `proxy:<measure>`,
-  `params` or `train:<epochs>` behind the `quality` objective (older name: `proxy`).
+  `params` or `train:<epochs>` behind the `quality` objective (older name: `proxy`). With
+  `train:<epochs>` the search trains every feasible candidate for a few epochs on
+  `--train-device` and optimizes its validation accuracy; the summary of a search reports the
+  compute it spent (`cost`: oracle CPU seconds, training seconds, wall time). See the
+  [experiments README](experiments/README.md).
 
 ## How failures are classified
 
