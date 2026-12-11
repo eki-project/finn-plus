@@ -5,12 +5,14 @@ the candidates of interest (the Pareto front of a search run, or feasible sample
 run) are rebuilt, calibrated and exported as QONNX the way the evaluator exported them, together
 with a benchmarking config for ``finn bench`` that builds every one of them with the oracle's
 flow (``dut: nas_candidate``) through to synthesis, and with their records so that
-``finn nas groundtruth`` can train them.
+``finn nas groundtruth`` can train them and ``finn nas fidelity`` can compare the estimates of
+every cost model with the synthesized designs.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import torch
 import yaml
 from pathlib import Path
@@ -40,11 +42,22 @@ BENCH_CONFIG_FILE = "bench_config.yml"
 EXPORT_SUMMARY_FILE = "export_summary.json"
 #: Records file of a search run (a sampling run writes :data:`RECORDS_FILE`).
 SEARCH_RECORDS_FILE = "records.jsonl"
-#: Build outputs requested by default: the estimates to compare against and a synthesized bitfile
-#: (post-synthesis resources, and a throughput measurement if the board is attached to the CI).
-DEFAULT_OUTPUTS: tuple[str, ...] = ("estimate_reports", "bitfile")
+#: Build outputs requested by default, what the fidelity study (``finn nas fidelity``) reads:
+#: the estimate reports, out-of-context synthesis of the stitched IP (which needs the stitched
+#: IP itself) and the simulated throughput. No bitfile: the shell is not part of the estimates.
+DEFAULT_OUTPUTS: tuple[str, ...] = (
+    "estimate_reports",
+    "stitched_ip",
+    "out_of_context_synth",
+    "rtlsim_performance",
+)
+#: Build outputs that involve the stitched IP; with one of them the stitched IP is also
+#: synthesized on its own for the per-instance resource report.
+STITCHED_IP_OUTPUTS = frozenset({"stitched_ip", "out_of_context_synth"})
 
 Selection = str  # "auto" | "front" | "feasible"
+Stratify = str  # "auto" | "first" | "params" | "LUT"
+STRATIFY_CHOICES = ("auto", "first", "params", "LUT")
 
 
 def build_steps(oracle: OracleConfig) -> list[str]:
@@ -64,37 +77,85 @@ def read_run(run_dir: Path) -> tuple[list[CandidateEvaluation], dict[str, Any], 
     return records, config, summary
 
 
+def spread_over_log_bins(
+    records: list[CandidateEvaluation], count: int, resource: str = "LUT"
+) -> list[CandidateEvaluation]:
+    """Pick ``count`` records spread over the range of an estimated resource.
+
+    The range of ``resources_total[resource]`` is cut into ``count`` logarithmically spaced
+    bins and every non-empty bin contributes the record closest to its centre; the picks left
+    over because bins are empty go to the fullest bins. Small and large designs are thereby
+    represented alike although most candidates are small. Deterministic; the result is
+    ordered by the resource.
+    """
+    if count <= 0 or count >= len(records):
+        return list(records)
+    logs = [
+        math.log10(max(float(r.result.resources_total.get(resource, 0.0)), 1.0)) for r in records
+    ]
+    low, high = min(logs), max(logs)
+    width = (high - low) / count
+    bins: list[list[tuple[float, str, CandidateEvaluation]]] = [[] for _ in range(count)]
+    for record, value in zip(records, logs, strict=True):
+        index = min(count - 1, int((value - low) / width)) if width > 0 else 0
+        centre = low + (index + 0.5) * width
+        bins[index].append((abs(value - centre), record.hash, record))
+    for members in bins:
+        members.sort(key=lambda member: member[:2])
+    chosen = [members[0][2] for members in bins if members]
+    depth = 1
+    by_size = sorted(range(count), key=lambda i: -len(bins[i]))
+    while len(chosen) < count:
+        for index in by_size:
+            if depth < len(bins[index]) and len(chosen) < count:
+                chosen.append(bins[index][depth][2])
+        depth += 1
+    return sorted(chosen, key=lambda r: (r.result.resources_total.get(resource, 0.0), r.hash))
+
+
 def select_records(
     records: list[CandidateEvaluation],
     summary: dict[str, Any],
     selection: Selection = "auto",
     limit: int = 0,
+    stratify: Stratify = "auto",
 ) -> list[CandidateEvaluation]:
     """Pick the feasible records to export, one per genotype.
 
-    ``"front"`` takes the Pareto front of a search run (from its summary, in trial order),
-    ``"feasible"`` the feasible records spread evenly over the parameter-count range (all of
-    them without a ``limit``), ``"auto"`` the front when the summary has one and the feasible
-    records otherwise. ``limit`` > 0 caps the number in both cases.
+    ``selection`` chooses the pool: ``"front"`` the Pareto front of a search run (from its
+    summary), ``"feasible"`` all feasible records, ``"auto"`` the front when the summary has
+    one and the feasible records otherwise. ``limit`` > 0 caps the number, and ``stratify``
+    says which ones are kept: ``"first"`` the first in record order, ``"params"`` evenly
+    spaced over the candidates sorted by parameter count, ``"LUT"`` spread over
+    logarithmically spaced bins of the estimated LUTs (:func:`spread_over_log_bins`), and
+    ``"auto"`` the first of a front and ``"params"`` for feasible records.
     """
     front = summary.get("pareto_front")
     if selection == "auto":
         selection = "front" if front is not None else "feasible"
+    if stratify not in STRATIFY_CHOICES:
+        raise ValueError(f"Unknown stratification {stratify!r} ({', '.join(STRATIFY_CHOICES)})")
     if selection == "front":
         if front is None:
             raise ValueError("The run's summary has no Pareto front (not a finished search run?)")
         wanted = {entry["hash"] for entry in front}
-        in_front = [r for r in records if r.hash in wanted]
-        config = GroundTruthConfig(
-            count=limit or len(in_front), selection="first", require_proxies=False
-        )
-        return select_candidates(in_front, config)
-    if selection != "feasible":
+        pool = [r for r in records if r.hash in wanted]
+        default = "first"
+    elif selection == "feasible":
+        pool = records
+        default = "params"
+    else:
         raise ValueError(f"Unknown selection {selection!r} (auto, front or feasible)")
+    stratify = default if stratify == "auto" else stratify
+    everything = GroundTruthConfig(count=len(pool), selection="first", require_proxies=False)
+    if stratify == "LUT":
+        return spread_over_log_bins(select_candidates(pool, everything), limit)
     config = GroundTruthConfig(
-        count=limit or len(records), selection="stratified", require_proxies=False
+        count=limit or len(pool),
+        selection="first" if stratify == "first" else "stratified",
+        require_proxies=False,
     )
-    return select_candidates(records, config)
+    return select_candidates(pool, config)
 
 
 def export_record(
@@ -122,10 +183,17 @@ def export_record(
 
 
 def bench_entry(
-    model_path: Path, oracle: OracleConfig, generate_outputs: Sequence[str] = DEFAULT_OUTPUTS
+    model_path: Path,
+    oracle: OracleConfig,
+    generate_outputs: Sequence[str] = DEFAULT_OUTPUTS,
+    instance_report: bool = True,
 ) -> dict[str, list[Any]]:
     """One ``finn bench`` parameter set building ``model_path`` as the oracle configured it.
 
+    Carries what makes the build the design the oracle estimated: device, clock, folding
+    target and the build knobs of the oracle configuration (the resource budget is not a
+    build setting). With ``instance_report`` and an output that involves the stitched IP, the
+    stitched IP is also synthesized on its own, which yields the per-instance resource report.
     Every value is a one-element list, the grid notation of the configs in ``ci/cfg/``.
     """
     params: dict[str, Any] = {
@@ -140,10 +208,17 @@ def bench_entry(
         "standalone_thresholds": oracle.standalone_thresholds,
         "max_multithreshold_bit_width": oracle.max_multithreshold_bit_width,
     }
+    if instance_report and STITCHED_IP_OUTPUTS & set(generate_outputs):
+        # hierarchical utilization report of the stitched IP (post_synth_resources_dcp.json):
+        # the only per-instance numbers of a build that stops before the bitfile
+        params["stitched_ip_gen_dcp"] = True
     if oracle.board is not None:
         params["board"] = oracle.board
-    elif oracle.fpga_part is not None:
+    if oracle.fpga_part is not None:
+        # `fpga_part` is the build setting; `part` keeps the bench runner (which otherwise
+        # assumes its default board) on the same device
         params["fpga_part"] = oracle.fpga_part
+        params["part"] = oracle.fpga_part
     if oracle.folding.kind == "target_fps":
         params["target_fps"] = oracle.folding.target_fps
     else:
@@ -161,19 +236,23 @@ def export_run(
     model_path_prefix: str | Path | None = None,
     generate_outputs: Sequence[str] = DEFAULT_OUTPUTS,
     progress: Callable[[str], None] | None = None,
+    stratify: Stratify = "auto",
+    instance_report: bool = True,
 ) -> dict[str, Any]:
     """Export the selected candidates of ``run_dir`` into ``out_dir``.
 
-    Writes ``<hash>.onnx`` per candidate, their records as ``samples.jsonl`` (the input of
-    ``finn nas groundtruth``), ``bench_config.yml`` for ``finn bench`` and a summary. The bench
-    config refers to the models under ``model_path_prefix`` when given (the directory the
-    exports are moved to before the builds run), otherwise under ``out_dir``.
+    Writes ``<hash>.onnx`` per candidate, their complete records as ``samples.jsonl`` (the
+    input of ``finn nas groundtruth``, ``finn nas rescore`` and ``finn nas fidelity``),
+    ``bench_config.yml`` for ``finn bench`` and a summary that carries the oracle settings
+    the candidates were evaluated with. The bench config refers to the models under
+    ``model_path_prefix`` when given (the directory the exports are moved to before the
+    builds run), otherwise under ``out_dir``.
     """
     run_dir = Path(run_dir)
     out_dir = Path(out_dir)
     records, config, summary = read_run(run_dir)
     evaluator = EvaluatorConfig.from_dict(config["evaluator"])
-    chosen = select_records(records, summary, selection, limit)
+    chosen = select_records(records, summary, selection, limit, stratify)
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = Path(model_path_prefix) if model_path_prefix is not None else out_dir.absolute()
     entries = []
@@ -183,7 +262,9 @@ def export_run(
         if progress is not None:
             progress(f"[{index + 1}/{len(chosen)}] exporting {name}")
         export_record(record, evaluator, out_dir / name, seed)
-        entries.append(bench_entry(prefix / name, evaluator.oracle, generate_outputs))
+        entries.append(
+            bench_entry(prefix / name, evaluator.oracle, generate_outputs, instance_report)
+        )
         candidates.append(
             {
                 "hash": record.hash,
@@ -192,6 +273,7 @@ def export_run(
                 "nodes": record.nodes,
                 "est_fps": record.result.est_fps,
                 "max_cycles": record.result.max_cycles,
+                "cost_model": record.result.cost_model,
                 "resources_total": record.result.resources_total,
             }
         )
@@ -208,8 +290,14 @@ def export_run(
     result = {
         "run_dir": str(run_dir),
         "selection": selection,
+        "stratify": stratify,
         "count": len(chosen),
         "model_path_prefix": str(prefix),
+        "generate_outputs": list(generate_outputs),
+        # what the candidates were evaluated with: target, clock, folding, budget, cost model
+        "oracle": evaluator.oracle.to_dict(),
+        "search": config.get("search"),
+        "cost_models": config.get("cost_models"),
         "candidates": candidates,
     }
     (out_dir / EXPORT_SUMMARY_FILE).write_text(json.dumps(result, indent=2))

@@ -1384,7 +1384,11 @@ def oracle_options(f: Callable) -> Callable[..., Any]:
             "qor_model_dirs",
             multiple=True,
             help="Empirical QoR model set to estimate every candidate with, as NAME=DIRECTORY "
-            "(directory with fitted finn.qor models). Repeatable; all sets are recorded.",
+            "(directory with fitted finn.qor models), or a composite of sets as "
+            "NAME=POLICY:SET[,SET...] with POLICY best or best_fast (best cross-validation "
+            "score per operator and resource; best_fast leaves out sets that cannot run in a "
+            "worker and, by default, tabpfn) and every SET the name of another --qor-model-dir "
+            "or MEMBER=DIRECTORY. Repeatable; all of them are recorded.",
         ),
         click.option(
             "--cost-model",
@@ -1441,12 +1445,12 @@ def make_oracle_config(
             raise click.UsageError(
                 "--resource-budget expects RESOURCE=VALUE[,RESOURCE=VALUE...]"
             ) from None
-    model_dirs: dict[str, str] = {}
-    for item in qor_model_dirs:
-        name, sep, directory = item.partition("=")
-        if not sep or not name or not directory:
-            raise click.UsageError("--qor-model-dir expects NAME=DIRECTORY")
-        model_dirs[name] = str(Path(directory).expanduser().absolute())
+    from finn.nas.config import parse_model_set_options
+
+    try:
+        model_dirs, composites = parse_model_set_options(qor_model_dirs)
+    except ValueError as exc:
+        raise click.UsageError(f"--qor-model-dir: {exc}") from None
     try:
         sweep = tuple(int(t) for t in throughput_sweep.split(",")) if throughput_sweep else ()
     except ValueError:
@@ -1472,6 +1476,7 @@ def make_oracle_config(
         streamline=streamline,  # type: ignore[arg-type]
         resource_budget=budget,
         qor_model_dirs=model_dirs,
+        cost_composites=composites,
         cost_model=cost_model,
         throughput_sweep=sweep,
         cache_path=str(cache_path.expanduser().absolute()) if cache_path is not None else None,
@@ -2122,9 +2127,27 @@ def nas_groundtruth(
 )
 @click.option(
     "--generate-outputs",
-    default=",".join(("estimate_reports", "bitfile")),
+    default="estimate_reports,stitched_ip,out_of_context_synth,rtlsim_performance",
     show_default=True,
-    help="Comma separated build outputs (DataflowOutputType names) for the bench config.",
+    help="Comma separated build outputs (DataflowOutputType names) for the bench config. The "
+    "default is what `finn nas fidelity` reads: estimates, out-of-context synthesis of the "
+    "stitched IP and the simulated throughput, no bitfile.",
+)
+@click.option(
+    "--stratify",
+    type=click.Choice(["auto", "first", "params", "LUT"]),
+    default="auto",
+    show_default=True,
+    help="Which candidates --limit keeps: the first, evenly spaced over the parameter count, "
+    "or spread over logarithmic bins of the estimated LUTs (auto: the first of a front, "
+    "params for feasible samples).",
+)
+@click.option(
+    "--instance-report/--no-instance-report",
+    default=True,
+    show_default=True,
+    help="Also synthesize the stitched IP on its own (stitched_ip_gen_dcp) for per-instance "
+    "resources, which the per-operator comparison of `finn nas fidelity` needs.",
 )
 @click.argument("run_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
@@ -2140,6 +2163,8 @@ def nas_export(
     seed: int,
     model_path_prefix: str | None,
     generate_outputs: str,
+    stratify: str,
+    instance_report: bool,
     run_dir: Path,
     output_dir: Path,
 ) -> None:
@@ -2178,10 +2203,13 @@ def nas_export(
             model_path_prefix=model_path_prefix,
             generate_outputs=outputs,
             progress=status,
+            stratify=stratify,
+            instance_report=instance_report,
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
-    rich.print({k: v for k, v in summary.items() if k != "candidates"})
+    hidden = ("candidates", "oracle", "search", "cost_models")
+    rich.print({k: v for k, v in summary.items() if k not in hidden})
     status(f"{summary['count']} candidates written to {output_dir}")
     sys.exit(0)
 
@@ -2261,6 +2289,202 @@ def nas_report(
     sys.exit(0)
 
 
+def _name_value_pairs(items: tuple[str, ...], option: str) -> dict[str, str]:
+    """Parse repeated ``NAME=VALUE`` option values into a dictionary."""
+    pairs: dict[str, str] = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if not sep or not name or not value:
+            raise click.UsageError(f"{option} expects NAME=VALUE, got {item!r}")
+        pairs[name] = value
+    return pairs
+
+
+@click.command(
+    name="snapshot-models",
+    help="Copy QoR model sets into OUTPUT_DIR/<NAME>/ (model files only) and write "
+    "OUTPUT_DIR/snapshot.json with a content hash per set and overall and the provenance of "
+    "every model. The model store is overwritten by every fit: jobs that load the snapshot "
+    "(--qor-model-dir NAME=OUTPUT_DIR/NAME) stay attributable. Running it again on an "
+    "existing snapshot verifies the hashes instead of copying.",
+)
+@click.option(
+    "--set",
+    "sets",
+    multiple=True,
+    required=True,
+    help="Model set to copy, as NAME=DIRECTORY. Repeatable.",
+)
+@click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
+def nas_snapshot_models(sets: tuple[str, ...], output_dir: Path) -> None:
+    """Freeze QoR model sets for a group of runs."""
+    from finn.nas.snapshot import snapshot_models
+
+    directories = {
+        name: str(Path(directory).expanduser().absolute())
+        for name, directory in _name_value_pairs(sets, "--set").items()
+    }
+    output_dir = output_dir.expanduser().absolute()
+    try:
+        snapshot = snapshot_models(output_dir, directories)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    rich.print(
+        {
+            "hash": snapshot["hash"],
+            "verified_existing": snapshot["verified"],
+            "source_changed": snapshot["source_changed"],
+            "sets": {
+                name: {"hash": entry["hash"], "models": entry["models"]}
+                for name, entry in snapshot["sets"].items()
+            },
+        }
+    )
+    if snapshot["source_changed"]:
+        warning(
+            "The source of "
+            + ", ".join(snapshot["source_changed"])
+            + " holds other models than the existing snapshot, which was kept."
+        )
+    status(f"Model snapshot {snapshot['hash'][:16]} in {output_dir}")
+    sys.exit(0)
+
+
+@click.command(
+    name="rescore",
+    help="Estimate the recorded candidates of sampling/search runs (or exports) with further "
+    "QoR model sets, offline and in batches over all candidates, from the node features in "
+    "the records. Writes into OUTPUT_DIR: rescored_<NAME>.jsonl per set (totals, per-node "
+    "values, analytical fallbacks), a comparison of all cost models (rank correlation, "
+    "ratios, overlap of the recomputed Pareto fronts), the coverage of the candidates by the "
+    "models and the distinct feature rows per operator as CSV. Sets whose dependencies are "
+    "missing are skipped.",
+)
+@click.option(
+    "--run",
+    "runs",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    multiple=True,
+    required=True,
+    help="Directory of a `finn nas sample`/`search` run or a `finn nas export`. Repeatable.",
+)
+@click.option(
+    "--set",
+    "sets",
+    multiple=True,
+    help="Model set to evaluate, as NAME=DIRECTORY, or a composite as NAME=POLICY:SET[,SET...] "
+    "(see --qor-model-dir of `finn nas sample`). Repeatable.",
+)
+@click.option(
+    "--device",
+    default=None,
+    help="Device for models that have one (TabPFN), e.g. cuda. Default: the model's choice.",
+)
+@click.option(
+    "--batch-size",
+    type=int,
+    default=4096,
+    show_default=True,
+    help="Feature rows per prediction call.",
+)
+@click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
+def nas_rescore(
+    runs: tuple[Path, ...],
+    sets: tuple[str, ...],
+    device: str | None,
+    batch_size: int,
+    output_dir: Path,
+) -> None:
+    """Re-score recorded candidates with other cost models."""
+    from rich.markdown import Markdown
+
+    from finn.nas.config import parse_model_set_options
+    from finn.nas.experiments.rescore import COMPARISON_FILE, run_rescore
+
+    try:
+        directories, composites = parse_model_set_options(sets)
+        output_dir = output_dir.expanduser().absolute()
+        summary = run_rescore(
+            output_dir,
+            [run.expanduser().absolute() for run in runs],
+            directories,
+            composites,
+            device=device,
+            batch_size=batch_size,
+            progress=status,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    Console().print(Markdown((output_dir / f"{COMPARISON_FILE}.md").read_text()))
+    for name, entry in summary["sets"].items():
+        if entry["status"] != "ok":
+            warning(f"Model set {name} was skipped: {entry['reason']}")
+    status(f"Re-scored estimates and reports written to {output_dir}")
+    sys.exit(0)
+
+
+@click.command(
+    name="fidelity",
+    help="Compare the estimates of every cost model with the synthesized candidates: join the "
+    "bench results in RESULTS_DIR (runs_output/run_<id>/reports/, directly or below "
+    "build_artifacts/) with the records of the `finn nas export` in EXPORT_DIR and write into "
+    "OUTPUT_DIR the error and rank correlation per cost model, resource and operator "
+    "category, the false-feasible rate, estimated against simulated throughput and scatter "
+    "plots.",
+)
+@click.option(
+    "--rescored",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    multiple=True,
+    help="rescored_<NAME>.jsonl of `finn nas rescore` to add as a cost model. Repeatable.",
+)
+@click.option(
+    "--budget",
+    default=None,
+    help="Resource budget for the false-feasible rate as RESOURCE=VALUE[,...]. Default: the "
+    "budget of the exported oracle configuration.",
+)
+@click.argument("export_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.argument("results_dir", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
+def nas_fidelity(
+    rescored: tuple[Path, ...],
+    budget: str | None,
+    export_dir: Path,
+    results_dir: Path,
+    output_dir: Path,
+) -> None:
+    """Fidelity of the cost models against synthesized candidates."""
+    from rich.markdown import Markdown
+
+    from finn.nas.experiments.fidelity import FIDELITY_FILE, run_fidelity
+
+    limits: dict[str, float] | None = None
+    if budget:
+        try:
+            limits = {
+                name: float(value)
+                for name, value in _name_value_pairs(tuple(budget.split(",")), "--budget").items()
+            }
+        except ValueError:
+            raise click.UsageError("--budget expects RESOURCE=VALUE[,RESOURCE=VALUE...]") from None
+    output_dir = output_dir.expanduser().absolute()
+    try:
+        run_fidelity(
+            export_dir.expanduser().absolute(),
+            results_dir.expanduser().absolute(),
+            output_dir,
+            rescored=[path.expanduser().absolute() for path in rescored],
+            budget=limits,
+            progress=status,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    Console().print(Markdown((output_dir / f"{FIDELITY_FILE}.md").read_text()))
+    status(f"Fidelity report written to {output_dir}")
+    sys.exit(0)
+
+
 def main() -> None:
     """Clicks entrypoint function."""
     # May replace the process image, so keep it first to not redo any work.
@@ -2290,6 +2514,9 @@ def main() -> None:
     nas.add_command(nas_groundtruth)
     nas.add_command(nas_export)
     nas.add_command(nas_report)
+    nas.add_command(nas_snapshot_models)
+    nas.add_command(nas_rescore)
+    nas.add_command(nas_fidelity)
     main_group.add_command(nas)
     try:
         main_group()

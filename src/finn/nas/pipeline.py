@@ -230,13 +230,22 @@ def collect_estimates(
 
     Every cost model is evaluated and recorded; the one named by ``oc.cost_model`` provides
     ``resources_total``. A cost model that is not the selected one may fail without failing
-    the candidate (its entry then carries the error).
+    the candidate (its entry then carries the error). With ``oc.record_node_features`` the
+    entry of an empirical cost model also lists where the analytical fallback applied
+    (``fallback``: node -> resource types the model did not serve).
     """
     fpga_part = cfg._resolve_fpga_part()  # noqa: SLF001
     clk_ns = float(cfg.synth_clk_period_ns)
     ops = model.analysis(op_and_param_counts)
     result.op_and_param_counts = {k: float(v) for k, v in ops.get("total", {}).items()}
     result.cycles_per_node = {k: int(v) for k, v in model.analysis(exp_cycles_per_layer).items()}
+    features: dict[str, dict[str, object]] | None = None
+    if oc.record_node_features:
+        try:
+            features = node_features(model, clk_ns)
+            result.node_features = features
+        except Exception as exc:  # the features are extra data, never a reason to fail
+            result.node_features = {"": {"error": f"{type(exc).__name__}: {exc}"[:300]}}
     result.estimates = {}
     for cost_model in cost_models if cost_models is not None else make_cost_models(oc):
         try:
@@ -250,15 +259,18 @@ def collect_estimates(
             "total": {k: float(v) for k, v in aggregate_dict_keys(per_node).items()},
             "per_node": per_node,
         }
+        fallback_of = getattr(cost_model, "fallback", None)
+        if fallback_of is not None and features is not None:
+            try:
+                result.estimates[cost_model.name]["fallback"] = fallback_of(features)
+            except Exception as exc:  # bookkeeping only
+                result.estimates[cost_model.name][
+                    "fallback_error"
+                ] = f"{type(exc).__name__}: {exc}"[:300]
     selected = result.estimates[oc.cost_model]
     result.cost_model = oc.cost_model
     result.resources_per_node = selected["per_node"]
     result.resources_total = selected["total"]
-    if oc.record_node_features:
-        try:
-            result.node_features = node_features(model, clk_ns)
-        except Exception as exc:  # the features are extra data, never a reason to fail
-            result.node_features = {"": {"error": f"{type(exc).__name__}: {exc}"[:300]}}
     model = model.transform(AnnotateCycles())
     perf = model.analysis(dataflow_performance)
     result.max_cycles = int(perf["max_cycles"])

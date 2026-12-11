@@ -20,6 +20,7 @@ from optuna.trial import TrialState
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from finn.nas.cost import cost_model_provenance  # WP-Q provenance
 from finn.nas.evaluate import CandidateEvaluation, GenotypeEvaluator
 from finn.nas.experiments.sampling import append_records, read_records, summarize
 from finn.nas.search import (
@@ -177,6 +178,7 @@ def run_search(
                 "evaluator": evaluator_config.to_dict(),
                 "search": search_config.to_dict(),
                 "n_workers": n_workers,
+                "cost_models": cost_model_provenance(evaluator_config.oracle),  # WP-Q provenance
             },
             indent=2,
         )
