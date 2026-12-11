@@ -720,7 +720,7 @@ def test_total_bits_cost_with_capacity_model():
     # register value 1 is depth 2, which fifo.sv builds with 5 slots
     assert cm.capacity(0, 1) == 5 and cm.capacity(0, 4) == 5 and cm.capacity(0, 5) == 6
     assert cm.cost_fifo(0, 1) == pytest.approx(5 * 8 / 8000)
-    assert cm.cost_fifo(1, 257) == pytest.approx(515 * 32 / 8000)  # depth 258: 512 BRAM rows
+    assert cm.cost_fifo(1, 257) == pytest.approx(514 * 32 / 8000)  # depth 258: 512 BRAM rows
     assert cm.cost_fifo(2, 999) == pytest.approx(1000 * 4 / 8000)  # narrow: LUTRAM, exact
     assert cm.cost_fifo(0, UNBOUNDED_DEPTH) == float("inf")
     assert cm.realize([1, 299, 999]) == (4, 512, 999)

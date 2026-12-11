@@ -10,12 +10,14 @@ variables:
     description: "Optional name to better identify this pipeline"
     value: ""
   TEST_SUITE:
-    description: "Select test suite to run"
+    description: "Select test suite to run (fifo_model_ci: only the TEG FIFO-sizing tests; milp_scaling: the MILP solver scaling experiments, no benchmark jobs)"
     value: "full_ci"
     options:
       - "none"
       - "quicktest_ci"
       - "full_ci"
+      - "fifo_model_ci"
+      - "milp_scaling"
   PYTEST_WORKERS:
     description: "Select number PyTest workers"
     value: "64"
@@ -61,6 +63,33 @@ variables:
   MANUAL_CFG_PATH:
     description: "Name (in ci/cfg/) or path (relative to LOCAL_CFG_DIR) of benchmarking config to run"
     value: ""
+  BENCH_PARAM_OVERRIDES:
+    description: "Optional JSON object of build parameters applied to every run of every bench job, e.g. {\"auto_fifo_depths\": true, \"auto_fifo_strategy\": \"abstract_sim\"} to run the regression suite with the TEG-based FIFO sizing"
+    value: ""
+  MILP_SCALING_PLAN:
+    description: "TEST_SUITE = milp_scaling: preset (smoke, cluster, cluster_full) or path of a plan file, see tests/fpgadataflow/teg/test_teg_milp_scaling.py"
+    value: "smoke"
+  MILP_SCALING_SOLVER:
+    description: "TEST_SUITE = milp_scaling: MILP solver (highs or gurobi)"
+    value: "gurobi"
+  MILP_SCALING_TIME_LIMIT:
+    description: "TEST_SUITE = milp_scaling: solver time limit per instance in seconds"
+    value: "3600"
+  MILP_SCALING_THREADS:
+    description: "TEST_SUITE = milp_scaling: solver threads (0: all cores of the node)"
+    value: "0"
+  MILP_SCALING_MEM_LIMIT_GB:
+    description: "TEST_SUITE = milp_scaling: soft memory limit of a solve in GB (Gurobi stops with its best solution)"
+    value: "600"
+  MILP_SCALING_SOLVER_PARAMS:
+    description: "TEST_SUITE = milp_scaling: JSON object of further Gurobi parameters (default root method: dual simplex)"
+    value: "{}"
+  MILP_SCALING_MAX_CONSTRAINTS:
+    description: "TEST_SUITE = milp_scaling: instances with more constraint rows are only sized, not solved (0: no limit)"
+    value: "0"
+  MILP_SCALING_TASKS:
+    description: "TEST_SUITE = milp_scaling: Slurm array tasks (one exclusive node each) that share the plan, longest instances first; 1: one node runs the whole plan"
+    value: "16"
   SAMPLE_COUNT:
     description: "Override the number of samples of every 'mode: sample' entry of the benchmarking config (empty = as configured)"
     value: ""
@@ -180,6 +209,12 @@ FINN Test Suite 2024.2:
     # Do not run if test suite has been deselected
     - if: $TEST_SUITE == "none"
       when: never
+    # The MILP scaling experiments are split over a Slurm job array: every task gets an
+    # exclusive node (comparable solve times) and takes the next instance of the plan
+    - if: $TEST_SUITE == "milp_scaling"
+      variables:
+        SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $PYTEST_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclusive --exclude $SLURM_EXCLUDE_NODES --array 0-$( expr $MILP_SCALING_TASKS - 1 ) --open-mode=append"
+      when: on_success
     # Always run, as long as there was no prior failure
     - when: on_success
   cache:
@@ -222,6 +257,9 @@ Bench (Manual):
     # Do not run on a schedule
     - if: $CI_PIPELINE_SOURCE == "schedule"
       when: never
+    # The MILP scaling experiments are a single long test job; no benchmark builds
+    - if: $TEST_SUITE == "milp_scaling"
+      when: never
     - if: $MANUAL_CFG_PATH != ""
   trigger:
     include: ci/.gitlab-bench.yml
@@ -237,6 +275,9 @@ Bench (Basic):
   rules:
     # Do not run on a schedule
     - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    # The MILP scaling experiments are a single long test job; no benchmark builds
+    - if: $TEST_SUITE == "milp_scaling"
       when: never
     - if: $MANUAL_CFG_PATH == ""
   trigger:
@@ -264,6 +305,12 @@ Bench (Extended):
   rules:
     # Do not run on a schedule
     - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    # The MILP scaling experiments are a single long test job; no benchmark builds
+    - if: $TEST_SUITE == "milp_scaling"
+      when: never
+    # The FIFO-model test suite is a targeted unit-test run; no microbenchmarks
+    - if: $TEST_SUITE == "fifo_model_ci"
       when: never
     # Do not run for PRs to dev (run only for pushes)
     - if: $CI_PIPELINE_SOURCE == "external_pull_request_event" && $CI_EXTERNAL_PULL_REQUEST_TARGET_BRANCH_NAME == "dev"

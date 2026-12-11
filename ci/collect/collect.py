@@ -82,7 +82,10 @@ def open_json_report(run_id: int, report_name: str, is_followup: bool = False) -
 
 
 def classify_run(params: dict) -> str:
-    """Classify a run as a standard build, a live FIFO-sizing build or its follow-up build."""
+    """Classify a run as a standard build, a live FIFO-sizing build or its follow-up build, or
+    a build with one of the model-based FIFO sizing strategies (abstract_sim, milp)."""
+    if params.get("auto_fifo_strategy") in ("abstract_sim", "milp"):
+        return "model_fifo"
     if params.get("auto_fifo_strategy") != "live_fifo":
         return "standard"
     # The follow-up build reuses the params of the live FIFO-sizing run with sizing disabled
@@ -546,7 +549,15 @@ class ExperimentComparator:
         "target_fps",
         "generate_outputs",
         "verify_steps",
+        # provenance of a follow-up build (original run id and selected search)
+        "followup_of_run",
+        "followup_search",
     }
+
+    # A build with a model-based FIFO sizing strategy (e.g. the regression suite run with
+    # BENCH_PARAM_OVERRIDES selecting abstract_sim) differs from its standard reference only
+    # in the sizing method; it is compared against that reference.
+    _MODEL_FIFO_IGNORED_PARAM_KEYS = frozenset({"auto_fifo_depths", "auto_fifo_strategy"})
 
     def __init__(self, dvc_logger: "DVCLoggerHelper", collect_cfg_path: Path) -> None:
         """Initialize with a DVC logger and the collection config path."""
@@ -665,9 +676,12 @@ class ExperimentComparator:
         # regression build of the same DUT (the reference pool contains standard runs only),
         # so the params that the sizing flow changes by design must not block the match.
         current_run_kind = classify_run((current_params or {}).get("params", {}) or {})
-        extra_ignored_keys = (
-            self._LIVE_FIFO_IGNORED_PARAM_KEYS if current_run_kind != "standard" else frozenset()
-        )
+        if current_run_kind == "standard":
+            extra_ignored_keys = frozenset()
+        elif current_run_kind == "model_fifo":
+            extra_ignored_keys = self._MODEL_FIFO_IGNORED_PARAM_KEYS
+        else:
+            extra_ignored_keys = self._LIVE_FIFO_IGNORED_PARAM_KEYS
         if extra_ignored_keys:
             print(
                 f"Run kind '{current_run_kind}': relaxing param matching, ignoring "
@@ -698,8 +712,9 @@ class ExperimentComparator:
                     newest_date = exp_date
                     newest_exp = (exp_name, exp_data)
         else:
-            # Only standard runs enforce the comparison, so do not cry ERROR for the others
-            level = "ERROR" if current_run_kind == "standard" else "WARNING"
+            # Only standard and model-based FIFO sizing runs enforce the comparison, so do not
+            # cry ERROR for the others
+            level = "ERROR" if current_run_kind in ("standard", "model_fifo") else "WARNING"
             print(
                 f"{level}: No matching experiments found with model_name {current_model_name} "
                 "and matching params"
@@ -937,12 +952,15 @@ if __name__ == "__main__":
         metadata_bench = open_json_report(run_id, "metadata_bench.json", args.followup)
         params = {"params": metadata_bench["params"]}
         run_kind = "live_fifo_followup" if args.followup else classify_run(metadata_bench["params"])
-        # Only standard builds are held against the regression tolerances of the compare tag.
+        # Standard builds and builds with a model-based FIFO sizing are held against the
+        # regression tolerances of the compare tag; live FIFO-sizing runs are informational.
         # Randomly sampled microbenchmark configurations are new by construction, so there is
         # no reference experiment they could be compared against.
         is_sampled = "sampling" in metadata_bench
         enforce_comparison = (
-            run_kind == "standard" and not is_sampled and not args.no_enforce_comparison
+            run_kind in ("standard", "model_fifo")
+            and not is_sampled
+            and not args.no_enforce_comparison
         )
         print(
             "Run %d classified as '%s'%s (enforce_comparison=%s)"
@@ -1260,42 +1278,54 @@ if __name__ == "__main__":
 
         # Prepare benchmarking config for follow-up runs after live FIFO-sizing
         if run_kind == "live_fifo":
-            # Choose the search strategy with the lowest fifo_size_total_kB
+            # Choose the cheapest result among the searches of the run. The searches write
+            # <strategy>/<stop condition>/fifo_sizing_report.json; results of the "both" stop
+            # condition are preferred (the research matrices run both), the others are used
+            # when a run has no "both" search (e.g. an interval-only comparison). The cost is
+            # the primitive cost of the configuration, which every search reports when the
+            # build exported the cost tables, whatever cost model it minimised; the realized
+            # storage (fifo_size_total_kB) otherwise.
             lfs_base_dir = (
                 Path(artifact_reports_dir("measurement", run_id))
                 / "experiment_fifosizing"
                 / "exp_itr_1"
             )
-            best_search_strategy = None
-            best_fifo_size = float("inf")
+            candidates = []
             if lfs_base_dir.is_dir():
-                for search_strategy in [p.name for p in lfs_base_dir.iterdir()]:
-                    sizing_report_path = (
-                        lfs_base_dir / search_strategy / "both" / "fifo_sizing_report.json"
+                for report_path in sorted(lfs_base_dir.glob("*/*/fifo_sizing_report.json")):
+                    with report_path.open() as f:
+                        sizing_report = json.load(f)
+                    candidates.append(
+                        {
+                            "dir": report_path.parent,
+                            "primitives": (sizing_report.get("primitive_cost") or {}).get("scalar"),
+                            "kB": sizing_report.get("fifo_size_total_kB", float("inf")),
+                        }
                     )
-                    if sizing_report_path.is_file():
-                        with sizing_report_path.open() as f:
-                            sizing_report = json.load(f)
-                        fifo_size = sizing_report.get("fifo_size_total_kB", float("inf"))
-                        if fifo_size < best_fifo_size:
-                            best_fifo_size = fifo_size
-                            best_search_strategy = search_strategy
+            candidates = [c for c in candidates if c["dir"].name == "both"] or candidates
+            use_primitives = bool(candidates) and all(
+                c["primitives"] is not None for c in candidates
+            )
+            selected_dir = None
+            best_cost = float("inf")
+            for c in candidates:
+                cost = c["primitives"] if use_primitives else c["kB"]
+                if cost < best_cost:
+                    best_cost, selected_dir = cost, c["dir"]
 
-            if best_search_strategy is None:
+            if selected_dir is None:
                 print(
                     "ERROR: No valid search strategy with fifo_sizing_report.json found in "
                     f"{lfs_base_dir}."
                 )
             else:
+                unit = "primitive cost" if use_primitives else "fifo_size_total_kB"
                 print(
-                    f"Selecting search strategy '{best_search_strategy}' with "
-                    f"fifo_size_total_kB={best_fifo_size:.2f}"
+                    f"Selecting search '{selected_dir.parent.name}/{selected_dir.name}' with "
+                    f"{unit}={best_cost:.2f}"
                 )
-                # copy the selected configs into a small GitLab artifact so the follow-up
-                # build (on another runner) does not depend on the exchange path layout
                 followup_inputs_dir = Path("followup_inputs") / f"run_{run_id}"
                 followup_inputs_dir.mkdir(parents=True, exist_ok=True)
-                selected_dir = lfs_base_dir / best_search_strategy / "both"
                 # str: the paths go into the JSON follow-up config
                 folding_config_path = str(followup_inputs_dir / "folding_config.json")
                 fifo_config_path = str(followup_inputs_dir / "fifo_config.json")
@@ -1323,6 +1353,13 @@ if __name__ == "__main__":
                 # the live FIFO sizing experiment config of the measured run (the default
                 # experiment config applies to a build without auto FIFO sizing).
                 configuration.pop("experiments_config", None)
+                # Provenance for the analysis scripts: the follow-up runs are numbered on their
+                # own, and the selected search is otherwise only visible in this job's log
+                # (unknown keys are not build options and are ignored by the build)
+                configuration["followup_of_run"] = [run_id]
+                configuration["followup_search"] = [
+                    f"{selected_dir.parent.name}/{selected_dir.name}"
+                ]
 
                 follow_up_bench_cfg.append(configuration)
 

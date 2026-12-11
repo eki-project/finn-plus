@@ -1,12 +1,19 @@
 """The capacity ``fifo.sv`` really builds for a requested FIFO depth.
 
 The synthesizable FIFO of FINN (``finn-rtllib/fifo/hdl/fifo.sv``) selects its storage by depth
-and width and rounds the capacity up to what that storage provides (its ``DEPTH_ACTUAL``):
-a shift register never has fewer than five slots, a block RAM FIFO holds whole primitives plus
-its read pipeline, a URAM FIFO at least 4096 rows plus its output queue. The live FIFO sizing
-driver configures every virtual FIFO with this capacity, so that a candidate configuration is
-evaluated as it will be built, and reports the storage of a configuration as the capacity
-times the data width ("realized bits").
+and width and rounds the capacity up to what that storage provides: a shift register never
+has fewer than five slots, a block RAM FIFO holds whole primitives plus its read pipeline, a
+URAM FIFO its address space plus its output queue. The live FIFO sizing driver configures
+every virtual FIFO with this capacity, so that a candidate configuration is evaluated as it
+will be built, and reports the storage of a configuration as the capacity times the data
+width ("realized bits").
+
+The capacity is the number of items the FIFO holds while its output is stalled, as measured
+in RTL simulation (``tests/fpgadataflow/teg/test_teg_fifo_capacity.py``). It is not the
+``DEPTH_ACTUAL`` parameter of the RTL, which sizes the occupancy counter and is an upper bound
+for the memory styles: a block RAM FIFO has no register behind its two read pipeline stages
+(one item less), and the read pipeline of a URAM FIFO only carries what the output queue has
+credit for, so it never holds a stalled item (``PIPE_DEPTH`` items less).
 
 This module is a dependency-free mirror of the RTL geometry for the PYNQ driver, which runs
 without finn. ``finn.util.fifo_cost.geometry`` is the other mirror; the finn test suite checks
@@ -35,6 +42,7 @@ BRAM_MIN_ABITS = 9
 URAM_MIN_ABITS = 12
 #: Slots of the output queue of a URAM FIFO.
 URAM_QDEPTH = 16
+BRAM_PIPE_DEPTH = 2
 
 
 def clog2(x: int) -> int:
@@ -75,10 +83,10 @@ def _memory_geometry(depth: int, is_uram: bool):
 def capacity(depth: int, width: int, requested: str = "auto") -> int:
     """The number of items a ``fifo.sv`` instance of the requested depth really holds.
 
-    ``DEPTH_ACTUAL`` of the RTL: ``max(depth, 5)`` for a shift register (four SRL stages at
-    least plus the output register), ``depth`` for LUTRAM, and for block RAM and URAM the
-    implemented address space (``2**lo + 2**hi``) plus the read pipeline (2 for BRAM, 3 or more
-    for URAM), the URAM output queue and the output register.
+    ``max(depth, 5)`` for a shift register (four SRL stages at least plus the output
+    register), ``depth`` for LUTRAM, the implemented address space (``2**lo + 2**hi``) plus
+    the two read pipeline stages for block RAM, and the address space plus the output queue
+    (``QDEPTH + 1``) for URAM. See the module docstring for the difference to ``DEPTH_ACTUAL``.
     """
     if depth < MIN_DEPTH:
         raise ValueError(f"depth must be at least {MIN_DEPTH}, got {depth}")
@@ -90,8 +98,24 @@ def capacity(depth: int, width: int, requested: str = "auto") -> int:
     is_uram = style == "ultra"
     lo, hi, _ = _memory_geometry(depth, is_uram)
     mem_impl = 2**lo + (2**hi if hi else 0)
-    pipe_depth = 3 + (2**lo - 1) // 8192 if is_uram else 2
-    return mem_impl + pipe_depth + (URAM_QDEPTH if is_uram else 0) + 1
+    return mem_impl + (URAM_QDEPTH + 1 if is_uram else BRAM_PIPE_DEPTH)
+
+
+def depth_actual(depth: int, width: int, requested: str = "auto") -> int:
+    """``DEPTH_ACTUAL`` of the RTL: the bound its occupancy counter is sized for.
+
+    Equal to :func:`capacity` for shift registers and LUTRAM, one above it for block RAM and
+    ``PIPE_DEPTH = 3 + (2**lo - 1) // 8192`` above it for URAM. Not a capacity; kept for
+    cross-checks against the RTL parameter.
+    """
+    style = resolve_style(depth, width, requested)
+    held = capacity(depth, width, requested)
+    if style == "block":
+        return held + 1
+    if style == "ultra":
+        lo, _, _ = _memory_geometry(depth, True)
+        return held + 3 + (2**lo - 1) // 8192
+    return held
 
 
 def plateau_top(depth: int, width: int, requested: str = "auto") -> int:

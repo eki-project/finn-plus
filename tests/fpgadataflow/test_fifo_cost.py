@@ -190,14 +190,16 @@ def test_geometry_mirrors_fifo_sv_localparams():
     # block: the smallest BRAM space is 512 rows, two pipeline stages
     g = geometry(258, 64)
     assert (g.style, g.abits_lo, g.abits_hi, g.mem_impl, g.pipe_depth) == ("block", 9, 0, 512, 2)
-    assert g.capacity == 512 + 2 + 0 + 1
+    assert g.depth_actual == 512 + 2 + 0 + 1
+    assert g.capacity == 512 + 2  # no register behind the two read pipeline stages
     # a non-power-of-two depth gets a hi space when that saves a primitive
     g = geometry(1100, 64)
     assert (g.abits_lo, g.abits_hi, g.mem_impl) == (10, 7, 1024 + 128)
     # ultra: 16 entries in the output queue, pipeline grows with the cascade
     g = geometry(2029, 64)
     assert (g.style, g.qdepth, g.pipe_depth, g.abits_lo) == ("ultra", 16, 3, 11)
-    assert g.capacity == 2048 + 3 + 16 + 1
+    assert g.depth_actual == 2048 + 3 + 16 + 1
+    assert g.capacity == 2048 + 16 + 1  # the free-running read pipeline holds no stalled item
     assert geometry(16384 + 17, 64).pipe_depth == 4
     # narrow words never leave LUTRAM with auto
     assert geometry(100000, 4).style == "distributed"
@@ -270,6 +272,7 @@ def test_driver_capacity_mirror_agrees_with_geometry():
                 geom = geometry(depth, width, style)
                 assert mirror.resolve_style(depth, width, style) == geom.style
                 assert mirror.capacity(depth, width, style) == geom.capacity
+                assert mirror.depth_actual(depth, width, style) == geom.depth_actual
             # the plateau tops are the depths after which the capacity changes
             caps = [geometry(d, width, style).capacity for d in range(MIN_DEPTH, 3002)]
             scan = [d for d in range(MIN_DEPTH, 3001) if d == 3000 or caps[d - 1] != caps[d - 2]]

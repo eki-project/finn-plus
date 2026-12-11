@@ -1,0 +1,417 @@
+# FIFO sizing method comparison: every DUT of live_fifosizing.yml is built once per sizing method
+# on the same commit, all minimising the FPGA primitive cost of fifo.sv (fifo_cost_model, LUT
+# equivalents of the target device) under the interval stop condition (the only one the
+# simulation- and model-based methods support):
+#   distributed_sim = SimFIFO, abstract_sim = TEG-Sim, milp = TEG-MILP (Gurobi, 2 h, instances
+#   above 5M constraint rows are not solved and fail the build on purpose: no silent fallback),
+#   live_fifo = LiveFIFO, branch-and-bound seeded by binary_largest_first, depth-first, 600 s
+#   (ci/experiments/fifosizing_compare.json).
+# The first three are measured in the Measurement job; LiveFIFO sizes on the board there and is
+# rebuilt with real FIFOs and measured in the follow-up stages (the name of this config contains
+# "live_fifo", which creates the follow-up jobs). Comparison against ci_known_good is not enforced
+# for this config (ci/.gitlab-bench.yml). scripts/compare_fifo_sizing_methods.py tabulates cost,
+# measured performance, effective FIFO sizing time and end-to-end build time per DUT and method.
+# All 52 runs (13 DUTs x 4 methods) use the same build node, so that the times are comparable
+# across DUTs as well: the size SimFIFO needs for MobileNet-v1, ResNet-18 and the language
+# transformer (as regression_large), exclusive. Launch with TEST_SUITE=none,
+# MANUAL_CFG_PATH=live_fifosizing_compare, PARALLEL_JOBS=26 (two runs per Slurm array task, built
+# one after the other), BENCH_CPU_CORES=128, BENCH_FINN_WORKERS=128, MEM_BENCH=512G,
+# SLURM_QOS=--exclusive. The node size favours the methods that scale with cores (SimFIFO's
+# simulations, HLS synthesis); TEG-Sim is single-threaded, Gurobi uses up to 32 threads and
+# LiveFIFO's search is bound by the board: state the node with the times.
+[
+    # KWS (MLP): SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["kws"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # KWS (MLP): LiveFIFO
+    {
+        "dut": ["kws"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Cybersecurity (MLP): SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["cybsec"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Cybersecurity (MLP): LiveFIFO
+    {
+        "dut": ["cybsec"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ tfc-w1a1: SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/tfc-w1a1_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/tfc-w1a1_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/tfc-w1a1_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["mnist"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ tfc-w1a1: LiveFIFO
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/tfc-w1a1_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/tfc-w1a1_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/tfc-w1a1_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["mnist"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ tfc-w2a2: SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/tfc-w2a2_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/tfc-w2a2_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/tfc-w2a2_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["mnist"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ tfc-w2a2: LiveFIFO
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/tfc-w2a2_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/tfc-w2a2_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/tfc-w2a2_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["mnist"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ cnv-w1a1: SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/cnv-w1a1_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/cnv-w1a1_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/cnv-w1a1_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["cifar"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ cnv-w1a1: LiveFIFO
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/cnv-w1a1_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/cnv-w1a1_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/cnv-w1a1_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["cifar"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ cnv-w2a2: SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/cnv-w2a2_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/cnv-w2a2_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/cnv-w2a2_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["cifar"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # BNN-PYNQ cnv-w2a2: LiveFIFO
+    {
+        "dut": ["bnn-pynq"],
+        "model_path": [models/bnn-pynq/cnv-w2a2_qonnx.onnx],
+        "folding_config_file": [models/bnn-pynq/cnv-w2a2_folding_config.json],
+        "specialize_layers_config_file": [models/bnn-pynq/cnv-w2a2_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["cifar"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # GTSRB (cnv-w1a1): SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["gtsrb"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # GTSRB (cnv-w1a1): LiveFIFO
+    {
+        "dut": ["gtsrb"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # VGG-10 (1D CNN, RadioML): SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["vgg10"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # VGG-10 (1D CNN, RadioML): LiveFIFO
+    {
+        "dut": ["vgg10"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Transformer: RadioML: SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["transformer"],
+        "model_path": ["models/transformer/finn-transformers/radioml/streamlined.onnx"],
+        "verify_input_npy": ["models/transformer/finn-transformers/radioml/inp.npy"],
+        "verify_expected_output_npy": ["models/transformer/finn-transformers/radioml/out.npy"],
+        "verify_steps": ["None"],
+        "target_fps": [95000],
+        "validation_dataset": ["radioml_transformer"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Transformer: RadioML: LiveFIFO
+    {
+        "dut": ["transformer"],
+        "model_path": ["models/transformer/finn-transformers/radioml/streamlined.onnx"],
+        "verify_input_npy": ["models/transformer/finn-transformers/radioml/inp.npy"],
+        "verify_expected_output_npy": ["models/transformer/finn-transformers/radioml/out.npy"],
+        "verify_steps": ["None"],
+        "target_fps": [95000],
+        "validation_dataset": ["radioml_transformer"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Transformer: vision: SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["transformer"],
+        "model_path": ["models/transformer/finn-transformers/vision/streamlined.onnx"],
+        "verify_input_npy": ["models/transformer/finn-transformers/vision/inp.npy"],
+        "verify_expected_output_npy": ["models/transformer/finn-transformers/vision/out.npy"],
+        "verify_steps": ["None"],
+        "target_fps": [1525],
+        "validation_dataset": ["cifar"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Transformer: vision: LiveFIFO
+    {
+        "dut": ["transformer"],
+        "model_path": ["models/transformer/finn-transformers/vision/streamlined.onnx"],
+        "verify_input_npy": ["models/transformer/finn-transformers/vision/inp.npy"],
+        "verify_expected_output_npy": ["models/transformer/finn-transformers/vision/out.npy"],
+        "verify_steps": ["None"],
+        "target_fps": [1525],
+        "validation_dataset": ["cifar"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # MobileNetV1 (ImageNet): SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["mobilenetv1"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # MobileNetV1 (ImageNet): LiveFIFO
+    {
+        "dut": ["mobilenetv1"],
+        "synth_clk_period_ns": [10],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # ResNet-18 (CIFAR-100): SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["resnet18"],
+        "model_path": [models/resnet18/resnet18_w3a3_cifar100.onnx],
+        "folding_config_file": [models/resnet18/resnet18_folding_config.json],
+        "specialize_layers_config_file": [models/resnet18/resnet18_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["cifar100"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # ResNet-18 (CIFAR-100): LiveFIFO
+    {
+        "dut": ["resnet18"],
+        "model_path": [models/resnet18/resnet18_w3a3_cifar100.onnx],
+        "folding_config_file": [models/resnet18/resnet18_folding_config.json],
+        "specialize_layers_config_file": [models/resnet18/resnet18_specialize_layers.json],
+        "synth_clk_period_ns": [10],
+        "validation_dataset": ["cifar100"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Transformer: language: SimFIFO, TEG-Sim, TEG-MILP
+    {
+        "dut": ["transformer"],
+        "model_path": ["models/transformer/finn-transformers/language/streamlined.onnx"],
+        "verify_input_npy": ["models/transformer/finn-transformers/language/inp.npy"],
+        "verify_expected_output_npy": ["models/transformer/finn-transformers/language/out.npy"],
+        "verify_steps": ["None"],
+        "target_fps": [1000],
+        "validation_dataset": ["tinystories"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["distributed_sim", "abstract_sim", "milp"],
+        "fifo_cost_model": ["primitives"],
+        # TEG-MILP only (ignored by the other two strategies)
+        "teg_milp_solver": ["gurobi"],
+        "teg_milp_time_limit": [7200],
+        "teg_milp_max_constraints": [5000000],
+        "teg_milp_fallback_to_abstract_sim": [False],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+
+    # Transformer: language: LiveFIFO
+    {
+        "dut": ["transformer"],
+        "model_path": ["models/transformer/finn-transformers/language/streamlined.onnx"],
+        "verify_input_npy": ["models/transformer/finn-transformers/language/inp.npy"],
+        "verify_expected_output_npy": ["models/transformer/finn-transformers/language/out.npy"],
+        "verify_steps": ["None"],
+        "target_fps": [1000],
+        "validation_dataset": ["tinystories"],
+        "auto_fifo_depths": [True],
+        "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_compare.json"],
+        "generate_outputs": [["estimate_reports", "bitfile", "pynq_driver", "deployment_package"]],
+    },
+]
