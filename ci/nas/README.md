@@ -3,29 +3,65 @@
 The NAS experiments (`src/finn/nas`, see its [README](../../src/finn/nas/README.md) and the
 [experiments README](../../src/finn/nas/experiments/README.md)) run on the PC² cluster through
 the GitLab mirror as a child pipeline (`ci/.gitlab-nas.yml`) of the regular pipeline. One
-pipeline is one study: the random-sampling baseline, the four search variants, the export of
-the Pareto fronts for full builds, the proxy ground truth and the report.
+pipeline is one study on one **(search space config = task, seed)**: a snapshot of the QoR
+model sets in use, the random-sampling baseline, one search run per selected **arm**, the export
+of the Pareto fronts for full builds, the GPU trainings (proxy ground truth, long-training
+study, the fronts), the offline re-scoring with further QoR model sets and the report. Several
+seeds or tasks are several pipelines.
 
 ## Prerequisites (once, by a maintainer)
 
-Two project CI/CD variables point to directories on the cluster that are visible from the
-Slurm nodes (nothing here is tracked with DVC):
+Project CI/CD variables point to directories on the cluster that are visible from the Slurm
+nodes (nothing here is tracked with DVC):
 
 | Variable | Content |
 |---|---|
-| `OTUS_NAS_DATASET_DIR` | Dataset directory on the cluster: `cifar10/` holds CIFAR-10 as torchvision lays it out (`cifar-10-batches-py/`, what `torchvision.datasets.CIFAR10(root)` downloads; the jobs do not rely on the download working on the nodes) and `radioml/data.hdf5` the RadioML 2018 dataset for a later extension of the search space |
-| `OTUS_NAS_RESULT_DIR_STORE` | Persistent result directory on a file system that is writable from the compute nodes (scratch); every pipeline writes a subdirectory `<date>_<sha>_<parent pipeline id>_<config>` with all records, exported models, figures and tables (the GitLab artifacts expire, this copy does not; the models are only kept here) |
+| `OTUS_NAS_DATASET_DIR` | Dataset directory on the cluster with one subdirectory per task (the `task` field of the search space config): `cifar10/` holds CIFAR-10 as torchvision lays it out (`cifar-10-batches-py/`, what `torchvision.datasets.CIFAR10(root)` downloads; the jobs do not rely on the download working on the nodes) and `radioml/data.hdf5` the RadioML 2018 dataset |
+| `OTUS_NAS_RESULT_DIR_STORE` | Persistent result directory on a file system that is writable from the compute nodes (scratch); every pipeline writes a subdirectory `<date>_<sha>_<parent pipeline id>_<config>_s<seed>` with all records, the model snapshot (`qor_models/`), exported models, figures and tables (the GitLab artifacts expire, this copy does not; the models are only kept here) |
+| `OTUS_QOR_MODEL_DIR_STORE` | The QoR model store of the benchmark pipelines; only needed when `NAS_QOR_SETS` / `NAS_RESCORE_SETS` refer to it |
+| `TABPFN_MODEL_DIR` (pipeline variable with a default) | Staged TabPFN checkpoint, only for re-scoring with a set named `tabpfn` |
 
 The jobs install the `nas` extra of the wheel (optuna, torchvision) on top of the regular CI
-venv (`.setup_nas_2024_2` in `ci/.gitlab-setup.yml`). Ground-truth training needs a GPU node of the
-Otus cluster (`NAS_GPU_PARTITION`, default `gpu_a40`, and `NAS_GPU_GRES`, default `gpu:a40:1`; the plain `gpu` partition is deprecated).
+venv (`.setup_nas_2024_2` in `ci/.gitlab-setup.yml`). Training and re-scoring need a GPU node of
+the Otus cluster (`NAS_GPU_PARTITION`, default `gpu_a40`, and `NAS_GPU_GRES`, default
+`gpu:a40:1`; the plain `gpu` partition is deprecated). GPU jobs wait 1-2.5 h in the A40 queue,
+so their GitLab timeout is 24 h.
+
+## Arms
+
+An arm is one search run: algorithm, feasibility handling, quality signal and cost model. The
+arms are data ([`arms.json`](arms.json)), `NAS_ARMS` selects the ones a pipeline runs (space
+separated) and `ci/.gitlab-nas.yml` has one job `NAS Search: <arm>` per arm. All arms optimize
+`quality,LUT,BRAM` (quality maximized) and record the zero-cost proxies of every candidate.
+
+| Arm | Algorithm | Infeasible candidates | Quality | Cost model | Node |
+|---|---|---|---|---|---|
+| `graded_synflow` | NSGA-II | graded constraint violation | `proxy:synflow` | analytical | CPU |
+| `binary_synflow` | NSGA-II | binary constraint violation | `proxy:synflow` | analytical | CPU |
+| `discard_synflow` | NSGA-II | discarded (no feedback) | `proxy:synflow` | analytical | CPU |
+| `random_synflow` | random search | recorded, no feedback | `proxy:synflow` | analytical | CPU |
+| `graded_params` | NSGA-II | graded | `params` (parameter count) | analytical | CPU |
+| `graded_train3` | NSGA-II | graded | `train:3` (validation accuracy after 3 epochs) | analytical | GPU |
+| `graded_synflow_emp` | NSGA-II | graded | `proxy:synflow` | `emp` (empirical QoR models) | CPU |
+| `graded_train3_emp` | NSGA-II | graded | `train:3` | `emp` | GPU |
+
+`python3 ci/nas/arm_args.py ARM` prints the `finn nas search` options of an arm (standard
+library only; `--list`, `--field NAME ARM`, `--check ARM...`). Arms with the cost model `emp`
+need a model set named `emp` in `NAS_QOR_SETS`; their job fails at once without it. A misspelled
+name in `NAS_ARMS` fails every job of the pipeline in its preamble.
+
+To add an arm: add the entry to `arms.json` and a job `NAS Search: <arm>` to
+`ci/.gitlab-nas.yml` that extends `.nas_search` (or `.nas_search_gpu` when the quality signal is
+`train:<epochs>`), and list the job as an optional need of `NAS Export`, `NAS Train Fronts`,
+`NAS Rescore` and `NAS Report`. `tests/nas/test_ci_config.py` fails until the two files agree.
 
 ## Launching a study
 
 Trigger a pipeline on the branch with `NAS_CFG` set to the name of a search space config in this
-directory (`default.json` is the built-in space, `finn.nas.space.SpaceConfig` as JSON; add a
-file per study variant). Setting `NAS_CFG` replaces the test suite and the benchmark child
-pipelines with the NAS child pipeline, so nothing else needs to be deselected:
+directory (`default.json` is the built-in CIFAR-10 space, `finn.nas.space.SpaceConfig` as JSON;
+its `task` field selects the dataset directory). Setting `NAS_CFG` replaces the test suite and
+the benchmark child pipelines with the NAS child pipeline, so nothing else needs to be
+deselected:
 
 ```bash
 # dry run first (prints the ref, the plan and the variables), then --yes
@@ -41,37 +77,103 @@ The first smoke run (pipeline 164363) waited about two hours in the Slurm queue 
 64-core allocations and then needed one minute of venv setup and five minutes of search per
 job, so the queue is the dominant cost of a study.
 
-Knobs (all pipeline variables with defaults in `.gitlab-ci.yml`; sizing of the Slurm jobs in
-`ci/.gitlab-nas.yml`):
+### Pilot recipes
+
+Pilot A (CIFAR-10 on the RFSoC part, both estimates recorded; one pipeline per seed). The model
+set directories are written with the cluster's variables in single quotes: they are expanded on
+the cluster, not by the local shell.
+
+```bash
+MODELS='$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR'
+for seed in 0 1; do
+python3 scripts/gitlab_ci.py trigger --ref feature/nas_oracle --name "nas pilot A seed $seed" \
+    --var NAS_CFG=default --var NAS_SEED=$seed \
+    --var NAS_FPGA_PART=xczu28dr-ffvg1517-2-e --var NAS_CLK_PERIOD_NS=5 --var NAS_TARGET_FPS=1000 \
+    --var NAS_RESOURCE_BUDGET=LUT=20000 --var NAS_THROUGHPUT_SWEEP=100,10000 \
+    --var "NAS_ARMS=graded_synflow random_synflow graded_synflow_emp" \
+    --var NAS_SAMPLE_COUNT=2000 --var NAS_BUDGET=2000 --var NAS_POPULATION=50 \
+    --var "NAS_QOR_SETS=emp=$MODELS" \
+    --var "NAS_RESCORE_SETS=emp=$MODELS transformer=$MODELS/transformer symbolic=$MODELS/symbolic tabpfn=$MODELS/tabpfn" \
+    --var NAS_EXPORT_SAMPLES=60
+done
+```
+
+Pilot B (quality signals: synflow, parameter count and 3-epoch training, with the long-training
+validation study):
+
+```bash
+for seed in 0 1; do
+python3 scripts/gitlab_ci.py trigger --ref feature/nas_oracle --name "nas pilot B seed $seed" \
+    --var NAS_CFG=default --var NAS_SEED=$seed \
+    --var NAS_RESOURCE_BUDGET=LUT=20000 --var NAS_THROUGHPUT_SWEEP=100,10000 \
+    --var "NAS_ARMS=graded_synflow graded_params graded_train3" \
+    --var NAS_SAMPLE_COUNT=2000 --var NAS_BUDGET=2000 --var NAS_POPULATION=50 \
+    --var NAS_LONG_TRAIN_EPOCHS=100 --var NAS_LONG_TRAIN_COUNT=50
+done
+```
+
+Pilot C (RadioML smoke test: the task works end to end; needs `ci/nas/radioml.json`):
+
+```bash
+python3 scripts/gitlab_ci.py trigger --ref feature/nas_oracle --name "nas pilot C radioml" \
+    --var NAS_CFG=radioml --var NAS_SAMPLE_COUNT=1000 \
+    --var "NAS_ARMS=graded_synflow random_synflow" --var NAS_GT_COUNT=50
+```
+
+The RFSoC part, the 5 ns clock and the strict 1000 fps target are the defaults; set
+`NAS_TARGET_FPS` and `NAS_RESOURCE_BUDGET` per task (they are not derived from the task).
+
+## Knobs
+
+All are pipeline variables with defaults in `.gitlab-ci.yml` (the Slurm sizing and the export
+limits in `ci/.gitlab-nas.yml`):
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `NAS_CFG` | (empty) | search space config `ci/nas/<NAS_CFG>.json`; its `task` selects `$OTUS_NAS_DATASET_DIR/<task>` |
+| `NAS_SEED` | 0 | seed of sampling, search and training (one pipeline per seed) |
+| `NAS_ARMS` | `graded_synflow random_synflow` | search arms to run (space separated, see above; empty: sampling only) |
 | `NAS_SAMPLE_COUNT` | 1000 | random samples through the oracle |
-| `NAS_BUDGET`, `NAS_POPULATION` | 1000, 50 | trials per search variant, trials per generation |
-| `NAS_PROXY`, `NAS_OBJECTIVES` | synflow, proxy,LUT,BRAM,cycles | search objectives |
-| `NAS_GT_COUNT`, `NAS_GT_EPOCHS` | 50, 10 | candidates trained for the proxy ground truth, epochs each |
-| `NAS_BOARD`, `NAS_CLK_PERIOD_NS`, `NAS_TARGET_FPS` | Pynq-Z1, 10, 1000 | oracle target |
+| `NAS_BUDGET`, `NAS_POPULATION` | 1000, 50 | trials per search arm, trials per generation |
+| `NAS_FPGA_PART`, `NAS_CLK_PERIOD_NS` | `xczu28dr-ffvg1517-2-e`, 5 | oracle target part and clock |
+| `NAS_TARGET_FPS` | 1000 | throughput target of the folding; strict (`--require-target-met`): a candidate that misses it is infeasible |
+| `NAS_RESOURCE_BUDGET` | (empty) | explicit budget, e.g. `LUT=20000,BRAM_18K=50`; empty: none (or the board's, see `NAS_BOARD`) |
+| `NAS_BOARD` | (empty) | optional board of `finn.util.platforms` for a board-derived budget (capacity x utilization) |
+| `NAS_THROUGHPUT_SWEEP` | (empty) | further throughput targets recorded for every candidate, e.g. `100,10000` |
+| `NAS_QOR_SETS` | (empty) | empirical QoR model sets estimated and recorded for every candidate, `NAME=DIR ...`, e.g. `emp=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR`; empty: analytical only |
+| `NAS_RESCORE_SETS` | (empty) | model sets of the offline re-scoring on a GPU node, same format (transformer, symbolic, tabpfn sets); empty: no re-scoring |
+| `NAS_GT_COUNT`, `NAS_GT_EPOCHS` | 50, 10 | feasible random samples trained for the proxy ground truth, epochs each |
+| `NAS_LONG_TRAIN_EPOCHS`, `NAS_LONG_TRAIN_COUNT` | (empty), 50 | long-training study: that many candidates at 3, 10 and `NAS_LONG_TRAIN_EPOCHS` epochs; empty: off |
+| `NAS_FRONT_TRAIN_EPOCHS_ALL`, `NAS_FRONT_TRAIN_EPOCHS_TOP`, `NAS_FRONT_TRAIN_TOP` | 3, 30, 100 | post-search training: epochs for every front member, epochs for the best members, how many per arm get the longer training |
 | `NAS_EVAL_TIMEOUT` | 300 | seconds per candidate evaluation |
-| `NAS_SEED` | 0 | seed of sampling, search and training (same seed for all variants) |
-| `NAS_WORKERS`, `NAS_CPU_CORES`, `NAS_MEM` | 48, 64, 160G | oracle worker processes per sampling/search job and the node resources (about 2 GB per worker) |
-| `NAS_EXPORT_SAMPLES` | 30 | feasible random samples exported for full builds |
-| `NAS_OUTCOME_VARIANT` | nsga2_graded | search variant whose Pareto front is trained for the outcome comparison |
+| `NAS_WORKERS`, `NAS_CPU_CORES`, `NAS_MEM` | 48, 64, 160G | oracle worker processes of the sampling and CPU search jobs and their node (about 2 GB per worker) |
+| `NAS_GPU_WORKERS`, `NAS_GPU_CPU_CORES`, `NAS_GPU_MEM` | 12, 16, 64G | oracle workers of a GPU search arm (the training runs in the main process) and the GPU node |
+| `NAS_EXPORT_SAMPLES`, `NAS_EXPORT_FRONT_LIMIT` | 30, 0 | feasible random samples and front members per arm exported for full builds (0: the whole front) |
+
+The model sets of `NAS_QOR_SETS` and `NAS_RESCORE_SETS` are copied into
+`<result dir>/qor_models/<NAME>` by the first job, and every later job reads that snapshot (the
+store is overwritten by every fit of the benchmark pipelines). A name listed in both variables
+has to point to the same directory.
 
 ## Jobs of the child pipeline
 
 | Job | Node | Command | Output (under `nas_artifacts/`) |
 |---|---|---|---|
-| `NAS Sample` | CPU, `NAS_CPU_CORES` cores | `finn nas sample` | `sampling/` (`samples.jsonl`, `summary.json`, `config.json`) |
-| `NAS Search: [<variant>]` | CPU, one job per variant | `finn nas search` | `search_<variant>/` (`records.jsonl`, `study.journal`, `summary.json`) |
-| `NAS Export` | CPU, small | `finn nas export` | `export/<variant>/` (Pareto front) and `export/sampling/` (feasible samples): `samples.jsonl`, `bench_config.yml`, `export_summary.json`; the models `<hash>.onnx` (+ `.onnx.data`) go to the result store only (hundreds of MB per front) |
+| `NAS Snapshot` (only with model sets) | CPU, small | `finn nas snapshot-models` | `qor_models/<NAME>/` in the result store only |
+| `NAS Sample` | CPU, `NAS_CPU_CORES` cores | `finn nas sample` (analytical cost model, all sets of `NAS_QOR_SETS` recorded) | `sampling/` (`samples.jsonl`, `summary.json`, `config.json`) |
+| `NAS Search: <arm>` | CPU, or GPU for `train:<epochs>` arms; one job per arm of `NAS_ARMS` | `finn nas search` with the options of the arm | `search_<arm>/` (`records.jsonl`, `study.journal`, `summary.json` with the cost block) |
+| `NAS Export` | CPU, small | `finn nas export` | `export/<arm>/` (Pareto front) and `export/sampling/` (feasible samples): `samples.jsonl`, `bench_config.yml`, `export_summary.json`; the models `<hash>.onnx` (+ `.onnx.data`) go to the result store only (hundreds of MB per front) |
 | `NAS Ground Truth` | GPU | `finn nas groundtruth` on the sampling run | `groundtruth/` |
-| `NAS Ground Truth (Front)` | GPU | the same on the exported front of `NAS_OUTCOME_VARIANT` | `groundtruth_front/` |
+| `NAS Long Training` (only with `NAS_LONG_TRAIN_EPOCHS`) | GPU | `finn nas groundtruth` three times on the same candidates | `long_train/epochs_3/`, `epochs_10/`, `epochs_<N>/` |
+| `NAS Train Fronts` | GPU | `finn nas train-fronts` on every search run | `train_fronts/` |
+| `NAS Rescore` (only with `NAS_RESCORE_SETS`) | GPU | `finn nas rescore` on the sampling and search runs | `rescore/` |
 | `NAS Report` | CPU, small | `finn nas report` on whatever finished, then copies `nas_artifacts/` to the result store | `report/` (figures, `summary.md`) and the result store directory |
 
-Export, ground truth and report run even when earlier jobs failed (partial results are still
-reported and kept). The per-candidate build directories (`work/`) of a run are not kept. Sampling and search are
-independent, so they run in parallel; a 1000-sample baseline and four 1000-trial searches take
-well under an hour each on one node.
+Export, the GPU jobs and the report run even when earlier jobs failed (partial results are
+still reported and kept) and work on the search runs that exist, whatever subset of the arms
+ran. The per-candidate build directories (`work/`) of a run are not kept. Sampling and the
+searches are independent, so they run in parallel; `summary.json` of a search reports its
+compute (`cost`: oracle CPU seconds, training seconds, wall time, pool utilization, device).
 
 ## Full builds of exported candidates
 
@@ -84,13 +186,14 @@ works; set `PARALLEL_JOBS` to the number of candidates in the file:
 
 ```bash
 python3 scripts/gitlab_ci.py trigger --ref feature/nas_oracle --name "nas front synthesis" \
-    --var MANUAL_CFG_PATH=<OTUS_NAS_RESULT_DIR_STORE>/<result dir>/export/nsga2_graded/bench_config.yml \
+    --var MANUAL_CFG_PATH=<OTUS_NAS_RESULT_DIR_STORE>/<result dir>/export/graded_synflow/bench_config.yml \
     --var PARALLEL_JOBS=<number of candidates> --var TEST_SUITE=none
 ```
 
 ## Adding a search space config
 
 Copy `default.json`, change the field values (`finn.nas.space.SpaceConfig`; unknown keys are
-rejected) and trigger with `NAS_CFG=<file name without .json>`. `default.json` is checked
-against the code's defaults by `tests/nas/test_ci_config.py`; regenerate it after changing a
-default (`json.dumps(SpaceConfig().to_dict(), indent=2)`).
+rejected) and trigger with `NAS_CFG=<file name without .json>`. The `task` field has to name a
+task of `finn.nas.tasks` with a dataset directory `$OTUS_NAS_DATASET_DIR/<task>`. `default.json`
+is checked against the code's defaults by `tests/nas/test_ci_config.py`; regenerate it after
+changing a default (`json.dumps(SpaceConfig().to_dict(), indent=2)`).

@@ -7,11 +7,16 @@ import pytest
 import json
 import optuna
 import random
+import torch
+from click.testing import CliRunner
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from finn.interface.run_finn import nas_search
 from finn.nas.config import FoldingSpec, OracleConfig
+from finn.nas.data import ImageDataset
 from finn.nas.evaluate import CandidateEvaluation, EvaluatorConfig
+from finn.nas.experiments import ground_truth
 from finn.nas.experiments import search as driver
 from finn.nas.experiments.search import run_search
 from finn.nas.result import EvalResult, FailureCategory
@@ -30,9 +35,11 @@ from finn.nas.search import (
     violation_of,
 )
 from finn.nas.space import SearchSpace, SpaceConfig, count_params, genotype_hash, infer_shapes
+from finn.nas.tasks import TASKS, Task
+from finn.nas.train import TrainConfig, TrainResult
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     from finn.nas.space.genotype import Genotype
 
@@ -189,6 +196,11 @@ class TestViolation:
         assert objective_values(train, evaluation) == [MISSING_PROXY_VALUE, 10.0]
         evaluation.training = {"best_val_acc": 0.42}
         assert objective_values(train, evaluation) == [0.42, 10.0]
+        # a failed training has no accuracy, whatever its earlier epochs reached
+        for failure in ({"error": "RuntimeError: boom"}, {"diverged": True}):
+            evaluation.training = {"best_val_acc": 0.42, **failure}
+            assert objective_values(train, evaluation) == [MISSING_PROXY_VALUE, 10.0]
+        evaluation.training = {"best_val_acc": 0.42}
         again = CandidateEvaluation.from_dict(json.loads(json.dumps(evaluation.to_dict())))
         assert again.training == {"best_val_acc": 0.42}
         # without a quality objective nothing is trained
@@ -255,6 +267,7 @@ def _stub_evaluation(genotype: Genotype) -> CandidateEvaluation:
         proxies={"scores": {"nwot": float(nodes)}, "errors": {}},
         params=params,
         nodes=nodes,
+        seconds=1.5,
     )
 
 
@@ -271,6 +284,8 @@ class _StubEvaluator:
     """Replaces ``GenotypeEvaluator`` in the driver: no workers, no FINN, no torch."""
 
     calls: list[int] = []
+    #: Order in which ``evaluate_stream`` hands out the results of a batch.
+    order: str = "forward"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """Accept and ignore the evaluator arguments."""
@@ -291,6 +306,25 @@ class _StubEvaluator:
         self.calls.append(len(genotypes))
         return [_stub_evaluation(g) for g in genotypes]
 
+    def evaluate_stream(
+        self,
+        genotypes: Iterable[Genotype],
+        seeds: Sequence[int] | None = None,
+        max_in_flight: int | None = None,
+    ) -> Iterator[tuple[int, CandidateEvaluation]]:
+        """Yield the stub results in the configured completion order."""
+        genotypes = list(genotypes)
+        assert seeds is None or len(seeds) == len(genotypes)
+        assert max_in_flight is None or max_in_flight >= len(genotypes)
+        self.calls.append(len(genotypes))
+        indices = list(range(len(genotypes)))
+        if self.order == "reverse":
+            indices.reverse()
+        elif self.order == "shuffled":
+            random.Random(len(self.calls)).shuffle(indices)
+        for index in indices:
+            yield index, _stub_evaluation(genotypes[index])
+
 
 @pytest.mark.util
 class TestSearchLoopWithStub:
@@ -299,6 +333,7 @@ class TestSearchLoopWithStub:
     @pytest.fixture(autouse=True)
     def _stub(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _StubEvaluator.calls = []
+        monkeypatch.setattr(_StubEvaluator, "order", "forward")
         monkeypatch.setattr(driver, "GenotypeEvaluator", _StubEvaluator)
 
     def _run(self, tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
@@ -327,8 +362,16 @@ class TestSearchLoopWithStub:
         assert summary["hypervolume"]["objectives_2d"] == ["proxy", "LUT"]
         history = summary["hypervolume"]["per_generation_2d"]
         assert history == sorted(history) and history[-1] > 0
-        # batches never straddle a generation: 6 trials = 3 + 3 workers
-        assert all(c <= 3 for c in _StubEvaluator.calls)
+        # one batch per generation, whatever the number of workers (duplicates are not sent)
+        assert len(_StubEvaluator.calls) == 4 and all(c <= 6 for c in _StubEvaluator.calls)
+        cost = summary["cost"]
+        assert cost["trials"] == 24 and cost["evaluated"] == sum(_StubEvaluator.calls)
+        assert cost["oracle_cpu_seconds"] == pytest.approx(1.5 * cost["evaluated"])
+        assert cost["trained"] == 0 and cost["train_seconds"] == 0 and cost["train_device"] is None
+        assert cost["wall_seconds"] > 0 and cost["n_workers"] == 3
+        assert cost["pool_utilization"] == pytest.approx(
+            cost["oracle_cpu_seconds"] / (3 * cost["wall_seconds"])
+        )
         study = optuna.load_study(
             study_name=driver.STUDY_NAME,
             storage=optuna.storages.JournalStorage(
@@ -423,6 +466,18 @@ class TestSearchLoopWithStub:
             assert states[record.meta["trial"]] == expected
         # generations only count completed trials, so they are longer than the population
         assert sum(g["trials"] for g in summary["generations"]) == 18
+        assert summary["generations"][0]["trials"] > 6
+        # every batch asks for exactly the completed trials its generation still lacks
+        generation, filled, position = 0, 0, 0
+        expected: list[int] = []
+        while position < len(records):
+            batch = records[position : position + 6 - filled]
+            expected += [generation] * len(batch)
+            filled += sum(r.result.feasible for r in batch)
+            position += len(batch)
+            if filled == 6:
+                generation, filled = generation + 1, 0
+        assert [r.meta["generation"] for r in records] == expected
 
     def test_random_baseline(self, tmp_path: Path) -> None:
         summary = self._run(tmp_path, algorithm="random", budget=12)
@@ -449,6 +504,271 @@ class TestSearchLoopWithStub:
             assert record.meta["trial"] > original.meta["trial"]
         assert second["duplicates"] == len(duplicates)
         assert sum(_StubEvaluator.calls) == len(set(hashes))
+        # the wall time adds up over the sessions of a run; the summary without the run has none
+        assert second["cost"]["wall_seconds"] > first["cost"]["wall_seconds"] > 0
+        third = self._run(tmp_path, budget=24, mutation_prob=0.0)
+        assert third["cost"] == second["cost"]
+        assert driver.cost_summary(records)["wall_seconds"] is None
+
+
+TINY_SPACE = SpaceConfig(task="synthetic", input_shape=(3, 8, 8), num_classes=2, max_nodes=6)
+
+
+def _synthetic_dataset(shape: tuple[int, int, int] = (3, 8, 8)) -> ImageDataset:
+    """Two classes of 64 dark resp. bright noise images, small enough for the CPU."""
+    generator = torch.Generator().manual_seed(0)
+    labels = torch.arange(64) % 2
+    images = torch.where(labels == 0, 40, 200)[:, None, None, None] + torch.randint(
+        -20, 21, (64, *shape), generator=generator
+    )
+    images = images.clamp(0, 255).to(torch.uint8)
+    return ImageDataset(images, labels, images[:16], labels[:16], images[:16], labels[:16], 2)
+
+
+def _fake_accuracy(genotype: Genotype) -> float:
+    """A deterministic "accuracy" in (0, 1) that differs between genotypes."""
+    return (int(genotype_hash(genotype)[:8], 16) % 9973 + 1) / 9975
+
+
+@pytest.mark.util
+class TestTrainingGuidedSearch:
+    """``quality = train:<epochs>``: the loop with a stub oracle and a stub or tiny training."""
+
+    @pytest.fixture(autouse=True)
+    def _stub(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _StubEvaluator.calls = []
+        monkeypatch.setattr(_StubEvaluator, "order", "forward")
+        monkeypatch.setattr(driver, "GenotypeEvaluator", _StubEvaluator)
+        self.trained: list[tuple[str, int, TrainConfig]] = []
+        self.failing: set[str] = set()
+        self.diverging: set[str] = set()
+
+        def fake_train(
+            genotype: Genotype, dataset: Any, config: TrainConfig, device: Any, seed: int
+        ) -> TrainResult:
+            ghash = genotype_hash(genotype)
+            self.trained.append((ghash, seed, config))
+            if ghash in self.failing:
+                raise RuntimeError("out of memory")
+            accuracy = _fake_accuracy(genotype)
+            return TrainResult(
+                val_acc=[accuracy / 2, accuracy],
+                best_val_acc=accuracy,
+                final_val_acc=accuracy,
+                epochs_run=config.epochs,
+                seconds=0.25,
+                diverged=ghash in self.diverging,
+            )
+
+        self.fake_train = fake_train
+        monkeypatch.setattr(ground_truth, "train_genotype", fake_train)
+
+    def _run(self, tmp_path: Path, name: str = "run", **kwargs: Any) -> dict[str, Any]:
+        config = SearchConfig(
+            population_size=6,
+            budget=kwargs.pop("budget", 24),
+            objectives=["quality", "LUT", "BRAM"],
+            quality=kwargs.pop("quality", "train:2"),
+            mutation_prob=kwargs.pop("mutation_prob", 0.3),
+            seed=kwargs.pop("seed", 1),
+            **kwargs,
+        )
+        return run_search(
+            SMALL_SPACE,
+            _evaluator_config(tmp_path),
+            config,
+            tmp_path / name,
+            n_workers=3,
+            train_dataset=_synthetic_dataset((3, 32, 32)),
+            train_device="cpu",
+        )
+
+    def _records(self, tmp_path: Path, name: str = "run") -> list[CandidateEvaluation]:
+        return driver.read_records(tmp_path / name / driver.RECORDS_FILE)
+
+    def test_accuracy_reaches_optuna_and_infeasible_are_untrained(self, tmp_path: Path) -> None:
+        summary = self._run(tmp_path)
+        records = self._records(tmp_path)
+        feasible = [r for r in records if r.result.feasible]
+        infeasible = [r for r in records if not r.result.feasible]
+        assert feasible and infeasible
+        assert all(r.training is None for r in infeasible)
+        study = optuna.load_study(
+            study_name=driver.STUDY_NAME,
+            storage=optuna.storages.JournalStorage(
+                optuna.storages.journal.JournalFileBackend(str(tmp_path / "run" / "study.journal"))
+            ),
+        )
+        trials = {t.number: t for t in study.get_trials(deepcopy=False)}
+        for record in feasible:
+            accuracy = _fake_accuracy(record.genotype)
+            assert record.training is not None and record.training["val_acc"][-1] == accuracy
+            assert record.meta["values"][0] == accuracy
+            trial = trials[record.meta["trial"]]
+            assert trial.values[0] == accuracy and trial.user_attrs["val_acc"] == accuracy
+        # each feasible genotype is trained once, with the seed of its (first) trial and the
+        # recipe of the task for the configured number of epochs
+        first = {}
+        for record in feasible:
+            first.setdefault(record.hash, record.meta["trial"])
+        assert sorted(h for h, _, _ in self.trained) == sorted(first)
+        for ghash, seed, config in self.trained:
+            assert seed == 1 * 100003 + first[ghash] == config.seed
+            assert config.epochs == 2
+        assert all(entry["val_acc"] == entry["values"][0] for entry in summary["pareto_front"])
+        cost = summary["cost"]
+        assert cost["trained"] == len(self.trained) and cost["train_failed"] == 0
+        assert cost["train_seconds"] == pytest.approx(0.25 * len(self.trained))
+        assert cost["train_device"] == cost["train_device_name"] == "cpu"
+        config = json.loads((tmp_path / "run" / driver.CONFIG_FILE).read_text())
+        assert config["train"]["epochs"] == 2 and config["train_device"] == "cpu"
+
+    def test_failed_training_keeps_feasibility(self, tmp_path: Path) -> None:
+        self._run(tmp_path, name="probe", budget=12)
+        feasible = [r.hash for r in self._records(tmp_path, "probe") if r.result.feasible]
+        distinct = list(dict.fromkeys(feasible))
+        assert len(distinct) >= 2
+        self.failing, self.diverging = {distinct[0]}, {distinct[-1]}
+        self.trained.clear()
+        summary = self._run(tmp_path, budget=12)
+        records = self._records(tmp_path)
+        for record in records:
+            if record.hash not in self.failing | self.diverging:
+                continue
+            assert record.result.feasible and record.meta["feasible"]
+            assert record.meta["violation"] == 0.0
+            assert record.meta["values"][0] == MISSING_PROXY_VALUE
+            assert record.meta["values"][1] == record.result.resources_total["LUT"]
+            assert record.training is not None
+            if record.hash in self.failing:
+                assert record.training["error"] == "RuntimeError: out of memory"
+            else:
+                assert record.training["diverged"] is True
+        assert summary["feasible"] == len(feasible)
+        assert summary["cost"]["train_failed"] == 2
+        assert summary["cost"]["trained"] == len(distinct)
+
+    @pytest.mark.parametrize("feasibility", ["constraint", "discard"])
+    def test_completion_order_does_not_matter(self, tmp_path: Path, feasibility: str) -> None:
+        results = {}
+        for order in ("forward", "reverse", "shuffled"):
+            _StubEvaluator.order = order
+            self._run(tmp_path, name=order, feasibility=feasibility)
+            results[order] = [
+                (r.meta["trial"], r.hash, r.meta["values"], r.meta["generation"], r.training)
+                for r in self._records(tmp_path, order)
+            ]
+            assert [entry[0] for entry in results[order]] == sorted(
+                entry[0] for entry in results[order]
+            )
+        assert results["forward"] == results["reverse"] == results["shuffled"]
+
+    def test_resume_and_duplicates_reuse_the_training(self, tmp_path: Path) -> None:
+        first = self._run(tmp_path, budget=12, mutation_prob=0.0)
+        trained_first = len(self.trained)
+        assert first["cost"]["trained"] == trained_first > 0
+        second = self._run(tmp_path, budget=24, mutation_prob=0.0)
+        records = self._records(tmp_path)
+        assert [r.meta["trial"] for r in records] == list(range(24))
+        duplicates = [r for r in records if "duplicate_of" in r.meta]
+        assert duplicates and any(r.result.feasible for r in duplicates)
+        for record in duplicates:
+            original = next(r for r in records if r.meta["trial"] == record.meta["duplicate_of"])
+            assert record.training == original.training
+            assert record.meta["values"] == original.meta["values"]
+        # nothing is trained twice, neither within a session nor after the resume
+        hashes = [h for h, _, _ in self.trained]
+        assert len(hashes) == len(set(hashes)) == second["cost"]["trained"]
+        assert set(hashes) == {r.hash for r in records if r.result.feasible}
+        assert second["cost"]["train_seconds"] == pytest.approx(0.25 * len(hashes))
+
+    def test_dataset_is_required(self, tmp_path: Path) -> None:
+        config = SearchConfig(objectives=["quality", "LUT"], quality="train:1")
+        with pytest.raises(ValueError, match="dataset"):
+            run_search(SMALL_SPACE, _evaluator_config(tmp_path), config, tmp_path / "run")
+
+
+@pytest.mark.util
+class TestTinyTrainingInTheLoop:
+    """The real training function on a synthetic task (CPU), the oracle still a stub."""
+
+    def test_training_with_the_recipe_of_the_task(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _StubEvaluator.calls = []
+        monkeypatch.setattr(_StubEvaluator, "order", "reverse")
+        monkeypatch.setattr(driver, "GenotypeEvaluator", _StubEvaluator)
+        task = Task(
+            name="synthetic",
+            input_shape=(3, 8, 8),
+            num_classes=2,
+            loader=lambda root, device="cpu": _synthetic_dataset().to(device),
+            train_defaults={"batch_size": 16, "augment": False},
+        )
+        monkeypatch.setitem(TASKS, "synthetic", task)
+        config = SearchConfig(
+            population_size=4, budget=8, objectives=["quality", "LUT"], quality="train:1", seed=2
+        )
+        summary = run_search(
+            TINY_SPACE,
+            _evaluator_config(tmp_path),
+            config,
+            tmp_path / "run",
+            n_workers=0,
+            train_dataset=task.load("unused"),
+        )
+        recipe = json.loads((tmp_path / "run" / driver.CONFIG_FILE).read_text())["train"]
+        assert (recipe["epochs"], recipe["batch_size"], recipe["augment"]) == (1, 16, False)
+        records = driver.read_records(tmp_path / "run" / driver.RECORDS_FILE)
+        trained = [r for r in records if r.training is not None]
+        assert trained and summary["cost"]["trained"] >= 1
+        assert summary["cost"]["train_device"] == "cpu" and summary["cost"]["train_seconds"] > 0
+        for record in trained:
+            assert record.result.feasible
+            if record.training["error"] is None and not record.training["diverged"]:
+                assert record.training["epochs_run"] == 1 and len(record.training["val_acc"]) == 1
+                assert record.meta["values"][0] == record.training["best_val_acc"]
+                assert 0.0 <= record.meta["values"][0] <= 1.0
+            else:
+                assert record.meta["values"][0] == MISSING_PROXY_VALUE
+        assert any(r.training["error"] is None for r in trained)
+        # the same run again gives the same accuracies: seeds derive from the trial number
+        again = run_search(
+            TINY_SPACE,
+            _evaluator_config(tmp_path),
+            config,
+            tmp_path / "again",
+            n_workers=0,
+            train_dataset=task.load("unused"),
+        )
+        assert [e["values"] for e in again["pareto_front"]] == [
+            e["values"] for e in summary["pareto_front"]
+        ]
+
+
+@pytest.mark.util
+class TestSearchCommandArguments:
+    """Argument handling of ``finn nas search`` that happens before FINN is prepared."""
+
+    BASE = ("--fpga-part", "xc7z020clg400-1", "--target-fps", "100")
+
+    def test_help_lists_the_training_options(self) -> None:
+        result = CliRunner().invoke(nas_search, ["--help"])
+        assert result.exit_code == 0
+        assert "--train-device" in result.output and "train:<epochs>" in result.output
+
+    def test_train_quality_needs_the_dataset(self, tmp_path: Path) -> None:
+        args = [*self.BASE, "--quality", "train:3", "--objectives", "quality,LUT", str(tmp_path)]
+        result = CliRunner().invoke(nas_search, args)
+        assert result.exit_code == 2
+        assert "train:<epochs> quality signal needs --data-root" in result.output
+
+    def test_proxy_quality_needs_proxies(self, tmp_path: Path) -> None:
+        # the defaults (proxy objective, proxies on) still ask for the data root
+        result = CliRunner().invoke(nas_search, [*self.BASE, str(tmp_path)])
+        assert result.exit_code == 2 and "--proxies needs --data-root" in result.output
+        result = CliRunner().invoke(nas_search, [*self.BASE, "--no-proxies", str(tmp_path)])
+        assert result.exit_code == 2 and "proxy quality objective needs --proxies" in result.output
 
 
 @pytest.mark.fpgadataflow
@@ -484,3 +804,42 @@ class TestSearchWithOracle:
         assert (out / driver.SUMMARY_FILE).exists() and (out / driver.CONFIG_FILE).exists()
         for entry in summary["pareto_front"]:
             assert entry["resources"]["LUT"] > 0 and entry["values"][0] == entry["resources"]["LUT"]
+
+    def test_training_guided_run(self, tmp_path: Path) -> None:
+        """``train:1`` through the real oracle and the real training on a tiny dataset."""
+        config = SearchConfig(
+            population_size=6,
+            budget=12,
+            objectives=["quality", "LUT", "BRAM"],
+            quality="train:1",
+            seed=0,
+        )
+        out = tmp_path / "run"
+        summary = run_search(
+            SMALL_SPACE,
+            _evaluator_config(tmp_path),
+            config,
+            out,
+            n_workers=1,  # the calling process trains while the worker evaluates
+            train_dataset=_synthetic_dataset((3, 32, 32)),
+            train_device="cpu",
+        )
+        records = driver.read_records(out / driver.RECORDS_FILE)
+        assert len(records) == 12 == summary["count"]
+        assert [r.meta["trial"] for r in records] == list(range(12))
+        assert summary["feasible"] >= 1
+        for record in records:
+            if not record.result.feasible:
+                assert record.training is None
+                continue
+            assert record.training is not None
+            if record.training["error"] is None and not record.training["diverged"]:
+                assert record.training["epochs_run"] == 1
+                assert record.meta["values"][0] == record.training["best_val_acc"]
+            else:
+                assert record.meta["values"][0] == MISSING_PROXY_VALUE
+        cost = summary["cost"]
+        assert cost["trained"] >= 1 and cost["train_seconds"] > 0
+        assert cost["oracle_cpu_seconds"] > 0 and cost["wall_seconds"] > 0
+        assert cost["train_device"] == "cpu" and cost["n_workers"] == 1
+        assert 0 < cost["pool_utilization"] <= 1.0

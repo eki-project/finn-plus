@@ -39,14 +39,56 @@ finn nas search runs/random $ORACLE --data-root $DATA --workers 8 \
     --budget 1000 --population 50 --algorithm random
 ```
 
-Further options: `--objectives proxy,LUT,BRAM,cycles` (any subset of `proxy`, `LUT`, `BRAM`,
-`URAM`, `DSP`, `cycles`; `proxy` is maximized, the rest minimized), `--proxy nwot` (the
-zero-cost measure behind the `proxy` objective; `--proxies` and `--data-root` are required
-when it is an objective, `--no-proxies` otherwise skips the proxy computation),
-`--mutation-prob 0.3`, `--crossover-prob 0.9`, `--seed`, `--space-config space.json`
-(`finn.nas.space.SpaceConfig` as JSON). Use the same seed for all variants: generation 0 of
-every NSGA-II variant and the first generation of the random run then draw the same
-genotypes, so differences only come from the feedback.
+Further options: `--objectives proxy,LUT,BRAM,cycles` (any subset of `quality` (older name:
+`proxy`), `LUT`, `BRAM`, `URAM`, `DSP`, `cycles`; the quality is maximized, the rest
+minimized), `--quality` (the signal behind the quality objective: `proxy:<measure>`, `params`
+or `train:<epochs>`, see below; default `proxy:<--proxy>`), `--proxy nwot` (the zero-cost
+measure of the default quality signal and of the reports), `--proxies/--no-proxies` (compute
+the zero-cost proxies of every candidate; on by default except with a `train:<epochs>`
+quality, required for a proxy quality; needs `--data-root`), `--mutation-prob 0.3`,
+`--crossover-prob 0.9`, `--seed`, `--space-config space.json` (`finn.nas.space.SpaceConfig` as
+JSON). Use the same seed for all variants: generation 0 of every NSGA-II variant and the first
+generation of the random run then draw the same genotypes, so differences only come from the
+feedback.
+
+### Training-guided search
+
+With `--quality train:<epochs>` the quality objective is the best validation accuracy of a
+short training instead of a zero-cost proxy:
+
+```bash
+finn nas search runs/graded_train3 $ORACLE --data-root $DATA --workers 12 \
+    --budget 1000 --population 50 --quality train:3 --objectives quality,LUT,BRAM \
+    --train-device cuda
+```
+
+Every feasible candidate that was not evaluated before is trained from scratch for that many
+epochs, exactly as `finn nas groundtruth` trains one (same network construction, the training
+defaults of the space's task), on `--train-device` (default: `cuda` if available, else `cpu`);
+the dataset is loaded once onto that device from `--data-root`. Infeasible candidates are never
+trained. The training runs in the main process as soon as the oracle verdict of a candidate
+arrives, while the worker processes keep evaluating the rest of the generation, so a GPU node
+needs fewer workers than a CPU-only run. The complete result of the training (per-epoch
+validation accuracy and loss, seconds) is stored in the record (`training`). A training that
+raises an error or diverges leaves the candidate feasible: the error is recorded and the
+quality takes the sentinel of a missing value (see below). The zero-cost proxies are
+independent of the quality signal: add `--proxies` to record them as well.
+
+### The loop
+
+One round of the loop covers the rest of the current generation: all its trials are asked,
+their genotypes are evaluated through `GenotypeEvaluator.evaluate_stream` (all submitted at
+once, results taken as they finish, so no worker waits for the slowest candidate), and then
+every trial is told in trial order. A run is therefore reproducible for its seed regardless of
+the order in which the workers finish; the oracle and training seeds of a trial are
+`seed * 100003 + trial number`.
+
+### Arms of the CI
+
+The search runs of the CI experiments are defined as data in
+[ci/nas/arms.json](../../../../ci/nas/arms.json) (arm name -> algorithm, feasibility handling,
+quality signal, cost model, objectives); `python3 ci/nas/arm_args.py ARM` prints the options of
+an arm for this command.
 
 ## Full builds of exported candidates
 
@@ -201,22 +243,26 @@ infeasible trial is told `proxy = -1e9` and `LUT/BRAM/URAM/DSP/cycles = 1e9`
 violation only) and are excluded from the hypervolumes. A *feasible* candidate whose proxy
 score is missing or not finite (e.g. `nwot` is `-inf` for some networks) stays feasible and
 gets `proxy = -1e8` (`MISSING_PROXY_VALUE`): it ranks last on the proxy axis but can still be
-on the Pareto front through its resources. Values with magnitude >= 1e8 are sentinels, not
-measurements.
+on the Pareto front through its resources. The same holds for every quality signal, e.g. a
+`train:<epochs>` candidate whose training failed or diverged. Values with magnitude >= 1e8 are
+sentinels, not measurements.
 
 ### Duplicates
 
 A genotype that was already evaluated in the run (same `genotype_hash`, also within one
-batch) is not evaluated again: the trial is told the earlier values and feasibility and the
-record carries `meta.duplicate_of` (the earlier trial number). Duplicates count towards the
-budget and appear in the population like any other trial.
+generation) is neither evaluated nor trained again: the trial is told the earlier values and
+feasibility, the record is a copy (including `training`) with `seconds = 0` and carries
+`meta.duplicate_of` (the earlier trial number). Duplicates count towards the budget and appear
+in the population like any other trial.
 
 ### Resuming
 
 The Optuna study is stored in `study.journal` (`JournalStorage` with a file backend); a run
 with a larger `--budget` in the same directory continues the study and the generation it
 stopped in. Trials left running by an interrupted run are closed as failed and are not
-counted.
+counted: the records of a generation are written when all of its trials are told, so an
+interruption loses the evaluations (and trainings) of the generation in progress. The wall
+time of the run is kept in the journal and adds up over its sessions.
 
 ## Files and formats
 
@@ -226,7 +272,11 @@ One `finn.nas.evaluate.CandidateEvaluation.to_dict()` per line: `genotype`, `has
 `result` (the complete `EvalResult`: `feasible`, `failure_category`, `failure_stage`,
 `resources_total` with `LUT`/`BRAM_18K`/`URAM`/`DSP`, `max_cycles`, `est_fps`, `device_fit`,
 ...), `proxies` (`{"scores": {measure: value}, "errors": {measure: message}}` or null),
-`params`, `nodes`, `seconds`, `meta`.
+`training` (`finn.nas.train.TrainResult.to_dict()` of the in-loop training of a
+`train:<epochs>` search: `val_acc` and `train_loss` per epoch, `best_val_acc`, `epochs_run`,
+`seconds`, `diverged`, `error`; null if the candidate was not trained), `params`, `nodes`,
+`seconds` (of the oracle evaluation including the proxies, in a single-threaded worker),
+`meta`.
 
 `meta` of a sampling record: `{"index", "seed"}`. `meta` of a search record:
 
@@ -241,14 +291,17 @@ One `finn.nas.evaluate.CandidateEvaluation.to_dict()` per line: `genotype`, `has
 
 The same information is on the Optuna trials as user attributes (`genotype`, `hash`,
 `generation`, `feasible`, `failure_category`, `failure_stage`, `resources`, `est_fps`,
-`proxies`, `violation`, `params`, `nodes`) and the violation as the trial constraint
+`proxies`, `violation`, `params`, `nodes`, and `val_acc` for trained candidates) and the
+violation as the trial constraint
 `violation` (`FrozenTrial.constraints`), so the journal can be analysed with Optuna's tools
 (`optuna.load_study(study_name="nas_search", storage=JournalStorage(JournalFileBackend(...)))`).
 
 ### `config.json`
 
 Sampling: `space`, `evaluator`, `count`, `seed`, `n_workers`. Search: `space`, `evaluator`,
-`search` (`finn.nas.search.SearchConfig.to_dict()`), `n_workers`.
+`search` (`finn.nas.search.SearchConfig.to_dict()`), `n_workers`, `train` (the
+`finn.nas.train.TrainConfig` of the in-loop training, null without one; the seed is replaced
+per trial) and `train_device`.
 
 ### `summary.json`
 
@@ -262,8 +315,9 @@ Search (`finn.nas.experiments.search.summarize_search`, computed from the record
 | `search` | the `SearchConfig` |
 | `count`, `feasible`, `feasibility_rate`, `distinct_feasible`, `duplicates` | overall |
 | `generations` | per generation: `trials`, `feasible`, `feasibility_rate`, `mean_violation`, `new_feasible_hashes` (feasible genotypes first seen in this generation), `duplicates` |
-| `pareto_front`, `pareto_front_size` | non-dominated feasible trials (one entry per genotype): `trial`, `hash`, `values`, `resources`, `est_fps`, `proxy`, `params`, `nodes` |
+| `pareto_front`, `pareto_front_size` | non-dominated feasible trials (one entry per genotype): `trial`, `hash`, `values`, `resources`, `est_fps`, `proxy` (score of `SearchConfig.proxy`), `quality` (the configured quality signal), `val_acc` (in-loop training, else null), `params`, `nodes` |
 | `hypervolume` | `objectives_2d` (proxy vs. LUT when both are objectives, else the first two), `reference_point` per objective, `per_generation_2d` and `per_generation_full`: hypervolume of the feasible trials up to and including each generation |
+| `cost` | compute spent: `trials`, `evaluated` (non-duplicate), `trained`, `train_failed`, `oracle_cpu_seconds` (sum of the evaluation times, each in a single-threaded worker), `train_seconds` (sum of the in-loop trainings), `wall_seconds` (of the run, over all its sessions), `n_workers`, `pool_utilization` (`oracle_cpu_seconds / (wall_seconds * n_workers)`), `train_device`, `train_device_name` (e.g. the GPU model). Wall time, workers and device are only known to the run itself (null when a summary is recomputed from the records) |
 | `evaluations` | `summarize` of the non-duplicate records (failure histograms etc.) |
 
 The reference point is `max(0, 1.1 * max loss)` per objective over all feasible trials of
@@ -277,6 +331,9 @@ import or call fails (and equal to the 2-D value when there are only two objecti
 ## Tests
 
 `tests/nas/test_search.py`: configuration, violation ordering, the non-dominated filter and
-hypervolumes on hand-made points, the whole loop on a real Optuna study with a stub oracle
-(`util`), and small real runs of the three feedback variants through the oracle
-(`fpgadataflow`, `slow`).
+hypervolumes on hand-made points, the whole loop on a real Optuna study with a stub oracle,
+the training-guided loop with a stub and a tiny real training (accuracy reaches Optuna,
+infeasible candidates untrained, failed trainings, independence of the completion order,
+resume, duplicates; all `util`), and small real runs of the three feedback variants and of a
+`train:1` search through the oracle (`fpgadataflow`, `slow`). `tests/nas/test_ci_config.py`
+checks the arms and the structure of the CI pipeline.

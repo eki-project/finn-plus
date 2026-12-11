@@ -1743,7 +1743,9 @@ def nas_sample(
     name="search",
     help="Run a multi-objective search (NSGA-II or random) over the NAS search space with the "
     "oracle in the loop and write the Optuna study, the records and a summary into OUTPUT_DIR. "
-    "Re-running with a larger --budget resumes the study.",
+    "With --quality train:<epochs> every feasible candidate is trained for a few epochs and its "
+    "validation accuracy is the quality objective. Re-running with a larger --budget resumes "
+    "the study.",
 )
 @finn_deps
 @finn_deps_definitions
@@ -1786,7 +1788,8 @@ def nas_sample(
     "--quality",
     default=None,
     help="Quality signal behind the quality (or proxy) objective: proxy:<measure>, params or "
-    "train:<epochs> (short training of the feasible candidates). Default: proxy:<--proxy>.",
+    "train:<epochs> (short training of the feasible candidates on --train-device, needs "
+    "--data-root). Default: proxy:<--proxy>.",
 )
 @click.option(
     "--objectives",
@@ -1809,16 +1812,22 @@ def nas_sample(
 )
 @click.option(
     "--proxies/--no-proxies",
-    default=True,
-    show_default=True,
-    help="Also compute the zero-cost proxies (needs --data-root; required for the proxy "
-    "objective).",
+    default=None,
+    help="Also compute the zero-cost proxies (needs --data-root; required for a proxy quality "
+    "signal). Default: on, except with a train:<epochs> quality signal.",
 )
 @click.option(
     "--data-root",
     type=click.Path(path_type=Path),
     default=None,
-    help="CIFAR-10 directory (downloaded on first use) for the proxy minibatch.",
+    help="Dataset directory of the space's task (CIFAR-10 is downloaded on first use) for the "
+    "proxy minibatch and the in-loop training.",
+)
+@click.option(
+    "--train-device",
+    default=None,
+    help="Torch device of the in-loop training of a train:<epochs> quality signal "
+    "(default: cuda if available, else cpu).",
 )
 @click.option(
     "--proxy-batch", type=int, default=64, show_default=True, help="Minibatch size for proxies."
@@ -1874,8 +1883,9 @@ def nas_search(
     seed: int,
     space_config: Path | None,
     workers: int,
-    proxies: bool,
+    proxies: bool | None,
     data_root: Path | None,
+    train_device: str | None,
     proxy_batch: int,
     eval_timeout: float,
     calibration_steps: int,
@@ -1884,10 +1894,16 @@ def nas_search(
     """Multi-objective search experiment over the NAS search space."""
     output_dir = output_dir.expanduser().absolute()
     objective_names = [o.strip() for o in objectives.split(",") if o.strip()]
+    quality_objective = bool({"quality", "proxy"} & set(objective_names))
+    trains = quality_objective and quality is not None and quality.startswith("train:")
+    if proxies is None:
+        proxies = not trains
     if proxies and data_root is None:
         raise click.UsageError("--proxies needs --data-root (or pass --no-proxies).")
-    if "proxy" in objective_names and not proxies:
-        raise click.UsageError('The "proxy" objective needs --proxies (and --data-root).')
+    if trains and data_root is None:
+        raise click.UsageError("A train:<epochs> quality signal needs --data-root.")
+    if quality_objective and not proxies and (quality is None or quality.startswith("proxy:")):
+        raise click.UsageError("A proxy quality objective needs --proxies (and --data-root).")
     if finn_build_dir is not None:
         finn_build_dir = finn_build_dir.expanduser().absolute()
         finn_build_dir.mkdir(parents=True, exist_ok=True)
@@ -1950,12 +1966,24 @@ def nas_search(
         else SpaceConfig()
     )
     batch_tensors = None
-    if proxies:
+    dataset = None
+    if search.train_epochs > 0:
+        import torch
+
+        if train_device is None:
+            train_device = "cuda" if torch.cuda.is_available() else "cpu"
+        status(f"In-loop training: {search.train_epochs} epochs per candidate on {train_device}")
+    if proxies or search.train_epochs > 0:
         from finn.nas.data import proxy_batch as draw_proxy_batch
         from finn.nas.tasks import get_task
 
-        dataset = get_task(space.task).load(data_root, device="cpu")
-        batch_tensors = draw_proxy_batch(dataset, proxy_batch, seed=seed)
+        # Loaded once: onto the training device when candidates are trained (the proxy
+        # minibatch is the same on every device and is handed to the workers on the CPU).
+        dataset = get_task(space.task).load(
+            data_root, device=train_device if search.train_epochs > 0 else "cpu"
+        )
+        if proxies:
+            batch_tensors = draw_proxy_batch(dataset, proxy_batch, seed=seed)
     evaluator = EvaluatorConfig(
         oracle=oracle,
         compute_proxies=proxies,
@@ -1970,6 +1998,8 @@ def nas_search(
         n_workers=workers,
         proxy_batch=batch_tensors,
         progress=status,
+        train_dataset=dataset if search.train_epochs > 0 else None,
+        train_device=train_device if search.train_epochs > 0 else None,
     )
     # The front and the per-generation tables are long; the files hold the details.
     rich.print(
