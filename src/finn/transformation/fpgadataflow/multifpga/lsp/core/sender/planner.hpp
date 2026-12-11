@@ -25,45 +25,10 @@ namespace lsp {
             bool isHeader;
             bool closesFrame;
             payload_chunks_t payloadChunks;
-        };
 
-        enum class ChunkType : unsigned char {
-            ETH_HEADER,
-            LSP_HEADER,
-            DATA_HEADER,
-            DATA_SEGMENT,
-            FILLER_HEADER
-        };
-
-        /* The beat the planner is filling, one word per call. Once isDone is set, it is joined into a
-        planned_beat_t and emitted. */
-        template<int Connection, int BufferDepth, int... Ws>
-        struct _internal_planned_beat_t {
-            static constexpr int Streams = sizeof...(Ws);
-            static constexpr int MaxChunkWidth = maxOf<constants::chunksPerWord(Ws)...>();
-            using stream_index = ap_uint<clog2(1 + Streams)>;
-            using chunk_index = ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)>;
-            using wordchunk_index = ap_uint<clog2(1 + MaxChunkWidth)>;
-
-            // Flag to mark if this planned beat is done, since the planner returns the beat
-            // every cycle. Only if isDone is set, is it emitted.
-            bool isDone = false;
-
-            // Set if this is the first beat of a frame, which holds the L2 and LSP headers. Passed
-            // on in planned_beat_t.
-            bool isHeader;
-
-            // Per chunk: Which stream does the data come from? Also set for headers.
-            // TODO: Can be removed?
-            stream_index selectedStreams[constants::CHUNKS_PER_BEAT];
-
-            // Per chunk: Which type does this chunk have?
-            ChunkType chunkType[constants::CHUNKS_PER_BEAT];
-
-            // We store the data here already, ready to be emitted.
-            // Necessary since bufferedWord is overwritten after each word read, and
-            // the data was already popped from the FIFO.
-            ap_uint<constants::CHUNK_SIZE_BITS> preparedChunks[constants::CHUNKS_PER_BEAT];
+            // If we dont have any more data, but the frame must close, so we send one extra
+            // planned_beat_t with hasData = false. The beat data is ignored, but the frame is closed.
+            bool hasData;
         };
 
         template<
@@ -77,222 +42,159 @@ namespace lsp {
             );
             // validBytesLastChunk counts whole bytes. The sum of the remainders is 0 only if every one is
             static_assert(widthSum<(Ws % 8)...>() == 0, "Every stream width must be a multiple of 8 bits");
+            static_assert(
+                messages::header_t::WIDTH == constants::CHUNK_SIZE_BITS,
+                "The LSP header is expected to fill exactly one chunk"
+            );
             static constexpr int MaxChunkWidth = maxOf<constants::chunksPerWord(Ws)...>();
-            static constexpr int L2Chunks = utils::getOffsetFromEthertype(Tag) / constants::CHUNK_SIZE_BITS;
-
-            fsn_t currentFSN = 0;
+            static constexpr int L2Chunks = utils::l2HeaderChunks(Tag);
+            // A frame only closes for being full at the end of a full beat, so only whole beats count
+            static constexpr int MaxBeatsPerFrame = utils::maxFullBeatsPerFrame<Tag>();
 
             using stream_index = ap_uint<clog2(1 + Streams)>;
             using chunk_index = ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)>;
             using wordchunk_index = ap_uint<clog2(1 + MaxChunkWidth)>;
-            using _planned_beat_t = _internal_planned_beat_t<Connection, BufferDepth, Ws...>;
-            using segment_t = messages::data_segment_t<constants::MAX_SEGMENT_PAYLOAD_WIDTH>;
-            using valid_bytes_t = decltype(segment_t::validBytesLastChunk);
+            using chunk_t = ap_uint<constants::CHUNK_SIZE_BITS>;
+            using valid_bytes_t = decltype(messages::max_size_segment_t::validBytesLastChunk);
+
+            /* A word read from one of the input streams, with what the layout needs to know about it. */
+            struct word_slot_t {
+                chunked_word_t<MaxChunkWidth, constants::CHUNK_SIZE_BITS> word;
+                stream_index index;             // Stream the word came from
+                wordchunk_index widthChunks;    // Payload chunks, 0 for a BLOCKED report
+                valid_bytes_t lastChunkBytes;   // Valid bytes in the last payload chunk
+            };
+
+            enum class PlaceResult {
+                IDLE,       // No word to place; close frame IFF the link is soon free, otherwise stay open
+                PLACED,     // A word (or a part of it) was placed, the beat stays open
+                BEAT_DONE   // The beat is complete and is emitted in this call
+            };
 
             /* PREFETCH STATE */
             round_robin_selector_t<Streams> selector; // TODO: Parallel select to commit multiple narrow words at once
-            stream_index nextIndex;
-            chunked_word_t<MaxChunkWidth, constants::CHUNK_SIZE_BITS> nextWord;
-            bool nextWordValid = false;
-            wordchunk_index nextWordWidthChunks;
-            valid_bytes_t nextLastChunkBytes;
+            word_slot_t next;
+            bool nextValid = false;
 
-            /* PLANNER STATE */
-            stream_index index;
-            chunk_index currentChunk = L2Chunks + 1;       // Chunk in beat
-            wordchunk_index chunkInWord = 0;    // Chunk in word
-            chunked_word_t<MaxChunkWidth, constants::CHUNK_SIZE_BITS> bufferedWord;
-            bool isInitialBeat = true;          // For L2 and LSP header insertion
-            _planned_beat_t planned;
-            payload_chunks_t totalChunks = 0;           // Entry chunks of the open frame so far
-            payload_chunks_t closedFrameChunks = 0;     // totalChunks of the frame closed last, emitted with its last beat
-            bool closesFrame = false;
+            /* WORD STATE: the word being placed, possibly over several beats */
+            word_slot_t current;
+            wordchunk_index chunkInWord = 0;    // Payload chunks of current already placed. 0: take the next word
 
-            void insertInitialBeatHeaders(_planned_beat_t &planned) {
-                static_assert(
-                    messages::header_t::WIDTH == constants::CHUNK_SIZE_BITS,
-                    "The LSP header is expected to fill exactly one chunk"
-                );
-                const ap_uint<constants::BEAT_WIDTH> l2Header = utils::ethernetHeader<Tag, SourceMAC, TargetMAC>();
+            /* BEAT STATE */
+            chunk_t beatChunks[constants::CHUNKS_PER_BEAT];    // Entries only; finalizeBeat adds the headers of beat 0
+            bool beatIsHeader = true;                           // Beat 0 of a frame
+            chunk_index currentChunk = L2Chunks + 1;            // Next free chunk in the beat
 
-                // payloadChunks is only known when the frame closes, so it is a placeholder here and the
-                // LSP header has to be written again then
-                messages::header_t header;
-                header.version = constants::CURRENT_VERSION;
-                header.frameType = constants::FRAME_DATA;
-                header.flags = 0;
-                header.frameSequenceNumber = currentFSN;
-                header.payloadChunks = 0;
-                header._reserved = 0;
+            /* FRAME STATE */
+            fsn_t currentFSN = 0;
+            payload_chunks_t totalChunks = 0;   // Entry chunks of the open frame so far
 
-                // Already write chunks for the L2 header
-                for (int i = 0; i < L2Chunks; i++) {
-                    #pragma HLS unroll
-                    planned.chunkType[i] = ChunkType::ETH_HEADER;
-                    planned.preparedChunks[i] = l2Header.range(
-                        (i + 1) * constants::CHUNK_SIZE_BITS - 1, i * constants::CHUNK_SIZE_BITS
-                    );
-                }
+            /* LINK STATE */
+            ap_uint<1> linkSoonFree = 0;    // Last value from soonFree, whose writer only writes on changes
 
-                // Write the LSP header
-                planned.chunkType[L2Chunks] = ChunkType::LSP_HEADER;
-                planned.preparedChunks[L2Chunks] = header.pack();
-                planned.isHeader = true;
-            }
-
-            /* Fetch word from FIFO and store it in registers, ready for consumption by the planner stage.
-            Only refills an empty register, so that a word not yet taken by the planner is kept. */
+            /* Fetch word from FIFO and store it in registers, ready for consumption by placeWord.
+            Only refills an empty register, so that a word not yet taken is kept. */
             void prefetchWord(
                 hls::stream<chunked_word_t<constants::chunksPerWord(Ws), constants::CHUNK_SIZE_BITS>>&... inStreams
             ) {
-                if (nextWordValid) {
+                if (nextValid) {
                     return;
                 }
-                nextIndex = selector.select(inStreams...);
-                if (nextIndex == Streams) {
+                const stream_index index = selector.select(inStreams...);
+                if (index == Streams) {
                     return;
                 }
-                selector.advancePast(nextIndex);
-                nextWord = readStreamAt<decltype(nextWord)>(nextIndex, inStreams...);
-                nextWordWidthChunks = nextWord.blocked ? 0 : getParameterPackValue<constants::chunksPerWord(Ws)...>(nextIndex);
-                nextLastChunkBytes = getParameterPackValue<
-                    static_cast<int>((Ws / 8 - 1) % constants::CHUNK_SIZE_BYTES + 1)...
-                >(nextIndex);
-                nextWordValid = true;
+                selector.advancePast(index);
+                next.index = index;
+                next.word = readStreamAt<decltype(next.word)>(index, inStreams...);
+                next.widthChunks = next.word.blocked ? 0 : getParameterPackValue<constants::chunksPerWord(Ws)...>(index);
+                next.lastChunkBytes = getParameterPackValue<constants::validBytesLastChunk(Ws)...>(index);
+                nextValid = true;
             }
 
-
-            /* Select a word, one per call, and place it into the beat being filled, payload included.
-            A beat is completed after one or several calls. */
-            _planned_beat_t planBeat(
-                hls::stream<chunked_word_t<constants::chunksPerWord(Ws), constants::CHUNK_SIZE_BITS>>&... inStreams
-            ) {
-                static wordchunk_index wordWidthChunks;
-                static valid_bytes_t lastChunkBytes;
-                static _planned_beat_t planned;
-
-                // The beat finished in the previous call was returned then and is emitted from the caller's
-                // copy, so this call starts the next beat
-                if (planned.isDone) {
-                    planned.isDone = false;
-                    planned.isHeader = false;
-                }
-
-                // The first beat of a frame starts with the L2 header, zero-padded to whole chunks, and the LSP
-                // header. The entries start behind them.
-                if (isInitialBeat) {
-                    // currentChunk already points behind the headers, so the layout below does not wait for this
-                    insertInitialBeatHeaders(planned);
-                    isInitialBeat = false;
-                }
-
-                // Take the new word from the prefetch registers. Without one there is nothing to place: the
-                // previous word is done.
+            /* Place one word, or the part of it that fits, into the open beat, as a segment header
+            followed by the payload. Fills a single chunk left at the end with a filler. */
+            PlaceResult placeWord() {
                 if (chunkInWord == 0) {
-                    if (!nextWordValid) {
-                        return planned;
+                    if (!nextValid) {
+                        // No word to place. If the link is soon free, end a beat that holds entries here, so
+                        // that the frame closes with it. The rest of the beat is padding, which only the last
+                        // beat of a frame may have.
+                        const chunk_index beatStart = beatIsHeader ? chunk_index(L2Chunks + 1) : chunk_index(0);
+                        return linkSoonFree && currentChunk != beatStart ? PlaceResult::BEAT_DONE : PlaceResult::IDLE;
                     }
-                    bufferedWord = nextWord;
-                    wordWidthChunks = nextWordWidthChunks;
-                    lastChunkBytes = nextLastChunkBytes;
-                    index = nextIndex;
-                    nextWordValid = false; // prefetchWord refills it in the same call
+                    current = next;
+                    nextValid = false; // prefetchWord refills it in the same call
                 }
 
-                // Determine the last chunk to write in this beat for this word
+                // Determine the end of this word's segment in this beat
                 const chunk_index free = constants::CHUNKS_PER_BEAT - currentChunk;
-                const wordchunk_index remainingInWord = wordWidthChunks - chunkInWord;
+                const wordchunk_index remainingInWord = current.widthChunks - chunkInWord;
                 const bool fitsInBeat = remainingInWord + 1 <= free;
-                chunk_index endChunk = fitsInBeat ? chunk_index(currentChunk + 1 + remainingInWord) : chunk_index(constants::CHUNKS_PER_BEAT);
+                const chunk_index endChunk = fitsInBeat
+                    ? chunk_index(currentChunk + 1 + remainingInWord)
+                    : chunk_index(constants::CHUNKS_PER_BEAT);
 
-                // Segment header of this word's part in this beat. Only the segment that ends the word has a
-                // partial last chunk; a BLOCKED report has no payload and writes 0.
-                segment_t segment;
-                segment.stream = index;
-                segment.chunks = endChunk - currentChunk - 1;
-                segment.validBytesLastChunk = bufferedWord.blocked
+                // Only the segment that ends the word has a partial last chunk; a BLOCKED report has no
+                // payload and writes 0.
+                const valid_bytes_t validBytes = current.word.blocked
                     ? valid_bytes_t(0)
-                    : (fitsInBeat ? lastChunkBytes : valid_bytes_t(constants::CHUNK_SIZE_BYTES));
-                segment._reserved = 0;
+                    : (fitsInBeat ? current.lastChunkBytes : valid_bytes_t(constants::CHUNK_SIZE_BYTES));
+                const chunk_t header = messages::segmentHeader(current.index, endChunk - currentChunk - 1, validBytes);
 
-                // Reserve the required chunks in the beat
                 for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
                     #pragma HLS unroll
-                    // If BLOCKED: Only the first chunk
-                    // If DATA: As many chunks as the word is wide
-                    if (i >= currentChunk && i < endChunk) {
-                        planned.selectedStreams[i] = index;
-                        if (i == currentChunk) {
-                            planned.chunkType[i] = ChunkType::DATA_HEADER;
-                            planned.preparedChunks[i] = segment.packHeader();
-                        } else {
-                            planned.chunkType[i] = ChunkType::DATA_SEGMENT;
-                        }
-
-                        // Already prepare the correct data
-                        if (i >= currentChunk + 1) {
-                            planned.preparedChunks[i] = bufferedWord.chunk(chunkInWord + i - currentChunk - 1);
-                        }
+                    if (i == currentChunk) {
+                        beatChunks[i] = header;
+                    } else if (i > currentChunk && i < endChunk) {
+                        beatChunks[i] = current.word.chunk(chunkInWord + i - currentChunk - 1);
                     }
                 }
 
-                // Add the offset
-                chunkInWord += endChunk - currentChunk - 1; // -1 because of the header. Always subtracted because a word requires a header in every beat
+                // Every segment has a header, so its payload is one chunk less than its length
+                chunkInWord += endChunk - currentChunk - 1;
                 totalChunks += endChunk - currentChunk;
-                currentChunk += endChunk - currentChunk;
-
-                // Select next word if we are done
-                if (chunkInWord == wordWidthChunks) {
+                currentChunk = endChunk;
+                if (chunkInWord == current.widthChunks) {
                     chunkInWord = 0;
                 }
 
-                // a) Insert filler if only one chunk is left - we always need atleast 2: header + payload
-                // b) End the beat normally
+                // A single chunk left cannot hold a segment, since that needs a header and a payload chunk
                 if (currentChunk == constants::CHUNKS_PER_BEAT - 1) {
-                    planned.preparedChunks[currentChunk] = messages::fillerHeader();
-                    planned.chunkType[currentChunk] = ChunkType::FILLER_HEADER;
-                    planned.isDone = true;
+                    beatChunks[constants::CHUNKS_PER_BEAT - 1] = messages::fillerHeader();
                     totalChunks++;
-                    currentChunk = 0;
-                } else if (currentChunk == constants::CHUNKS_PER_BEAT) {
-                    planned.isDone = true;
-                    currentChunk = 0;
+                    return PlaceResult::BEAT_DONE;
                 }
-                return planned;
+                return currentChunk == constants::CHUNKS_PER_BEAT ? PlaceResult::BEAT_DONE : PlaceResult::PLACED;
             }
 
-            /* Check if a beat is complete, and if so emit it out the given stream. Otherwise does nothing. */
-            void emitBeat(payload_chunks_t payloadChunks, bool closesFrame, hls::stream<planned_beat_t> &outBeats) {
-                if (planned.isDone) {
-                    ap_uint<constants::BEAT_WIDTH> data;
-                    for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
-                        #pragma HLS unroll
-                        data.range((i+1)*constants::CHUNK_SIZE_BITS - 1, i*constants::CHUNK_SIZE_BITS) = planned.preparedChunks[i];
-                    }
-                    outBeats.write(planned_beat_t{data, planned.isHeader, closesFrame, payloadChunks});
+            /* The open beat as one word. Beat 0 gets the L2 and LSP headers in front of its entries.
+            payloadChunks is only known when the frame closes, so it is 0 here and filled in downstream. */
+            ap_uint<constants::BEAT_WIDTH> finalizeBeat() const {
+                ap_uint<constants::BEAT_WIDTH> data = fromChunks(beatChunks);
+                if (beatIsHeader) {
+                    const auto headers = messages::makeFrameHeaders<Tag, SourceMAC, TargetMAC>(
+                        messages::header_t::make(constants::FRAME_DATA, currentFSN, 0)
+                    );
+                    data.range(headers.width - 1, 0) = headers;
                 }
+                return data;
             }
 
-            /* Close a frame: latch and reset the chunk counter, initialize currentChunk for the next beat,
-            set isInitialBeat and advance the FSN. Only acts if the beat is done, so that nothing in the
-            middle of a beat is lost. */
-            bool closeFrame(_planned_beat_t &planned, hls::stream<ap_uint<1>> &soonFree) {
-                if (!planned.isDone) {
-                    return false;
-                }
-                ap_uint<1> free;
-                const bool closeNow = soonFree.read_nb(free) && free;
-                // TODO: MAX_BEATS_PER_FRAME also considers headers. Need "effective" beats per frame
-                const bool frameFull = totalChunks >= constants::CHUNKS_PER_BEAT * constants::MAX_BEATS_PER_FRAME;
-                if (closeNow || frameFull) {
-                    closedFrameChunks = totalChunks;
+            /* Whether the open beat is the last one a frame may have based on the maximum frame length
+            in chunks. */
+            bool isLastBeatOfFrame(payload_chunks_t chunksBefore) const {
+                return int(chunksBefore) + L2Chunks + 1 >= (MaxBeatsPerFrame - 1) * constants::CHUNKS_PER_BEAT;
+            }
+
+            /* Start the next beat after one was emitted, as beat 0 of a new frame if the frame closed. */
+            void startNewBeat(bool newFrame) {
+                beatIsHeader = newFrame;
+                currentChunk = newFrame ? chunk_index(L2Chunks + 1) : chunk_index(0);
+                if (newFrame) {
                     totalChunks = 0;
-                    currentChunk = L2Chunks + 1;
-                    isInitialBeat = true;
-                    currentFSN++; // read by insertInitialBeatHeaders in the next call
-                    return true;
+                    currentFSN++;
                 }
-                return false;
             }
 
             void run(
@@ -302,18 +204,30 @@ namespace lsp {
                 hls::stream<planned_beat_t> &outBeats
             ) {
                 #pragma HLS pipeline II=1
+                updateFromStream(soonFree, linkSoonFree);
 
-                // Emit a new beat if done
-                emitBeat(closedFrameChunks, closesFrame, outBeats);
+                // Check whether the word that is about to be placed, is set into the
+                // last possible beat of a frame
+                const payload_chunks_t chunksBefore = totalChunks;
 
-                // Plan the new beat
-                planned = planBeat(inStreams...);
+                // Place the newest word
+                const PlaceResult result = placeWord();
+                const bool beatDone = result == PlaceResult::BEAT_DONE;
 
-                // Close frame
-                closesFrame = closeFrame(planned, soonFree);
-
-                // Fetch word for next cycle
+                // Fetch the word for the next call. Placed before the close logic, which it does not
+                // depend on, so that its FIFO read is not scheduled behind it.
                 prefetchWord(inStreams...);
+
+                // closeWithBeat: Word was written. Link: soon free or frame approaches its limit.
+                // closeWithoutBeat: No word written. Link: soon free. Frame already has > 0 beats.
+                const bool closeWithBeat = beatDone && (linkSoonFree || isLastBeatOfFrame(chunksBefore));
+                const bool closeWithoutBeat = result == PlaceResult::IDLE && linkSoonFree && chunksBefore != 0;
+                const bool closeNow = closeWithBeat || closeWithoutBeat;
+
+                if (beatDone || closeNow) {
+                    outBeats.write(planned_beat_t{finalizeBeat(), beatIsHeader, closeNow, totalChunks, beatDone});
+                    startNewBeat(closeNow);
+                }
             }
 
         };

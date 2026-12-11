@@ -72,6 +72,29 @@ namespace lsp {
             }
         }
 
+        /* Join chunks into a flat ap_uint, chunk 0 in the lowest bits. Inverse of intoChunks. */
+        template<int ChunkWidth, int Chunks>
+        ap_uint<ChunkWidth * Chunks> fromChunks(const ap_uint<ChunkWidth> (&in)[Chunks]) {
+            #pragma HLS inline
+            ap_uint<ChunkWidth * Chunks> out;
+            for (int i = 0; i < Chunks; i++) {
+                #pragma HLS unroll
+                out.range((i+1) * ChunkWidth - 1, i * ChunkWidth) = in[i];
+            }
+            return out;
+        }
+
+        /** Keep `value` at the last value written to `stream`: take a new one if there is one, keep the
+        old one otherwise. For signals whose writer only writes when they change. */
+        template<typename T>
+        void updateFromStream(hls::stream<T>& stream, T& value) {
+            #pragma HLS inline
+            T newValue;
+            if (stream.read_nb(newValue)) {
+                value = newValue;
+            }
+        }
+
         /** Produce the prefix sum for the given valid indices.
         Example:
         For valids:     0, 1, 1, 0, 1, 0

@@ -57,6 +57,12 @@ namespace lsp {
             return (streamWidth + static_cast<int>(CHUNK_SIZE_BITS) - 1) / static_cast<int>(CHUNK_SIZE_BITS);
         }
 
+        /** Valid bytes in the last chunk of a stream word of `streamWidth` bits, 1 to CHUNK_SIZE_BYTES.
+        Only meaningful for widths that are a multiple of 8 bits. */
+        constexpr int validBytesLastChunk(int streamWidth) {
+            return (streamWidth / 8 - 1) % static_cast<int>(CHUNK_SIZE_BYTES) + 1;
+        }
+
         // ---------------------------------------------------------------------------------------
         // Frames
         // ---------------------------------------------------------------------------------------
@@ -75,6 +81,8 @@ namespace lsp {
         constexpr int FRAME_TYPE_WIDTH = 3;
         constexpr int FSN_WIDTH = 32;
         constexpr int PAYLOADCHUNKS_WIDTH = 10;
+        // Most chunks a frame can carry behind its protocol header
+        constexpr int MAX_PAYLOAD_CHUNKS = (1 << PAYLOADCHUNKS_WIDTH) - 1;
 
         // Frame types ("enum" values of the header's frame type field)
         static const ap_uint<FRAME_TYPE_WIDTH> FRAME_DATA = 0;

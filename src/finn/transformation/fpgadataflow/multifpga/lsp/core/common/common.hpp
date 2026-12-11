@@ -106,6 +106,24 @@ namespace lsp {
             return Width;
         }
 
+        /** Chunks of the L2 header in beat 0, padded like getOffsetFromEthertype. The protocol header
+        follows in the next chunk. */
+        constexpr int l2HeaderChunks(ethertype_or_tag tag) {
+            return getOffsetFromEthertype(tag) / static_cast<int>(constants::CHUNK_SIZE_BITS);
+        }
+
+        /** Most beats of a frame sent in full beats only, for a known EtherType or TPID: it must fit
+        into the MTU, and its payloadChunks (the chunks behind the protocol header) into the header
+        field. */
+        template<ethertype_or_tag Tag>
+        constexpr int maxFullBeatsPerFrame() {
+            constexpr int ByMTU = maxFullBeatFrameWidth<Tag>() / constants::BEAT_WIDTH;
+            constexpr int HeaderChunks =
+                l2HeaderChunks(Tag) + constants::PROTOCOL_HEADER_WIDTH / static_cast<int>(constants::CHUNK_SIZE_BITS);
+            constexpr int ByField = (constants::MAX_PAYLOAD_CHUNKS + HeaderChunks) / constants::CHUNKS_PER_BEAT;
+            return ByMTU < ByField ? ByMTU : ByField;
+        }
+
         /** AXI Stream word of the CMAC ports. HLS accepts AXI Stream types only on top level ports,
         so it is converted to beat_t at the CMAC boundary (cmacIngress, cmacEgress). */
         using axis_beat_t = ap_axiu<constants::BEAT_WIDTH, 1, 0, 0>;
@@ -198,7 +216,32 @@ namespace lsp {
                 header._reserved = bits.range(WIDTH-1, reservedOffset);
                 return header;
             }
+
+            /** A header of the current version without flags. */
+            static header_t make(
+                const decltype(frameType)& frameType,
+                const decltype(frameSequenceNumber)& fsn,
+                const decltype(payloadChunks)& payloadChunks
+            ) {
+                header_t header;
+                header.version = lsp::constants::CURRENT_VERSION;
+                header.frameType = frameType;
+                header.flags = 0;
+                header.frameSequenceNumber = fsn;
+                header.payloadChunks = payloadChunks;
+                header._reserved = 0;
+                return header;
+            }
         };
+
+        /** The headers at the start of beat 0: the L2 header, zero-padded to whole chunks, and the
+        protocol header behind it. Bit 0 is bit 0 of the beat. */
+        template<utils::ethertype_or_tag Tag, uint64_t SourceMAC, uint64_t TargetMAC>
+        ap_uint<utils::getOffsetFromEthertype(Tag) + header_t::WIDTH> makeFrameHeaders(const header_t& header) {
+            constexpr int Offset = utils::getOffsetFromEthertype(Tag);
+            const ap_uint<Offset> l2Header = utils::ethernetHeader<Tag, SourceMAC, TargetMAC>().range(Offset - 1, 0);
+            return (header.pack(), l2Header);
+        }
 
 
         template<int PayloadWidth>
@@ -267,16 +310,28 @@ namespace lsp {
             );
         };
 
+        // Any segment fits into this type. Also used where only the header matters, whose fields do
+        // not depend on the payload width.
+        using max_size_segment_t = data_segment_t<lsp::constants::MAX_SEGMENT_PAYLOAD_WIDTH>;
+
+        /** The packed header of a data segment. chunks = 0 is a BLOCKED report. */
+        inline ap_uint<lsp::constants::SEGMENT_HEADER_WIDTH> segmentHeader(
+            const decltype(max_size_segment_t::stream)& stream,
+            const decltype(max_size_segment_t::chunks)& chunks,
+            const decltype(max_size_segment_t::validBytesLastChunk)& validBytesLastChunk
+        ) {
+            max_size_segment_t segment;
+            segment.stream = stream;
+            segment.validBytesLastChunk = validBytesLastChunk;
+            segment.chunks = chunks;
+            segment._reserved = 0;
+            return segment.packHeader();
+        }
+
         /** The packed header of a filler: a segment without payload that fills a single chunk left at
         the end of a beat, where no data segment fits. The receiver skips it without an answer. */
         inline ap_uint<lsp::constants::SEGMENT_HEADER_WIDTH> fillerHeader() {
-            // The payload width does not matter: only the header is packed
-            data_segment_t<lsp::constants::MAX_SEGMENT_PAYLOAD_WIDTH> filler;
-            filler.stream = lsp::constants::FILLER_STREAM_ID;
-            filler.validBytesLastChunk = 0;
-            filler.chunks = 0;
-            filler._reserved = 0;
-            return filler.packHeader();
+            return segmentHeader(lsp::constants::FILLER_STREAM_ID, 0, 0);
         }
 
 
