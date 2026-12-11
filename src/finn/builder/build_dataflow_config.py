@@ -670,6 +670,16 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     #: flexibility, and makes it possible to have runtime-writable thresholds.
     standalone_thresholds: bool = False
 
+    #: Whether MVAU layers that the folding implements fully unrolled
+    #: (SIMD=MW, PE=MH) with constant on-chip weights and standalone thresholds
+    #: are switched to the distributed-arithmetic RTL MVAU (MVAU_rtl with
+    #: mem_mode=internal_embedded, see finn-rtllib/mvu_da/README.md) after the
+    #: folding has been applied: their weight matrix is compiled into a
+    #: pipelined, multiplier-free adder graph instead of a MAC array. The folding
+    #: itself is never changed by this option, partially folded layers keep their
+    #: implementation.
+    enable_da_mvau: bool = False
+
     #: (Optional) Bitwidth threshold for choosing between Requant and Thresholding
     #: for MultiThreshold nodes. When output bitwidth >= this threshold, Requant is
     #: preferred (if thresholds are uniform). When output bitwidth < threshold,
@@ -815,6 +825,14 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     #: (Only relevant if enable_instrumentation is True) Size of the averaging window
     #: (number of frames) used by the instrumentation wrapper for throughput measurement.
     instrumentation_avg_n: int = 64
+
+    #: (Only relevant if enable_instrumentation is True) Add the steady-state registers to the
+    #: instrumentation wrapper: minimum/maximum of latency and interval over the averaging
+    #: window, cycles since the last completed frame and the age of the oldest frame in flight.
+    #: They are required by the steady-state detection of live FIFO sizing (the PYNQ driver
+    #: falls back to a fixed observation time without them) and cost about 1500 LUTs and
+    #: 700 FFs. Enabled automatically for builds with auto_fifo_strategy == live_fifo.
+    instrumentation_steady_state: bool = False
 
     #: Whether pdb postmortem debugging will be launched when the build fails.
     enable_build_pdb_debug: bool = False

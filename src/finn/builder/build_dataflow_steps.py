@@ -32,7 +32,6 @@
 accelerator from an ONNX model.
 """
 import json
-import math
 import numpy as np
 import os
 import re
@@ -68,6 +67,7 @@ from finn.analysis.fpgadataflow.empirical_qor_estimation import (
     QoRModelSet,
     empirical_power_estimation,
     empirical_res_estimation,
+    node_feature_report,
 )
 from finn.analysis.fpgadataflow.exp_cycles_per_layer import exp_cycles_per_layer
 from finn.analysis.fpgadataflow.folding_violations import folding_violations
@@ -86,6 +86,7 @@ from finn.builder.build_dataflow_config import (
 )
 from finn.builder.passes import step_passes_frontend
 from finn.core.onnx_exec import execute_onnx
+from finn.qor.model_set import NODE_FEATURES_REPORT
 from finn.transformation.fpgadataflow.absorb_into_requant import AbsorbElementwiseOpsIntoRequant
 from finn.transformation.fpgadataflow.annotate_cycles import AnnotateCycles
 from finn.transformation.fpgadataflow.assign_ddr_weight_offsets import AssignMemoryOffset
@@ -180,7 +181,7 @@ from finn.transformation.fpgadataflow.simulation_connected import (
     NodeConnectedSimulation,
     RunLayerParallelSimulation,
 )
-from finn.transformation.fpgadataflow.specialize_layers import SpecializeLayers
+from finn.transformation.fpgadataflow.specialize_layers import SpecializeDAMVAU, SpecializeLayers
 from finn.transformation.fpgadataflow.synth_ooc import SynthOutOfContext
 from finn.transformation.fpgadataflow.transpose_decomposition import (
     InferInnerOuterShuffles,
@@ -220,6 +221,7 @@ from finn.util.exception import (
     FINNUserError,
 )
 from finn.util.execution import execute_parent
+from finn.util.fifo_cost import geometry as fifo_geometry
 from finn.util.fpgadataflow import is_mlo, warn_hls_rtl_dsp_conflict
 from finn.util.logging import log
 from finn.util.slurmutil import detect_slurm_hosts, get_local_cores, parse_hosts
@@ -783,6 +785,7 @@ def step_set_fifo_depths(
                     cfg._resolve_hls_clk_period(),
                     cfg.functional_simulation,
                     performance_sim=False,
+                    node_name_prefix=parent_node,
                 )
             )
             model = model.transform(
@@ -913,9 +916,13 @@ def step_set_fifo_depths(
             if node_inst.resolve_ram_style() in ("block", "ultra"):
                 node_inst.set_nodeattr("ram_style", cfg.large_fifo_mem_style.value)
 
-    # Generate a dedicated report about final FIFO sizes.
+    # Generate a dedicated report about final FIFO sizes: the storage of the requested depths
+    # and the "effective" storage, the capacity fifo.sv really builds for a depth (its
+    # DEPTH_ACTUAL: at least five slots for a shift register, whole address spaces plus the
+    # read pipeline for BRAM/URAM) times the data width.
     fifo_info: dict[str, Any] = {
         "fifo_depths": {},
+        "fifo_capacities": {},
         "fifo_sizes": {},
         "fifo_sizes_effective": {},
         "impl_style": {},
@@ -927,10 +934,14 @@ def step_set_fifo_depths(
         node_inst = getHWCustomOp(node)
         depth = cast("int", node_inst.get_nodeattr("depth"))
         fifo_size = node_inst.get_instream_width() * depth
-        # Round up to nearest multiple of 32 to reflect actual hardware usage
-        # TODO: refine this "effective FIFO size" metric and calculate a "FIFO efficiency" metric
-        fifo_size_effective = node_inst.get_instream_width() * math.ceil(depth / 32) * 32
+        capacity = fifo_geometry(
+            depth,
+            node_inst.get_instream_width_padded(),
+            cast("str", node_inst.get_nodeattr("ram_style")),
+        ).capacity
+        fifo_size_effective = node_inst.get_instream_width() * capacity
         fifo_info["fifo_depths"][node.name] = depth
+        fifo_info["fifo_capacities"][node.name] = capacity
         fifo_info["fifo_sizes"][node.name] = fifo_size
         fifo_info["fifo_sizes_effective"][node.name] = fifo_size_effective
         fifo_info["impl_style"][node.name] = node_inst.get_nodeattr("impl_style")
@@ -1424,7 +1435,10 @@ def step_transpose_decomposition(model: ModelWrapper, cfg: DataflowBuildConfig) 
     if has_shuffle:
         model = model.transform(ShuffleDecomposition(), apply_to_subgraphs=True)
         model = model.transform(InferInnerOuterShuffles(), apply_to_subgraphs=True)
-        model = model.transform(SpecializeLayers(cfg._resolve_fpga_part()), apply_to_subgraphs=True)
+        model = model.transform(
+            SpecializeLayers(cfg._resolve_fpga_part()),
+            apply_to_subgraphs=True,
+        )
         model = model.transform(InferShapes(), apply_to_subgraphs=True)
         model = model.transform(InferDataTypes(), apply_to_subgraphs=True)
         model = model.transform(GiveUniqueNodeNamesRecursive())
@@ -1525,6 +1539,11 @@ def step_apply_folding_config(model: ModelWrapper, cfg: DataflowBuildConfig) -> 
     else:
         log.info("No folding config json provided, skipping step_apply_folding_config.")
 
+    if cfg.enable_da_mvau:
+        # the folding is final now: fully unrolled MVAUs with constant weights
+        # become distributed-arithmetic cores
+        model = model.transform(SpecializeDAMVAU())
+
     # Fail early if a layer cannot be implemented with its folding
     violations = model.analysis(folding_violations, apply_to_subgraphs=True)
     if violations:
@@ -1546,23 +1565,50 @@ def generate_empirical_estimate_reports(
 ) -> None:
     """Write empirical (learned) resource and power estimate reports next to the analytical
     ones, if fitted QoR models are available via the FINN_QOR_MODEL_DIR environment variable.
+
+    The feature rows of the hardware nodes (``qor_node_features.json``) are written in any
+    case: they let ci/qor/end2end_models.py evaluate any set of QoR models on the design
+    offline, without the models or their dependencies being present at build time.
     """
+    with (report_dir / f"{NODE_FEATURES_REPORT}{suffix}.json").open("w") as f:
+        json.dump(node_feature_report(model, cfg.synth_clk_period_ns), f, indent=2)
     models = QoRModelSet.load_from_env()
     if models is None:
         log.info("No empirical QoR models available (FINN_QOR_MODEL_DIR), skipping")
         return
     resources: dict[str, dict[str, int | float]] = model.analysis(
-        partial(empirical_res_estimation, fpgapart=cfg._resolve_fpga_part(), models=models)
+        partial(
+            empirical_res_estimation,
+            fpgapart=cfg._resolve_fpga_part(),
+            models=models,
+            clk_period_ns=cfg.synth_clk_period_ns,
+        )
     )
     resources["total"] = aggregate_dict_keys(resources)
     with (report_dir / f"estimate_layer_resources_empirical{suffix}.json").open("w") as f:
         json.dump(resources, f, indent=2)
     power: dict[str, dict[str, float]] = model.analysis(
-        partial(empirical_power_estimation, models=models)
+        partial(empirical_power_estimation, models=models, clk_period_ns=cfg.synth_clk_period_ns)
     )
     power["total"] = aggregate_dict_keys(power)
     with (report_dir / f"estimate_power_empirical{suffix}.json").open("w") as f:
         json.dump(power, f, indent=2)
+
+
+def _estimated_throughput_fps(clock_cycles_per_sec: float, max_cycles: object) -> float | None:
+    """Throughput estimate from the cycles per frame of the slowest node (dataflow_performance).
+
+    Returns None if no node of the model reports an expected cycle count (e.g. a model that
+    only consists of FIFOs or data width converters), as there is nothing to derive it from.
+    """
+    max_cycles = cast("int", max_cycles)
+    if max_cycles <= 0:
+        log.warning(
+            "No node of the model reports its expected cycles per frame, "
+            "skipping the throughput estimate."
+        )
+        return None
+    return clock_cycles_per_sec / max_cycles
 
 
 @register_build_dataflow_step()
@@ -1625,10 +1671,11 @@ def step_generate_estimate_reports(model: ModelWrapper, cfg: DataflowBuildConfig
             )
             # add some more metrics to estimated performance
             n_clock_cycles_per_sec = (10**9) / cfg.synth_clk_period_ns
-            est_fps = n_clock_cycles_per_sec / cast(
-                "int", estimate_network_performance["max_cycles"]
+            est_fps = _estimated_throughput_fps(
+                n_clock_cycles_per_sec, estimate_network_performance["max_cycles"]
             )
-            estimate_network_performance["estimated_throughput_fps"] = est_fps
+            if est_fps is not None:
+                estimate_network_performance["estimated_throughput_fps"] = est_fps
             est_latency_ns = (
                 cast("int", estimate_network_performance["critical_path_cycles"])
                 * cfg.synth_clk_period_ns
@@ -1970,6 +2017,7 @@ def step_make_driver(model: ModelWrapper, cfg: DataflowBuildConfig) -> ModelWrap
                 experiment_info=experiment_info,
                 multidnn_mode=multidnn_mode,
                 board=cfg.board,
+                fpgapart=cfg._resolve_fpga_part(),
             )
         )
 
@@ -2004,8 +2052,11 @@ def step_out_of_context_synthesis(model: ModelWrapper, cfg: DataflowBuildConfig)
         estimate_network_performance = model.analysis(dataflow_performance)
         # add some more metrics to estimated performance
         n_clock_cycles_per_sec = float(ooc_res_dict["fmax_mhz"]) * (10**6)
-        est_fps = n_clock_cycles_per_sec / cast("int", estimate_network_performance["max_cycles"])
-        ooc_res_dict["estimated_throughput_fps"] = est_fps
+        est_fps = _estimated_throughput_fps(
+            n_clock_cycles_per_sec, estimate_network_performance["max_cycles"]
+        )
+        if est_fps is not None:
+            ooc_res_dict["estimated_throughput_fps"] = est_fps
         with (report_dir / "ooc_synth_and_timing.json").open("w") as f:
             json.dump(ooc_res_dict, f, indent=2)
 
@@ -2323,6 +2374,7 @@ def step_synthesize_bitfile(model: ModelWrapper, cfg: DataflowBuildConfig) -> Mo
                 cfg.instrumentation_avg_n,
                 cfg.auto_fifo_depths and cfg.auto_fifo_strategy == AutoFIFOSizingMethod.LIVE_FIFO,
                 partition_model_dir=str(partition_model_dir),
+                instrumentation_steady_state=cfg.instrumentation_steady_state,
                 reset_pipeline_stages=cfg.reset_pipeline_stages,
                 stream_register_slices=cfg.stream_register_slices,
             )

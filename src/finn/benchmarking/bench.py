@@ -5,7 +5,6 @@ both SLURM-based cluster execution and local testing. It handles configuration
 expansion, job distribution, and result collection.
 """
 
-import itertools
 import json
 import onnxruntime as ort
 import os
@@ -16,10 +15,12 @@ import yaml
 from pathlib import Path
 from typing import Any, TextIO
 
+from finn.benchmarking import exchange
 from finn.benchmarking.bench_base import bench
+from finn.benchmarking.dut import MICROBENCH_DUTS
 from finn.benchmarking.dut.bench_mvau_multi_dnn import bench_mvau_multi_dnn
-from finn.benchmarking.dut.mvau import bench_mvau
 from finn.benchmarking.dut.synthetic_nonlinear import bench_synthetic_nonlinear
+from finn.benchmarking.sampling import expand_config, pop_sampling_info, publish_expanded
 
 # from finn.benchmarking.dut.transformer import bench_transformer
 from finn.benchmarking.util import delete_dir_contents
@@ -27,7 +28,8 @@ from finn.util.exception import FINNUserError
 
 # Register custom bench subclasses that offer more control than YAML-based flow
 dut = {}
-dut["mvau"] = bench_mvau
+# single-operator microbenchmarks (mvau, thresholding, swg, ...), see dut/microbench_base.py
+dut.update(MICROBENCH_DUTS)
 dut["mvau_multi_dnn"] = bench_mvau_multi_dnn
 dut["synthetic_nonlinear"] = bench_synthetic_nonlinear
 
@@ -59,15 +61,18 @@ def _require_env(name: str) -> str:
     return value
 
 
-def start_bench_run(config_name: str) -> int | None:
+def start_bench_run(config_name: str, config: list | None = None) -> int | None:
     """Start a benchmarking run with the specified configuration.
 
     This function handles both SLURM cluster execution and local testing,
-    loading configuration files, expanding parameter combinations, and
+    loading configuration files, expanding parameter combinations (Cartesian
+    product and/or random sampling, see finn.benchmarking.sampling), and
     distributing work across available tasks.
 
     Args:
         config_name (str): Name of configuration file or path to config file
+        config (list, optional): Inline configuration (list of entries) used instead of
+            loading ``config_name`` from a file, e.g. built by ``finn bench --sample``
 
     Returns:
         int: Exit code (0 for success, 1 for failure)
@@ -148,11 +153,20 @@ def start_bench_run(config_name: str) -> int | None:
         task_count = 1
         print("Launched as single job")
 
-    # Prepare result directory
-    artifacts_dir = str(Path(experiment_dir) / "build_artifacts")
+    # Prepare result directories: small summaries (configs, task summaries) go to the GitLab
+    # artifact directory in the working tree, the per-run artifacts (reports, deployment
+    # packages) to the exchange directory on the shared filesystem if configured (see
+    # finn.benchmarking.exchange), else to the same tree as before
+    summary_dir = str(Path(experiment_dir) / "build_artifacts")
     if is_followup:
-        artifacts_dir = artifacts_dir + "_followup"
-    Path(artifacts_dir).mkdir(parents=True, exist_ok=True)
+        summary_dir = summary_dir + "_followup"
+    Path(summary_dir).mkdir(parents=True, exist_ok=True)
+    print(exchange.describe())
+    exchange.set_shared_umask()
+    exchange.pipeline_exchange_dir(create=True)
+    artifacts_dir = str(exchange.artifacts_dir("build", is_followup, base=experiment_dir))
+    exchange.ensure_dir(artifacts_dir)
+    exchange.check_writable(artifacts_dir)
     print(f"Collecting results in path: {artifacts_dir}")
 
     # Prepare local save dir for large artifacts (e.g., build output, tmp dir dump for debugging)
@@ -160,29 +174,34 @@ def start_bench_run(config_name: str) -> int | None:
     print(f"Saving additional artifacts in path: {save_dir}")
 
     # Load config
-    print(f"Loading config {config_path}")
-    if Path(config_path).exists():
-        with Path(config_path).open() as f:
-            config = yaml.load(f, Loader=yaml.SafeLoader)
+    if config is not None:
+        print(f"Using inline config: {json.dumps(config)}")
     else:
-        print("ERROR: config file not found")
-        return None
+        print(f"Loading config {config_path}")
+        if Path(config_path).exists():
+            with Path(config_path).open() as f:
+                config = yaml.load(f, Loader=yaml.SafeLoader)
+        else:
+            print("ERROR: config file not found")
+            return None
 
-    # Expand all specified config combinations (gridsearch)
-    config_expanded = []
-    for param_set in config:
-        param_set_expanded = [
-            dict(zip(param_set.keys(), x, strict=True))
-            for x in itertools.product(*param_set.values())
-        ]
-        config_expanded.extend(param_set_expanded)
+    # Expand all specified config combinations (gridsearch and/or random sampling)
+    database_path = os.environ.get("FINN_MICROBENCHMARK_DATABASE")
+    config_expanded, sampling_stats = expand_config(config, dut, database_path)
+    if sampling_stats and Path(artifacts_dir).resolve() != Path(summary_dir).resolve():
+        # all array tasks must work on the same expansion even if the database changes
+        # between their starts: the first task publishes it, the others follow
+        config_expanded = publish_expanded(artifacts_dir, config_expanded)
 
     # Save config (only first job of array) for logging purposes
     if task_id == 0:
-        with (Path(artifacts_dir) / "bench_config.json").open("w") as f:
+        with (Path(summary_dir) / "bench_config.json").open("w") as f:
             json.dump(config, f, indent=2)
-        with (Path(artifacts_dir) / "bench_config_exp.json").open("w") as f:
+        with (Path(summary_dir) / "bench_config_exp.json").open("w") as f:
             json.dump(config_expanded, f, indent=2)
+        if sampling_stats:
+            with (Path(summary_dir) / "sampling_stats.json").open("w") as f:
+                json.dump([stats.to_dict() for stats in sampling_stats], f, indent=2)
 
     # Determine which runs this job will work on
     total_runs = len(config_expanded)
@@ -212,10 +231,13 @@ def start_bench_run(config_name: str) -> int | None:
             f"(ID {run_id} OF {total_runs} TOTAL RUNS)"
         )
 
-        params = config_expanded[run_id]
-        print(f"RUN {run_id} PARAMETERS: {params!s}")
+        params = dict(config_expanded[run_id])
+        sampling_info = pop_sampling_info(params)
+        print(f"RUN {run_id} PARAMETERS: {params}")
 
         log_dict = {"run_id": run_id, "task_id": task_id, "params": params}
+        if sampling_info is not None:
+            log_dict["sampling"] = sampling_info
 
         # Make experiments_config path relative to config file path if not absolute
         if "experiments_config" in params and not Path(params["experiments_config"]).is_absolute():
@@ -284,13 +306,36 @@ def start_bench_run(config_name: str) -> int | None:
         with log_path.open("w") as f:
             json.dump(log_dict, f, indent=2)
 
-        # save GitLab artifacts of this run (e.g., reports and deployment package)
+        # save per-run artifacts (e.g., reports and deployment package) to the exchange
         bench_object.save_artifacts_collection()
-        # save local artifacts of this run (e.g., full build dir, detailed debug info)
-        bench_object.save_local_artifacts_collection()
+        # save local artifacts of this run (e.g., full build dir, detailed debug info),
+        # subject to the save_local_artifacts run parameter
+        bench_object.save_local_artifacts_collection(failed=run_id in failed_runs)
+        # signal completion to the measurement/collection jobs
+        exchange.mark_done(
+            Path(artifacts_dir) / "runs_output" / f"run_{run_id}",
+            log_dict["status"],
+            task_id=task_id,
+            run_id=run_id,
+            # the code that built the run; a later re-collection of this exchange
+            # directory (COLLECT_PIPELINE_ID) records it instead of its own commit
+            commit=os.environ.get("CI_COMMIT_SHA", ""),
+        )
 
     print(f"STOPPING JOB {task_id} (of {task_count} total jobs)")
     print(f"JOB {task_id} SUCCESSFUL RUNS: {successful_runs}")
     print(f"JOB {task_id} SKIPPED RUNS: {skipped_runs}")
     print(f"JOB {task_id} FAILED RUNS: {failed_runs}")
+    task_summary = {
+        "task_id": task_id,
+        "task_count": task_count,
+        "selected_runs": selected_runs,
+        "successful_runs": successful_runs,
+        "skipped_runs": skipped_runs,
+        "failed_runs": failed_runs,
+    }
+    with (Path(summary_dir) / f"task_{task_id}_summary.json").open("w") as f:
+        json.dump(task_summary, f, indent=2)
+    with (Path(artifacts_dir) / f"TASK_{task_id}_DONE").open("w") as f:
+        json.dump(task_summary, f, indent=2)
     return exit_code

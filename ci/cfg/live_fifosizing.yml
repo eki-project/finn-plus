@@ -1,9 +1,15 @@
+# Live FIFO sizing research matrix: every DUT measured with the full set of search strategies
+# (five binary orders, bottom_up_exact, two seeds of top_down_bnb; interval and both stop
+# conditions; ci/experiments/fifosizing_exp1.json). A live FIFO sizing build without an
+# explicit experiments_config runs fifosizing_default.json instead: one branch-and-bound
+# search with the production settings.
 [
     # KWS (MLP)
     {
         "dut": ["kws"],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
     },
@@ -13,6 +19,7 @@
         "dut": ["cybsec"],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
     },
@@ -26,6 +33,7 @@
         "specialize_layers_config_file": [models/bnn-pynq/tfc-w1a1_specialize_layers.json],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
         "validation_dataset" : ["mnist"],
@@ -38,6 +46,7 @@
         "specialize_layers_config_file": [models/bnn-pynq/tfc-w2a2_specialize_layers.json],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
         "validation_dataset" : ["mnist"],
@@ -50,6 +59,7 @@
         "specialize_layers_config_file": [models/bnn-pynq/cnv-w1a1_specialize_layers.json],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
         "validation_dataset" : ["cifar"],
@@ -62,6 +72,7 @@
         "specialize_layers_config_file": [models/bnn-pynq/cnv-w2a2_specialize_layers.json],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
         "validation_dataset" : ["cifar"],
@@ -72,6 +83,7 @@
         "dut": ["gtsrb"],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
     },
@@ -81,6 +93,7 @@
         "dut": ["vgg10"],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
     },
@@ -90,6 +103,7 @@
         "dut": ["mobilenetv1"],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
     },
@@ -102,6 +116,7 @@
         "specialize_layers_config_file": [models/resnet18/resnet18_specialize_layers.json],
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "synth_clk_period_ns": [10],
         "validation_dataset" : ["cifar100"],
@@ -118,6 +133,7 @@
         "verify_steps": ["None"], # disable verification to not affect build time measurements
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "target_fps": [95000],
         "validation_dataset" : ["radioml_transformer"],
@@ -133,6 +149,7 @@
         "verify_steps": ["None"], # disable verification to not affect build time measurements
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "target_fps": [1525],
         "validation_dataset" : ["cifar"],
@@ -148,6 +165,7 @@
         "verify_steps": ["None"], # disable verification to not affect build time measurements
         "auto_fifo_depths": [True],
         "auto_fifo_strategy": ["live_fifo"],
+        "experiments_config": ["../experiments/fifosizing_exp1.json"],
         "generate_outputs": [["bitfile", "pynq_driver", "deployment_package"]],
         "target_fps": [1000],
         "validation_dataset" : ["tinystories"],
