@@ -2224,6 +2224,61 @@ def nas_export(
     default=None,
     help="Ground-truth directory of a search's Pareto front (with --outcome-random).",
 )
+@click.option(
+    "--fronts",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Output directory of `finn nas train-fronts`: outcome per arm and training stage. "
+    "The --search and --sampling runs provide the compute spent per arm.",
+)
+@click.option(
+    "--train-fidelity",
+    "fidelity",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    multiple=True,
+    help="Training directory (`finn nas groundtruth` output or a train-fronts stage) of the "
+    "same candidates; give two or more with different epoch counts for the fidelity study.",
+)
+@click.option(
+    "--normalization",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="normalization.json of `finn nas aggregate`: fixes the bounds of the normalized "
+    "hypervolume so that reports of several seeds are comparable (default: fitted on the "
+    "given search runs).",
+)
+@click.option(
+    "--reference-lut",
+    type=float,
+    default=None,
+    help="Reference LUT count of the hypervolumes (default: the resource budget recorded in "
+    "the run configurations, else the largest candidate).",
+)
+@click.option(
+    "--cost-model",
+    default=None,
+    help="Cost model whose estimates are used on the resource axes of the hypervolume and "
+    "the outcome per arm (default: each record's own).",
+)
+@click.option(
+    "--lut-budgets",
+    default=None,
+    help="Comma separated LUT budgets of the outcome per arm "
+    "(default: 1000,2000,5000,10000,20000,50000).",
+)
+@click.option(
+    "--floor-lut",
+    type=float,
+    default=None,
+    help="Lower end of the LUT axis of the log-scaled outcome hypervolume (default: 100).",
+)
+@click.option(
+    "--rescore",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help="Output directory of `finn nas rescore`: its estimates are available to --cost-model "
+    "in the outcome per arm.",
+)
 @click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
 def nas_report(
     sampling: Path | None,
@@ -2231,15 +2286,37 @@ def nas_report(
     groundtruth: Path | None,
     outcome_random: Path | None,
     outcome_front: Path | None,
+    fronts: Path | None,
+    fidelity: tuple[Path, ...],
+    normalization: Path | None,
+    reference_lut: float | None,
+    cost_model: str | None,
+    lut_budgets: str | None,
+    floor_lut: float | None,
+    rescore: Path | None,
     output_dir: Path,
 ) -> None:
     """Figures and tables of the NAS experiments."""
     if (outcome_random is None) != (outcome_front is None):
         raise click.UsageError("--outcome-random and --outcome-front go together.")
-    if sampling is None and not search and groundtruth is None and outcome_random is None:
+    if (
+        sampling is None
+        and not search
+        and groundtruth is None
+        and outcome_random is None
+        and fronts is None
+        and not fidelity
+    ):
         raise click.UsageError(
-            "Give at least one of --sampling, --search, --groundtruth, --outcome-random/-front."
+            "Give at least one of --sampling, --search, --groundtruth, --outcome-random/-front, "
+            "--fronts, --train-fidelity."
         )
+    if len(fidelity) == 1:
+        raise click.UsageError("--train-fidelity needs two or more training directories.")
+    try:
+        budgets = [float(b) for b in lut_budgets.split(",") if b.strip()] if lut_budgets else None
+    except ValueError as exc:
+        raise click.UsageError(f"--lut-budgets: {exc}") from exc
     from rich.markdown import Markdown
 
     from finn.nas.experiments.report import render_all
@@ -2254,9 +2331,316 @@ def nas_report(
         search=[d.absolute() for d in search],
         groundtruth=groundtruth.absolute() if groundtruth else None,
         outcome=outcome,
+        fronts=fronts.absolute() if fronts else None,
+        fidelity=[d.absolute() for d in fidelity],
+        normalization=normalization.absolute() if normalization else None,
+        reference_lut=reference_lut,
+        cost_model=cost_model,
+        budgets=budgets,
+        floor_lut=floor_lut,
+        rescore=rescore.absolute() if rescore else None,
     )
     console = Console()
     console.print(Markdown((output_dir / "summary.md").read_text()))
+    status(f"{len(written)} files written to {output_dir}")
+    sys.exit(0)
+
+
+@click.command(
+    name="train-fronts",
+    help="Train the Pareto fronts of search runs by successive halving and write the results "
+    "into OUTPUT_DIR: every member of the union of the fronts of the --run directories (plus "
+    "a stratified sample of the feasible candidates of sampling runs as the baseline) for "
+    "--epochs-all epochs, the best --top per arm (spread over the estimated-LUT range) for "
+    "--epochs-top epochs and optionally the best --final of all for --epochs-final epochs. "
+    "Every stage is a fresh training; re-running continues an interrupted run.",
+)
+@finn_deps
+@finn_deps_definitions
+@finn_build_dir
+@num_default_workers
+@skip_dep_update
+@batch
+@click.option(
+    "--run",
+    "runs",
+    multiple=True,
+    required=True,
+    help="[NAME=]DIR of a `finn nas search` run (an arm, named after its directory without "
+    "the search_ prefix unless NAME is given) or of a `finn nas sample` run (the baseline). "
+    "Repeatable; give the arms of one seed.",
+)
+@click.option(
+    "--data-root",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Dataset directory of the task (required unless --dry-run).",
+)
+@click.option("--device", default=None, help="Torch device (default: cuda if available).")
+@click.option(
+    "--epochs-all",
+    type=int,
+    default=3,
+    show_default=True,
+    help="Stage 1: epochs of every candidate.",
+)
+@click.option(
+    "--epochs-top",
+    type=int,
+    default=30,
+    show_default=True,
+    help="Stage 2: epochs of the best --top candidates per arm (0: stop after stage 1).",
+)
+@click.option(
+    "--top", type=int, default=100, show_default=True, help="Stage 2: candidates per arm."
+)
+@click.option(
+    "--epochs-final",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Stage 3: epochs of the best --final candidates of all arms (0: no stage 3).",
+)
+@click.option("--final", type=int, default=20, show_default=True, help="Stage 3: candidates.")
+@click.option(
+    "--baseline",
+    type=int,
+    default=100,
+    show_default=True,
+    help="Random feasible candidates taken from the sampling run(s), spread over the size "
+    "range as `finn nas groundtruth --selection stratified` does.",
+)
+@click.option(
+    "--lut-bins",
+    type=int,
+    default=10,
+    show_default=True,
+    help="Log-spaced LUT bins the stage-2 selection of an arm is spread over.",
+)
+@click.option("--seed", type=int, default=0, show_default=True)
+@click.option(
+    "--task",
+    default=None,
+    help="Task to train on (see finn.nas.tasks). Default: the task of the first run "
+    "(its config.json), else cifar10.",
+)
+@click.option("--lr", type=float, default=None, help="Peak learning rate (default: recipe).")
+@click.option(
+    "--batch-size", type=int, default=None, help="Training batch size (default: the task's)."
+)
+@click.option(
+    "--reuse/--no-reuse",
+    default=True,
+    show_default=True,
+    help="Take the in-loop training of a train:<epochs> arm as the stage-1 result when it ran "
+    "at least --epochs-all epochs with the same recipe.",
+)
+@click.option(
+    "--retry-failed",
+    is_flag=True,
+    help="Train candidates again whose earlier training of a stage ended with an error.",
+)
+@click.option(
+    "--limit",
+    type=int,
+    default=0,
+    show_default=True,
+    help="At most this many candidates per arm (0: all); for smoke runs.",
+)
+@click.option("--dry-run", is_flag=True, help="Only select the candidates and count the trainings.")
+@click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
+def nas_train_fronts(
+    finn_deps: Path | None,
+    finn_deps_definitions: Path | None,
+    finn_build_dir: Path | None,
+    num_default_workers: int,
+    skip_dep_update: bool,
+    batch: bool,
+    runs: tuple[str, ...],
+    data_root: Path | None,
+    device: str | None,
+    epochs_all: int,
+    epochs_top: int,
+    top: int,
+    epochs_final: int,
+    final: int,
+    baseline: int,
+    lut_bins: int,
+    seed: int,
+    task: str | None,
+    lr: float | None,
+    batch_size: int | None,
+    reuse: bool,
+    retry_failed: bool,
+    limit: int,
+    dry_run: bool,
+    output_dir: Path,
+) -> None:
+    """Post-search training of the Pareto fronts by successive halving."""
+    output_dir = output_dir.expanduser().absolute()
+    if data_root is None and not dry_run:
+        raise click.UsageError("--data-root is required unless --dry-run is given.")
+    if finn_build_dir is not None:
+        finn_build_dir = finn_build_dir.expanduser().absolute()
+        finn_build_dir.mkdir(parents=True, exist_ok=True)
+    if finn_deps is not None:
+        finn_deps = finn_deps.expanduser().absolute()
+    if finn_deps_definitions is not None:
+        finn_deps_definitions = finn_deps_definitions.expanduser().absolute()
+    settings = FINNSettings.init(
+        auto_set_environment_vars=True,
+        automatic_dependency_updates=not skip_dep_update,
+        flow_config=output_dir / "dummy.yaml",
+        **get_function_args(),
+    )
+    prepare_finn(settings, True, batch)
+    Console().rule("[bold cyan]Training the Pareto fronts[/bold cyan]")
+
+    # Late imports because we need prepare_finn to setup remaining dependencies first
+    import torch
+
+    from finn.nas.experiments.front_training import (
+        FrontTrainingConfig,
+        parse_run,
+        run_front_training,
+    )
+    from finn.nas.tasks import get_task
+    from finn.nas.train import TrainConfig
+
+    parsed = [parse_run(spec) for spec in runs]
+    for _, directory in parsed:
+        if not directory.is_dir():
+            raise click.UsageError(f"--run: {directory} is not a directory.")
+    parsed = [(name, directory.expanduser().absolute()) for name, directory in parsed]
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    if task is None:
+        task = "cifar10"
+        run_config = parsed[0][1] / "config.json"
+        if run_config.exists():
+            task = json.loads(run_config.read_text()).get("space", {}).get("task", task)
+    task_def = get_task(task)
+    default_recipe = TrainConfig(**task_def.train_defaults)
+    recipe = TrainConfig(**{**task_def.train_defaults, "seed": seed})
+    if batch_size is not None:
+        recipe.batch_size = batch_size
+    if lr is not None:
+        recipe.lr = lr
+    config = FrontTrainingConfig(
+        epochs_all=epochs_all,
+        epochs_top=epochs_top,
+        top=top,
+        epochs_final=epochs_final,
+        final=final,
+        baseline=baseline,
+        lut_bins=lut_bins,
+        seed=seed,
+        task=task,
+        train=recipe,
+        reuse=reuse,
+        retry_failed=retry_failed,
+        limit=limit,
+    )
+    dataset = None if dry_run else task_def.load(data_root, device=device)
+    try:
+        summary = run_front_training(
+            parsed,
+            output_dir,
+            config,
+            dataset,
+            device,
+            progress=status,
+            default_recipe=default_recipe,
+            dry_run=dry_run,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    rich.print(summary)
+    sys.exit(0)
+
+
+@click.command(
+    name="aggregate",
+    help="Cross-seed report of the NAS experiments into OUTPUT_DIR. Every --result is the "
+    "result directory of one pipeline (one task and seed) with sampling/, search_<arm>/, "
+    "groundtruth/ and the `finn nas train-fronts` output; results are grouped by task and arm "
+    "and reported as median and range over the seeds: feasibility per generation, feasible "
+    "candidates over the trials, normalized hypervolume, attainment surfaces of the fronts, "
+    "the outcome after training, compute cost and proxy correlations.",
+)
+@click.option(
+    "--result",
+    "results",
+    multiple=True,
+    required=True,
+    help="NAME=DIR of one pipeline's result directory (repeatable).",
+)
+@click.option(
+    "--reference-lut",
+    type=float,
+    default=None,
+    help="Reference LUT count of the hypervolumes (default: the resource budget recorded in "
+    "the run configurations, else the largest candidate).",
+)
+@click.option(
+    "--cost-model",
+    default=None,
+    help="Cost model whose estimates are used on the resource axes (default: each record's own).",
+)
+@click.option(
+    "--lut-budgets",
+    default=None,
+    help="Comma separated LUT budgets of the outcome tables "
+    "(default: 1000,2000,5000,10000,20000,50000).",
+)
+@click.option(
+    "--floor-lut",
+    type=float,
+    default=None,
+    help="Lower end of the LUT axis of the log-scaled outcome hypervolume (default: 100).",
+)
+@click.option(
+    "--band",
+    type=click.Choice(["minmax", "iqr"]),
+    default="minmax",
+    show_default=True,
+    help="Band drawn around the median curves: the range over the seeds or the quartiles.",
+)
+@click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
+def nas_aggregate(
+    results: tuple[str, ...],
+    reference_lut: float | None,
+    cost_model: str | None,
+    lut_budgets: str | None,
+    floor_lut: float | None,
+    band: str,
+    output_dir: Path,
+) -> None:
+    """Cross-seed aggregate report of the NAS experiments."""
+    pairs = []
+    for spec in results:
+        name, separator, directory = spec.partition("=")
+        if not separator or not name or not Path(directory).expanduser().is_dir():
+            raise click.UsageError(f"--result needs NAME=DIR with an existing directory: {spec}")
+        pairs.append((name, Path(directory).expanduser().absolute()))
+    if len({name for name, _ in pairs}) != len(pairs):
+        raise click.UsageError("--result names must be unique.")
+    try:
+        budgets = [float(b) for b in lut_budgets.split(",") if b.strip()] if lut_budgets else None
+    except ValueError as exc:
+        raise click.UsageError(f"--lut-budgets: {exc}") from exc
+    from rich.markdown import Markdown
+
+    from finn.nas.experiments.aggregate import AggregateOptions, render_aggregate
+
+    options = AggregateOptions(reference_lut=reference_lut, cost_model=cost_model, band=band)
+    if budgets:
+        options.budgets = budgets
+    if floor_lut:
+        options.floor_lut = floor_lut
+    output_dir = output_dir.expanduser().absolute()
+    written = render_aggregate(pairs, output_dir, options, progress=status)
+    Console().print(Markdown((output_dir / "aggregate_summary.md").read_text()))
     status(f"{len(written)} files written to {output_dir}")
     sys.exit(0)
 
@@ -2290,6 +2674,8 @@ def main() -> None:
     nas.add_command(nas_groundtruth)
     nas.add_command(nas_export)
     nas.add_command(nas_report)
+    nas.add_command(nas_train_fronts)
+    nas.add_command(nas_aggregate)
     main_group.add_command(nas)
     try:
         main_group()

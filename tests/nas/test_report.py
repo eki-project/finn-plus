@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any
 
 from finn.nas.evaluate import CandidateEvaluation
+from finn.nas.experiments.metrics import Normalization
 from finn.nas.experiments.report import (
+    MARKERS,
+    MUTED,
+    SERIES,
     binned_rates,
     groundtruth_table,
     load_groundtruth,
@@ -24,12 +28,20 @@ from finn.nas.experiments.report import (
     render_search,
 )
 from finn.nas.experiments.report_search import (
+    BASELINE_ARM,
+    VARIANT_ALIASES,
+    VARIANT_SLOTS,
     accuracy_lut_hypervolume,
+    arm_styles,
     cumulative_distinct_feasible,
     envelope_at,
+    fit_search_normalization,
     front_points,
     load_outcome,
     load_search,
+    normalized_hypervolume,
+    search_costs,
+    search_table,
     upper_envelope,
     variant_name,
     variant_styles,
@@ -351,11 +363,18 @@ class TestSearch:
         assert row.startswith(
             "| nsga2 graded (graded violation) | nwot | 8 / 12 | 66.7 % | 3 | 100.0 % | 7 | "
         )
-        assert row.endswith("| 7 | 1 |")
+        # ... distinct feasible, duplicates, then the compute: 11 evaluated trials of 1.5 s
+        # each as oracle CPU hours and no in-loop training.
+        assert row.endswith("| 7 | 1 | 0.00458 | 0 |")
+        # The two hypervolume columns are normalized: numbers within [0, 1].
+        cells = [c.strip() for c in row.strip("|").split("|")]
+        assert 0.0 < float(cells[8]) <= float(cells[7]) <= 1.0
         assert (
-            "| random sampling (baseline) | n/a | 4 / 10 | 40.0 % | n/a | n/a | n/a | n/a | 4 "
-            "| n/a |" in table
+            "| random sampling (baseline) | n/a | 4 / 10 | 40.0 % | n/a | n/a | n/a | n/a | n/a "
+            "| 4 | n/a | 0.00417 | n/a |" in table
         )
+        assert "Hypervolumes are computed on normalized objectives" in table
+        assert "nwot: log10 score in" in table and "synflow: log10 score in" in table
         assert "nsga2 discard (discard)" in table
         assert "random (no feedback)" in table
         assert "| nsga2 graded synflow (graded violation) | synflow | 5 / 8 |" in table
@@ -404,6 +423,90 @@ class TestSearch:
         assert len(own) == len(projected) == 4
         assert own != projected
         assert front_points(runs[0], "nwot") == front_points(runs[0])
+        assert front_points(runs[0], "proxy:nwot") == front_points(runs[0])
+        # The parameter count as the quality signal of the plane: 100 * (i + 1).
+        assert front_points(runs[0], "params")[0] == (1000.0, 100.0)
+
+    def test_arm_styles_are_pinned(self) -> None:
+        """The eight standard arms have fixed slots; the older directory names share them."""
+        arms = list(VARIANT_SLOTS)
+        styles = arm_styles(arms)
+        assert len(arms) == 8 and len(set(styles.values())) == 8
+        assert styles["graded_synflow"] == (SERIES[0], MARKERS[0])
+        assert styles["graded_train3_emp"] == (SERIES[7], MARKERS[7])
+        # A subset keeps the encoding, and the older names map onto the first four.
+        assert (
+            arm_styles(["graded_train3", "random_synflow"])["graded_train3"]
+            == styles["graded_train3"]
+        )
+        old = arm_styles(["random", "nsga2_discard", "nsga2_binary", "nsga2_graded"])
+        for name, arm in VARIANT_ALIASES.items():
+            assert old[name] == styles[arm]
+        # Unknown arms take free slots, the baseline of the outcome comparison is muted.
+        mixed = arm_styles(["graded_synflow", "my_arm", BASELINE_ARM])
+        assert mixed["my_arm"] == (SERIES[1], MARKERS[1]) and mixed[BASELINE_ARM] == (MUTED, "o")
+
+    def test_normalized_hypervolume(self, tmp_path: Path) -> None:
+        """Hand-checkable normalized hypervolumes, the cost columns and the slim loader."""
+        directory = tmp_path / "search_graded_synflow"
+        config = SearchConfig(population_size=2, budget=4, proxy="synflow")
+        rows = []
+        # (synflow, LUT, BRAM) one decade apart: normalized losses (1, 0, 0), (.5, .5, .5),
+        # (0, 1, 1); the fourth trial has no usable score and never counts.
+        points = [(1e2, 100.0, 0.0), (1e4, 1000.0, 9.0), (1e6, 10000.0, 99.0), (None, 500.0, 0.0)]
+        for trial, (score, lut, bram) in enumerate(points):
+            result = EvalResult(feasible=True, resources_total={"LUT": lut, "BRAM_18K": bram})
+            value = -1e8 if score is None else score
+            evaluation = CandidateEvaluation(
+                genotype=_genotype(trial),
+                hash=f"hash{trial}",
+                result=result,
+                proxies={"scores": {} if score is None else {"synflow": score}, "errors": {}},
+                seconds=1200.0,
+                meta={
+                    "trial": trial,
+                    "generation": trial,
+                    "violation": 0.0,
+                    "values": [value, lut, bram, 1.0],
+                    "feasible": True,
+                },
+            )
+            rows.append(evaluation.to_dict())
+        _write_jsonl(directory / "records.jsonl", rows)
+        (directory / "config.json").write_text(json.dumps({"search": config.to_dict()}))
+        run = load_search(directory)
+        normalization = fit_search_normalization([run])
+        hv = normalized_hypervolume(run, normalization)
+        # Only the middle point lies inside the box: 0.5 x 0.5 (x 0.5 with BRAM).
+        assert hv["per_generation"] == pytest.approx([0.0, 0.25, 0.25, 0.25])
+        assert hv["final"] == pytest.approx(0.25) and hv["final_3d"] == pytest.approx(0.125)
+        assert hv["points"] == 3
+        # A reference of 100k LUTs stretches the LUT axis to three decades:
+        # 1 x 1/3 for the best-quality point plus 0.5 x 1/3 for the middle one.
+        wide = fit_search_normalization([run], reference_lut=1e5)
+        assert normalized_hypervolume(run, wide)["final"] == pytest.approx(0.5)
+        assert normalized_hypervolume(run, wide)["final_3d"] == pytest.approx(0.5 * 2 / 3 * 0.5)
+        # Four trials of 1200 s: 1.33 oracle CPU hours, unless the summary recorded the cost.
+        table = search_table([run], None)
+        assert "| 0.25 | 0.125 | 4 | 0 | 1.33 | 0 |" in table
+        assert "(upper bound: maximum)" in table
+        run.summary.update({"oracle_cpu_seconds": 7200.0, "train_seconds": 5400.0})
+        assert search_costs(run) == {"oracle_cpu_hours": 2.0, "train_gpu_hours": 1.5}
+        # The recorded budget is the upper LUT bound when the run configuration has one.
+        run.raw_config["evaluator"] = {"oracle": {"resource_budget": {"LUT": 1e5}}}
+        budgeted = fit_search_normalization([run])
+        assert budgeted == Normalization.from_dict({**wide.to_dict(), "lut_reference": "budget"})
+        # Bounds fixed elsewhere (the aggregate's normalization.json) are used as they are.
+        bounds = tmp_path / "normalization.json"
+        bounds.write_text(json.dumps({"cifar10": wide.to_dict()}))
+        out = tmp_path / "out"
+        render_search([directory], out, normalization=bounds)
+        assert "| 0.5 | 0.167 |" in (out / "search_summary.md").read_text()
+        assert "(upper bound: explicit)" in (out / "search_summary.md").read_text()
+        # The slim loader drops what the reports do not read and changes no number.
+        slim = load_search(directory, slim=True)
+        assert slim.records[0].genotype == {} and slim.summary == load_search(directory).summary
+        assert normalized_hypervolume(slim, normalization) == hv
 
 
 @pytest.mark.util

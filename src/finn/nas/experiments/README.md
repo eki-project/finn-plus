@@ -1,6 +1,6 @@
 # NAS experiments: random sampling and the feasibility-aware search
 
-Two drivers live here, both started through the FINN+ CLI so that the environment and the
+The drivers live here, all started through the FINN+ CLI so that the environment and the
 dependencies are set up:
 
 - `sampling.py` (`finn nas sample`): uniform random samples of the search space through the
@@ -9,6 +9,14 @@ dependencies are set up:
 - `search.py` (`finn nas search`): the multi-objective search. NSGA-II over the grammar's
   genotypes with Optuna doing the bookkeeping (`finn.nas.search`), or random search with the
   same output format.
+
+- `ground_truth.py` (`finn nas groundtruth`): trains a selection of feasible candidates and
+  rank-correlates the zero-cost proxies with the validation accuracy.
+- `front_training.py` (`finn nas train-fronts`): trains the Pareto fronts of the search arms
+  by successive halving, the protocol behind every statement about trained accuracy
+  ([below](#post-search-training-of-the-fronts)).
+- `report.py` and its companions (`finn nas report`, `finn nas aggregate`): figures and tables
+  of one pipeline and across seeds ([REPORT.md](REPORT.md)).
 
 The central question of the search experiments is whether feasibility feedback lets the
 search learn FINN's constraints: the variants below differ only in how an infeasible oracle
@@ -195,7 +203,93 @@ The 2-D hypervolume is computed exactly by the staircase formula. The full-dimen
 uses `optuna._hypervolume.compute_hypervolume`, a private Optuna API: it is `null` when that
 import or call fails (and equal to the 2-D value when there are only two objectives).
 
+The reports do not use these raw hypervolumes (a product of a proxy score spanning ten
+decades and a LUT count is not comparable between runs): they recompute a hypervolume on
+normalized objectives from the records, see [REPORT.md](REPORT.md#normalized-hypervolume).
+
+## Post-search training of the fronts
+
+A search ranks candidates by a cheap quality signal; whether its picks are good is decided by
+training them. `finn nas train-fronts` trains the fronts of all arms of one seed by successive
+halving, so that every arm is judged by the same protocol and the long trainings are spent on
+candidates that earned them:
+
+```bash
+finn nas train-fronts runs/train_fronts --data-root $DATA --device cuda \
+    --run runs/search_graded_synflow --run runs/search_graded_train3 \
+    --run runs/search_random_synflow --run runs/sampling \
+    --epochs-all 3 --epochs-top 30 --top 100 [--epochs-final 150 --final 20]
+```
+
+- **Candidates**: the union of the Pareto fronts of the given search runs (`pareto_front` of
+  each `summary.json`, recomputed from the records when the summary is missing or behind them),
+  one per genotype hash, each remembering the arms it is on. An arm is named after its
+  directory without the `search_` prefix; `--run NAME=DIR` names it explicitly (needed when runs
+  of several seeds are trained together). A sampling run (a directory with `samples.jsonl`)
+  contributes the arm `baseline`: `--baseline N` (default 100) of its feasible candidates,
+  spread over the parameter-count range exactly as `finn nas groundtruth --selection
+  stratified` selects them.
+- **Stage 1** (`--epochs-all`, default 3): every candidate. The in-loop training of a
+  `train:<epochs>` arm is taken over instead of repeated when the record carries a `training`
+  result without error of at least that many epochs with the same recipe (batch size, learning
+  rate, warm-up, weight decay, label smoothing, logit scale, augmentation; a run that did not
+  record its recipe is assumed to have used the task's defaults). `--no-reuse` trains everything.
+- **Stage 2** (`--epochs-top`, default 30): per arm, and for the baseline, the best `--top`
+  (default 100) candidates by stage-1 accuracy, spread over `--lut-bins` (default 10)
+  log-spaced bins of the arm's estimated-LUT range: the best of every bin, then the second
+  best of every bin, and so on (`front_training.stratified_top`). Selecting by accuracy alone
+  would keep only the largest networks. A candidate chosen by several arms is trained once.
+- **Stage 3** (`--epochs-final`, off by default): the best `--final` (default 20) of all
+  stage-2 results by accuracy per cost: successive Pareto layers of accuracy against estimated
+  LUTs (`front_training.pareto_top`). Only this stage evaluates the test split.
+- Every stage is a **fresh training** from scratch with its own one-cycle schedule over its
+  epoch count; the data and the recipe come from the task registry (`--task`, default: the task
+  of the first run), `--lr`/`--batch-size` override it, `--seed` seeds the weights and the
+  batch order. For a seed the run is deterministic.
+- **Resumable** per candidate and stage: rows are appended as they finish, a re-run trains
+  what is missing, and a later stage is always selected from the stored results of the stage
+  before (an interrupted and resumed run trains the same candidates as an uninterrupted one).
+  A training that fails (out of memory, a network that cannot be built) is recorded with its
+  error and does not end the run; `--retry-failed` trains such candidates again.
+- `--dry-run` only selects and counts (no data needed), `--limit N` caps the candidates per arm
+  for smoke runs.
+
+Output directory:
+
+| path | content |
+|---|---|
+| `config.json` | `front_training` (the protocol, `FrontTrainingConfig.to_dict()`), `task`, `device`, `resource_budget` (the explicit budget of the runs, if any), `runs` (name, kind, directory, front size, quality signal) |
+| `candidates.jsonl` | one line per candidate: `hash`, `arms`, `lut`, `params`, `inloop_arm` (arm whose in-loop training is reused) and `selected` (`{stage: [arms that selected it]}`); rewritten by every run and the reference for arm membership |
+| `stage1/`, `stage2/`, `stage3/` | one `finn nas groundtruth`-style directory per stage: `training.jsonl`, `summary.json`, `config.json` (`config.train` is the recipe of the stage) |
+| `summary.json` | per stage: epochs, selected (total and per arm), done, usable, reused, GPU seconds |
+
+A stage directory is read by everything that reads a ground-truth directory (`finn nas report
+--groundtruth runs/train_fronts/stage2`, `--outcome-front`, `--train-fidelity`). Its rows are
+ground-truth rows (`hash`, `genotype`, `params`, `nodes`, `proxies`, `estimates`, `est_fps`,
+`train`) extended by:
+
+| key | meaning |
+|---|---|
+| `stage`, `epochs` | the stage and the epochs configured for this result (the in-loop epoch count for a reused one) |
+| `arms` | arms the candidate belongs to when the row was written |
+| `selected_for` | arms whose selection picked it for this stage |
+| `gpu_seconds`, `device` | wall-clock seconds of this training on `device` (0 for a reused result: its time is part of the search) |
+| `reused` | arm whose in-loop training the result was taken from, else null |
+| `cost_model`, `estimates_by_model` | cost model behind `estimates` and the totals of every cost model the record carries |
+
+When a candidate was trained again (`--retry-failed`) the last row of its hash counts. The
+stage `summary.json` is the ground-truth summary (proxy correlations of the stage) plus
+`stage`, `epochs`, `reused`, `gpu_seconds` and per-arm totals (`arms`).
+
+`finn nas report --fronts runs/train_fronts` compares the arms per stage and
+`finn nas aggregate` across seeds; see [REPORT.md](REPORT.md).
+
 ## Tests
+
+`tests/nas/test_front_training.py` (`util`): the selection rules on hand-made items, the union
+of the fronts and the baseline on synthetic run directories (records with and without the
+newer fields), the stages, reuse, resume and failure handling with a stub training function,
+and one tiny real run on CPU through a task of the registry.
 
 `tests/nas/test_search.py`: configuration, violation ordering, the non-dominated filter and
 hypervolumes on hand-made points, the whole loop on a real Optuna study with a stub oracle

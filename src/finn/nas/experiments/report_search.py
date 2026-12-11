@@ -10,14 +10,22 @@ random-sampling baseline, when given, is drawn as the reference every variant mu
 
 from __future__ import annotations
 
+import json
 import math
 import matplotlib
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from finn.nas.evaluate import CandidateEvaluation
+from finn.nas.experiments.metrics import (
+    Normalization,
+    fit_normalization,
+    hypervolume_history,
+    hypervolume_unit_3d,
+    quality_label,
+)
 from finn.nas.experiments.report import (
     DOUBLE,
     MARKERS,
@@ -39,16 +47,37 @@ from finn.nas.experiments.report import (
     read_json,
     read_jsonl,
     save_figure,
+    slim_record,
 )
-from finn.nas.search import SearchConfig, is_sentinel
+from finn.nas.search import SearchConfig, is_sentinel, quality_score
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from matplotlib.axes import Axes
 
-#: Fixed series slots of the standard variants; others take the next free slot in call order.
-VARIANT_SLOTS = {"nsga2_graded": 0, "nsga2_binary": 1, "nsga2_discard": 2, "random": 3}
+#: Fixed series slots of the standard arms; others take the next free slot in call order.
+VARIANT_SLOTS = {
+    "graded_synflow": 0,
+    "binary_synflow": 1,
+    "discard_synflow": 2,
+    "random_synflow": 3,
+    "graded_params": 4,
+    "graded_train3": 5,
+    "graded_synflow_emp": 6,
+    "graded_train3_emp": 7,
+}
+#: Directory names of the first studies and the arm whose color and marker they take.
+VARIANT_ALIASES = {
+    "nsga2_graded": "graded_synflow",
+    "nsga2_binary": "binary_synflow",
+    "nsga2_discard": "discard_synflow",
+    "random": "random_synflow",
+}
+#: Arm name of the random feasible candidates in the outcome comparison (muted, no slot).
+BASELINE_ARM = "baseline"
+#: File the cross-seed aggregate writes its normalization bounds to (per task).
+NORMALIZATION_FILE = "normalization.json"
 
 
 @dataclass
@@ -60,6 +89,24 @@ class SearchData:
     config: SearchConfig
     records: list[CandidateEvaluation]
     summary: dict[str, Any]
+    #: The complete ``config.json`` of the run (space, evaluator, search), ``{}`` if missing.
+    raw_config: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def quality(self) -> str:
+        """Quality signal of the run (``proxy:<measure>``, ``params`` or ``train:<epochs>``)."""
+        return self.config.quality_spec
+
+    @property
+    def task(self) -> str:
+        """Task of the run's search space (``cifar10`` for runs recorded before tasks)."""
+        return (self.raw_config.get("space") or {}).get("task", "cifar10")
+
+    @property
+    def resource_budget(self) -> dict[str, float]:
+        """The explicit resource budget of the run's oracle (``{}`` without one)."""
+        oracle = (self.raw_config.get("evaluator") or {}).get("oracle") or {}
+        return dict(oracle.get("resource_budget") or {})
 
     @property
     def label(self) -> str:
@@ -77,8 +124,12 @@ def variant_name(directory: Path) -> str:
     return name[len("search_") :] if name.startswith("search_") else name
 
 
-def load_search(directory: str | Path) -> SearchData:
-    """Load a search directory; the summary is recomputed when missing or behind the records."""
+def load_search(directory: str | Path, slim: bool = False) -> SearchData:
+    """Load a search directory; the summary is recomputed when missing or behind the records.
+
+    ``slim`` drops what no report reads from every record while it is parsed (genotype,
+    per-node estimates, feature rows, ...), which keeps many large runs in memory at once.
+    """
     from finn.nas.experiments.search import RECORDS_FILE, SUMMARY_FILE, summarize_search
 
     directory = Path(directory)
@@ -86,22 +137,121 @@ def load_search(directory: str | Path) -> SearchData:
     config = (
         SearchConfig.from_dict(raw_config["search"]) if "search" in raw_config else SearchConfig()
     )
-    records = [CandidateEvaluation.from_dict(d) for d in read_jsonl(directory / RECORDS_FILE)]
+    rows = read_jsonl(directory / RECORDS_FILE, transform=slim_record if slim else None)
+    records = [CandidateEvaluation.from_dict(d) for d in rows]
     records = [r for r in records if "generation" in r.meta]
     summary = read_json(directory / SUMMARY_FILE)
     if summary is None or summary.get("count") != len(records):
         summary = summarize_search(config, records)
-    return SearchData(variant_name(directory), directory, config, records, summary)
+    return SearchData(variant_name(directory), directory, config, records, summary, raw_config)
+
+
+def arm_styles(names: Sequence[str]) -> dict[str, tuple[str, str]]:
+    """(color, marker) per arm name, pinned for the standard arms and their older names.
+
+    The baseline arm of the outcome comparison takes the muted color of background samples.
+    """
+    arms = [n for n in names if n != BASELINE_ARM]
+    slots = {n: VARIANT_SLOTS.get(VARIANT_ALIASES.get(n, n)) for n in arms}
+    colors = assign_colors(arms, {n: s for n, s in slots.items() if s is not None})
+    styles = {}
+    for name in arms:
+        slot = SERIES.index(colors[name]) if colors[name] in SERIES else len(MARKERS) - 1
+        styles[name] = (colors[name], MARKERS[slot])
+    if BASELINE_ARM in names:
+        styles[BASELINE_ARM] = (MUTED, "o")
+    return styles
 
 
 def variant_styles(runs: Sequence[SearchData]) -> dict[str, tuple[str, str]]:
     """(color, marker) per variant name, pinned for the standard variants."""
-    colors = assign_colors([r.name for r in runs], VARIANT_SLOTS)
-    styles = {}
+    return arm_styles([r.name for r in runs])
+
+
+def search_costs(run: SearchData) -> dict[str, float]:
+    """Compute spent by a search run: oracle CPU hours and in-loop training GPU hours.
+
+    Taken from the summary (``oracle_cpu_seconds``, ``train_seconds``) when the run recorded
+    them. Otherwise from the records: the evaluation seconds of the non-duplicate trials (each
+    evaluation runs in one single-threaded worker) and the seconds of their trainings.
+    """
+    fresh = [r for r in run.records if "duplicate_of" not in r.meta]
+    oracle = run.summary.get("oracle_cpu_seconds")
+    if not finite(oracle):
+        oracle = sum(r.seconds for r in fresh)
+    train = run.summary.get("train_seconds")
+    if not finite(train):
+        train = sum(float((r.training or {}).get("seconds") or 0.0) for r in fresh)
+    return {"oracle_cpu_hours": oracle / 3600.0, "train_gpu_hours": train / 3600.0}
+
+
+def recorded_budget(runs: Sequence[SearchData]) -> dict[str, float]:
+    """Resource budget recorded in the run configurations: the largest value per resource."""
+    budget: dict[str, float] = {}
     for run in runs:
-        slot = SERIES.index(colors[run.name]) if colors[run.name] in SERIES else len(MARKERS) - 1
-        styles[run.name] = (colors[run.name], MARKERS[slot])
-    return styles
+        for resource, value in run.resource_budget.items():
+            if finite(value) and value > 0:
+                budget[resource] = max(budget.get(resource, 0.0), float(value))
+    return budget
+
+
+def load_normalization(path: str | Path, task: str) -> Normalization | None:
+    """Return the bounds of ``task`` from a ``normalization.json`` (``None`` if it has none)."""
+    data = json.loads(Path(path).read_text())
+    return Normalization.from_dict(data[task]) if task in data else None
+
+
+def fit_search_normalization(
+    runs: Sequence[SearchData],
+    reference_lut: float | None = None,
+    cost_model: str | None = None,
+    base: Normalization | None = None,
+) -> Normalization:
+    """Fit the normalization over ``runs`` (see ``metrics.fit_normalization``).
+
+    With ``base`` (bounds fixed elsewhere, e.g. by the cross-seed aggregate) only the quality
+    signals it does not know are fitted on the runs; everything else is taken from it.
+    """
+    fitted = fit_normalization(
+        [(run.quality, run.records) for run in runs],
+        reference_lut=reference_lut,
+        budget=recorded_budget(runs),
+        cost_model=cost_model,
+    )
+    if base is None:
+        return fitted
+    missing = {spec: scale for spec, scale in fitted.quality.items() if spec not in base.quality}
+    return Normalization(
+        quality={**base.quality, **missing},
+        lut=base.lut,
+        bram=base.bram,
+        lut_reference=base.lut_reference,
+        cost_model=base.cost_model,
+    )
+
+
+def normalized_hypervolume(
+    run: SearchData, normalization: Normalization, cost_model: str | None = None
+) -> dict[str, Any]:
+    """Hypervolume of a run's feasible trials on normalized objectives.
+
+    ``per_generation``: the (quality, LUT) hypervolume of the trials up to each generation;
+    ``final`` its last value; ``final_3d`` the (quality, LUT, BRAM) hypervolume of all trials.
+    All are in ``[0, 1]``; trials with sentinel or unusable values contribute nothing.
+    """
+    points = []
+    for record in run.records:
+        losses = normalization.losses(record, run.quality, cost_model)
+        if losses is not None:
+            points.append((int(record.meta.get("generation", 0)), losses))
+    generations = max((int(r.meta.get("generation", 0)) for r in run.records), default=-1) + 1
+    history = hypervolume_history(points, generations)
+    return {
+        "per_generation": history,
+        "final": history[-1] if history else math.nan,
+        "final_3d": hypervolume_unit_3d([p for _, p in points]) if history else math.nan,
+        "points": len(points),
+    }
 
 
 def baseline_rate(baseline: SamplingData | None) -> float | None:
@@ -233,27 +383,25 @@ def fig_cumulative_feasible(
 
 
 def _plot_hypervolume(
-    ax: Axes, runs: Sequence[SearchData], styles: dict[str, tuple[str, str]]
+    ax: Axes,
+    runs: Sequence[SearchData],
+    styles: dict[str, tuple[str, str]],
+    hypervolumes: dict[str, dict[str, Any]],
 ) -> bool:
-    """Draw the hypervolume histories of ``runs`` (one proxy) on ``ax``; False if none."""
+    """Draw the normalized hypervolume histories of ``runs`` on ``ax``; False if none."""
     histories = [
-        (run, run.summary.get("hypervolume", {}).get("per_generation_2d", []))
+        (run, hypervolumes[run.name]["per_generation"])
         for run in runs
-        if run.summary.get("hypervolume", {}).get("per_generation_2d")
+        if hypervolumes.get(run.name, {}).get("per_generation")
     ]
     if not histories:
         empty_axes(ax, "no hypervolume history")
         return False
-    # Hypervolumes are products of a proxy score and a LUT count (1e6..1e8): scale them
-    # to a readable axis instead of matplotlib's detached "1e7" offset text.
-    largest = max(max(ys) for _, ys in histories)
-    exponent = math.floor(math.log10(largest)) if largest > 0 else 0
-    scale = 10.0**exponent if exponent >= 3 else 1.0
     for run, ys in histories:
         color, marker = styles[run.name]
         ax.plot(
             range(len(ys)),
-            [y / scale for y in ys],
+            ys,
             color=color,
             marker=marker,
             markersize=3.2,
@@ -261,10 +409,8 @@ def _plot_hypervolume(
             markeredgewidth=0.4,
             label=run.label,
         )
-    pair = histories[0][0].summary["hypervolume"].get("objectives_2d", [])
-    unit = f" \u00d7 10$^{{{exponent}}}$" if scale != 1.0 else ""
     ax.set_xlabel("generation")
-    ax.set_ylabel(f"hypervolume ({' \u00d7 '.join(pair)}{unit})" if pair else f"hypervolume{unit}")
+    ax.set_ylabel("normalized hypervolume (quality \u00d7 LUT)")
     # Autoscaled on purpose: the figure compares the variants' progress, and the first
     # feasible generation already covers most of the volume.
     ax.xaxis.get_major_locator().set_params(integer=True)
@@ -272,27 +418,34 @@ def _plot_hypervolume(
 
 
 def fig_hypervolume(
-    runs: Sequence[SearchData], out_dir: Path, styles: dict[str, tuple[str, str]]
+    runs: Sequence[SearchData],
+    out_dir: Path,
+    styles: dict[str, tuple[str, str]],
+    hypervolumes: dict[str, dict[str, Any]] | None = None,
 ) -> list[Path]:
-    """2-D hypervolume (proxy vs. LUT projection) of the feasible trials up to each generation.
+    """Draw the normalized (quality, LUT) hypervolume of the feasible trials per generation.
 
-    Hypervolumes of runs with different proxy objectives live on different scales, so every
-    proxy gets its own panel.
+    ``hypervolumes`` maps a run name to :func:`normalized_hypervolume` (computed over the
+    given runs when omitted). Hypervolumes of runs with different quality signals live in
+    different spaces, so every signal gets its own panel.
     """
+    if hypervolumes is None:
+        normalization = fit_search_normalization(runs)
+        hypervolumes = {run.name: normalized_hypervolume(run, normalization) for run in runs}
     groups: dict[str, list[SearchData]] = {}
     for run in runs:
-        groups.setdefault(run.config.proxy, []).append(run)
-    proxies = list(groups) or ["proxy"]
+        groups.setdefault(run.quality, []).append(run)
+    signals = list(groups) or ["quality"]
     with matplotlib.rc_context(RC):
-        size = (SINGLE[0], 2.7) if len(proxies) == 1 else (DOUBLE[0], 2.8)
-        fig, axes = figure(size, ncols=len(proxies))
-        axes = [axes] if len(proxies) == 1 else list(axes)
+        size = (SINGLE[0], 2.7) if len(signals) == 1 else (DOUBLE[0], 2.8)
+        fig, axes = figure(size, ncols=len(signals))
+        axes = [axes] if len(signals) == 1 else list(axes)
         drawn = False
-        for ax, proxy in zip(axes, proxies, strict=True):
-            drawn |= _plot_hypervolume(ax, groups.get(proxy, []), styles)
+        for ax, signal in zip(axes, signals, strict=True):
+            drawn |= _plot_hypervolume(ax, groups.get(signal, []), styles, hypervolumes)
             ax.set_title(
-                f"Hypervolume of the feasible set ({proxy})"
-                if len(proxies) > 1
+                f"Hypervolume of the feasible set ({quality_label(signal)})"
+                if len(signals) > 1
                 else "Hypervolume of the feasible set",
                 loc="left",
             )
@@ -306,24 +459,40 @@ def fig_hypervolume(
     return save_figure(fig, out_dir, "search_hypervolume")
 
 
-def front_points(run: SearchData, proxy: str | None = None) -> list[tuple[float, float]]:
-    """(LUT, proxy score) of the Pareto-front entries with real (non-sentinel) values.
+def _quality_spec(name: str) -> str:
+    """Quality signal named by ``name``: a full spec, or a bare proxy measure (older callers)."""
+    return name if ":" in name or name == "params" else f"proxy:{name}"
 
-    ``proxy`` selects the score to plot; when it differs from the run's own objective the
-    score is looked up in the run's records (every record carries all proxy scores), so
-    fronts of runs with different proxy objectives can be compared in one plane.
+
+def _quality_axis_label(spec: str) -> str:
+    """Axis label of a quality signal."""
+    kind, _, arg = spec.partition(":")
+    if kind == "train":
+        return f"val. accuracy after {arg} epochs"
+    return "parameters" if kind == "params" else f"proxy score ({arg})"
+
+
+def front_points(run: SearchData, quality: str | None = None) -> list[tuple[float, float]]:
+    """(LUT, quality) of the Pareto-front entries with real (non-sentinel) values.
+
+    ``quality`` selects the signal to plot (a spec such as ``train:3`` or a bare proxy name);
+    the run's own by default. The value is looked up in the run's records (every record
+    carries all proxy scores), so fronts of runs with different quality objectives can be
+    compared in one plane.
     """
-    proxy = proxy or run.config.proxy
+    spec = _quality_spec(quality) if quality else run.quality
     scores: dict[str, float] = {}
-    if proxy != run.config.proxy:
-        for record in run.records:
-            value = (record.proxies or {}).get("scores", {}).get(proxy)
-            if finite(value):
-                scores.setdefault(record.hash, float(value))
+    for record in run.records:
+        value = quality_score(record, spec)
+        if finite(value):
+            scores.setdefault(record.hash, float(value))
+    own_proxy = spec == f"proxy:{run.config.proxy}"
     points = []
     for entry in run.summary.get("pareto_front", []):
         lut = (entry.get("resources") or {}).get("LUT")
-        value = entry.get("proxy") if proxy == run.config.proxy else scores.get(entry.get("hash"))
+        value = scores.get(entry.get("hash"))
+        if value is None and own_proxy:
+            value = entry.get("proxy")
         if finite(lut) and finite(value) and not is_sentinel(value) and lut > 0:
             points.append((float(lut), float(value)))
     return sorted(points)
@@ -335,22 +504,20 @@ def fig_pareto_fronts(
     baseline: SamplingData | None,
     styles: dict[str, tuple[str, str]],
 ) -> list[Path]:
-    """Draw the final Pareto fronts in the LUT/proxy plane over the feasible baseline samples.
+    """Draw the final Pareto fronts in the LUT/quality plane over the feasible baseline samples.
 
-    The plane is that of the proxy most of the runs optimize; fronts of runs with another
-    proxy objective are projected onto it (see :func:`front_points`).
+    The plane is that of the quality signal most of the runs optimize; fronts of runs with
+    another quality objective are projected onto it (see :func:`front_points`).
     """
-    proxy = Counter(run.config.proxy for run in runs).most_common(1)[0][0] if runs else "proxy"
+    spec = Counter(run.quality for run in runs).most_common(1)[0][0] if runs else "proxy:proxy"
     with matplotlib.rc_context(RC):
         fig, ax = figure((SINGLE[0], 2.7))
         drawn = False
         if baseline is not None:
             background = [
-                (r.result.resources_total["LUT"], r.proxies["scores"][proxy])
+                (r.result.resources_total["LUT"], quality_score(r, spec))
                 for r in baseline.feasible
-                if r.proxies
-                and finite(r.result.resources_total.get("LUT"))
-                and finite(r.proxies.get("scores", {}).get(proxy))
+                if finite(r.result.resources_total.get("LUT")) and finite(quality_score(r, spec))
             ]
             if background:
                 ax.scatter(
@@ -363,7 +530,7 @@ def fig_pareto_fronts(
                 )
                 drawn = True
         for run in runs:
-            points = front_points(run, proxy)
+            points = front_points(run, spec)
             if not points:
                 continue
             color, marker = styles[run.name]
@@ -383,9 +550,9 @@ def fig_pareto_fronts(
             return save_figure(fig, out_dir, "search_pareto_fronts")
         ax.set_xscale("log")
         ax.set_xlabel("estimated LUTs")
-        ax.set_ylabel(f"proxy score ({proxy})")
+        ax.set_ylabel(_quality_axis_label(spec))
         legend_below(fig, ax)
-        ax.set_title("Pareto fronts (LUT vs. proxy projection)", loc="left")
+        ax.set_title("Pareto fronts (LUT vs. quality projection)", loc="left")
     return save_figure(fig, out_dir, "search_pareto_fronts")
 
 
@@ -419,30 +586,42 @@ def _last_generation_rate(run: SearchData) -> float:
     return generations[-1]["feasibility_rate"] if generations else float("nan")
 
 
-def _final_hypervolume(run: SearchData) -> float:
-    """Last 2-D hypervolume value (NaN without history)."""
-    history = run.summary.get("hypervolume", {}).get("per_generation_2d", [])
-    return history[-1] if history else float("nan")
+def search_table(
+    runs: Sequence[SearchData],
+    baseline: SamplingData | None,
+    hypervolumes: dict[str, dict[str, Any]] | None = None,
+    normalization: Normalization | None = None,
+) -> str:
+    """Per-variant headline numbers as markdown.
 
-
-def search_table(runs: Sequence[SearchData], baseline: SamplingData | None) -> str:
-    """Per-variant headline numbers as markdown."""
+    The hypervolume columns are the normalized ones of :func:`normalized_hypervolume`
+    (``hypervolumes``/``normalization`` are computed over the given runs when omitted); the
+    cost columns come from :func:`search_costs`.
+    """
+    if hypervolumes is None:
+        normalization = normalization or fit_search_normalization(runs)
+        hypervolumes = {run.name: normalized_hypervolume(run, normalization) for run in runs}
     rows = []
     for run in runs:
         s = run.summary
         generations = s.get("generations", [])
+        costs = search_costs(run)
+        hv = hypervolumes.get(run.name, {})
         rows.append(
             (
                 run.label,
-                run.config.proxy,
+                quality_label(run.quality),
                 f"{s.get('feasible', 0)} / {s.get('count', 0)}",
                 percent(s.get("feasible", 0), s.get("count", 0)),
                 len(generations),
                 percent(_last_generation_rate(run), 1) if generations else "n/a",
                 s.get("pareto_front_size", 0),
-                fmt(_final_hypervolume(run), 4),
+                fmt(hv.get("final"), 3),
+                fmt(hv.get("final_3d"), 3),
                 s.get("distinct_feasible", 0),
                 s.get("duplicates", 0),
+                fmt(costs["oracle_cpu_hours"], 3),
+                fmt(costs["train_gpu_hours"], 3),
             )
         )
     rate = baseline_rate(baseline)
@@ -458,44 +637,74 @@ def search_table(runs: Sequence[SearchData], baseline: SamplingData | None) -> s
                 "n/a",
                 "n/a",
                 "n/a",
+                "n/a",
                 len({r.hash for r in baseline.feasible}),
+                "n/a",
+                fmt(sum(r.seconds for r in baseline.records) / 3600.0, 3),
                 "n/a",
             )
         )
-    return "## Search variants\n\n" + markdown_table(
+    text = "## Search variants\n\n" + markdown_table(
         (
             "variant",
-            "proxy",
+            "quality",
             "feasible / trials",
             "rate",
             "generations",
             "rate (last gen.)",
             "front size",
-            "hypervolume (2-D)",
+            "HV norm. (quality \u00d7 LUT)",
+            "HV norm. (\u00d7 BRAM)",
             "distinct feasible",
             "duplicates",
+            "oracle CPU h",
+            "train GPU h",
         ),
         rows,
     )
+    if normalization is not None and runs:
+        text += (
+            "\nHypervolumes are computed on normalized objectives with the reference point at "
+            f"the nadir (1 = the whole box). {normalization.describe()}.\n"
+        )
+    return text
 
 
 def render_search_dirs(
-    directories: Sequence[str | Path], out_dir: str | Path, baseline: str | Path | None = None
+    directories: Sequence[str | Path],
+    out_dir: str | Path,
+    baseline: str | Path | None = None,
+    normalization: Normalization | str | Path | None = None,
+    reference_lut: float | None = None,
+    cost_model: str | None = None,
 ) -> list[Path]:
-    """Render all search figures and ``search_summary.md`` into ``out_dir``."""
+    """Render all search figures and ``search_summary.md`` into ``out_dir``.
+
+    ``normalization`` fixes the bounds of the normalized hypervolume from outside (an object
+    or the ``normalization.json`` of the cross-seed aggregate, so that reports of several
+    seeds are comparable); by default they are fitted on the given runs, with
+    ``reference_lut`` as the upper LUT bound if given. ``cost_model`` selects the resource
+    estimates behind the hypervolume (see ``metrics.record_resources``).
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     runs = [load_search(d) for d in directories]
     sampling = load_sampling(baseline) if baseline is not None else None
+    if isinstance(normalization, (str, Path)):
+        normalization = load_normalization(normalization, runs[0].task) if runs else None
     styles = variant_styles(runs)
+    normalization = fit_search_normalization(runs, reference_lut, cost_model, base=normalization)
+    hypervolumes = {
+        run.name: normalized_hypervolume(run, normalization, cost_model) for run in runs
+    }
     paths = []
     paths += fig_feasibility_per_generation(runs, out_dir, sampling, styles)
     paths += fig_cumulative_feasible(runs, out_dir, sampling, styles)
-    paths += fig_hypervolume(runs, out_dir, styles)
+    paths += fig_hypervolume(runs, out_dir, styles, hypervolumes)
     paths += fig_pareto_fronts(runs, out_dir, sampling, styles)
     paths += fig_violation(runs, out_dir, styles)
     table = out_dir / "search_summary.md"
-    table.write_text(search_table(runs, sampling))
+    table.write_text(search_table(runs, sampling, hypervolumes, normalization))
     return [*paths, table]
 
 
@@ -585,15 +794,27 @@ def accuracy_lut_hypervolume(points: Sequence[tuple[float, float]], reference_lu
     return area
 
 
-def _plot_outcome_panel(ax: Axes, series: Sequence[OutcomeSeries], axis: str) -> bool:
-    """Scatter plus envelope staircase of every series over LUTs or fps; False if empty."""
+def plot_outcome_panel(
+    ax: Axes,
+    series: Sequence[OutcomeSeries],
+    axis: str,
+    styles: dict[str, tuple[str, str]] | None = None,
+) -> bool:
+    """Scatter plus envelope staircase of every series over LUTs or fps; False if empty.
+
+    ``styles`` maps a series name to (color, marker); the two legacy series by default.
+    Every staircase is continued to the costly end of the panel (the accuracy of its best
+    candidate stays reachable with more LUTs resp. less throughput), so a series whose
+    cheapest candidate is also its best still shows a line.
+    """
     drawn = False
     index, cheaper, where = (0, "low", "post") if axis == "lut" else (1, "high", "pre")
+    extent = [p[index] for s in series for p in s.points if finite(p[index])]
     for s in series:
         points = [(p[index], p[2]) for p in s.points if finite(p[index])]
         if not points:
             continue
-        color, marker = OUTCOME_STYLES.get(s.name, (SERIES[0], "o"))
+        color, marker = (styles or OUTCOME_STYLES).get(s.name, (SERIES[0], "o"))
         ax.scatter(
             *zip(*points, strict=True),
             color=color,
@@ -606,7 +827,9 @@ def _plot_outcome_panel(ax: Axes, series: Sequence[OutcomeSeries], axis: str) ->
         )
         envelope = upper_envelope(points, cheaper)
         if cheaper == "high":
-            envelope = envelope[::-1]
+            envelope = [(min(extent), envelope[-1][1]), *envelope[::-1]]
+        else:
+            envelope = [*envelope, (max(extent), envelope[-1][1])]
         ax.step(*zip(*envelope, strict=True), where=where, color=color, linewidth=1.2, zorder=3)
         drawn = True
     if not drawn:
@@ -623,8 +846,8 @@ def fig_outcome(series: Sequence[OutcomeSeries], out_dir: Path) -> list[Path]:
     """Trained accuracy vs. LUTs and vs. fps of the random candidates and the search's front."""
     with matplotlib.rc_context(RC):
         fig, (ax_lut, ax_fps) = figure((DOUBLE[0], 2.9), ncols=2)
-        drawn = _plot_outcome_panel(ax_lut, series, "lut")
-        _plot_outcome_panel(ax_fps, series, "fps")
+        drawn = plot_outcome_panel(ax_lut, series, "lut")
+        plot_outcome_panel(ax_fps, series, "fps")
         ax_lut.set_title("Accuracy per LUT (lines: upper envelope)", loc="left")
         ax_fps.set_title("Accuracy per throughput", loc="left")
         if drawn:
@@ -666,7 +889,7 @@ def outcome_table(series: Sequence[OutcomeSeries]) -> str:
                 "median acc.",
                 "max acc.",
                 "median LUTs",
-                *[f"best acc. ≤ {b // 1000}k LUTs" for b in LUT_BUDGETS],
+                *[f"best acc. \u2264 {b // 1000}k LUTs" for b in LUT_BUDGETS],
                 "HV (acc. \u00d7 LUT)",
                 "HV normalized",
             ),

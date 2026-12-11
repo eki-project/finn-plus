@@ -27,7 +27,7 @@ from finn.nas.evaluate import CandidateEvaluation
 from finn.nas.result import FailureCategory
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from matplotlib.axes import Axes
 
@@ -197,11 +197,15 @@ def category_colors(categories: Sequence[str]) -> dict[str, str]:
 # --- loading ------------------------------------------------------------------------------
 
 
-def read_jsonl(path: Path) -> list[dict[str, Any]]:
+def read_jsonl(
+    path: Path, transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
     """Read JSON lines, skipping lines that do not parse.
 
     A running experiment appends to its records file; a line caught mid-write (only ever the
     last one) must not make the whole report fail, so unparsable lines are dropped.
+    ``transform`` is applied to every row as it is read (e.g. :func:`slim_record`, so that the
+    full rows of a large file are never held at once).
     """
     rows: list[dict[str, Any]] = []
     if not path.exists():
@@ -212,15 +216,71 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            rows.append(transform(row) if transform is not None else row)
     return rows
+
+
+#: Parts of a record's ``result`` that only single-candidate analyses read.
+HEAVY_RESULT_FIELDS = frozenset(
+    {
+        "resources_per_node",
+        "node_features",
+        "cycles_per_node",
+        "folding",
+        "warnings",
+        "failure_message",
+        "throughput_sweep",
+        "op_and_param_counts",
+        "timings_s",
+        "unmapped_boundary_nodes",
+    }
+)
+
+
+def slim_record(row: dict[str, Any]) -> dict[str, Any]:
+    """Strip a record (``CandidateEvaluation.to_dict``) to what the cross-run reports read.
+
+    Kept: hash, verdict and failure classification, total estimates of every cost model,
+    cycles and throughput, proxy scores and errors, the training result, sizes, seconds and
+    ``meta``. Dropped: the genotype, everything per node, messages. A record shrinks by one to
+    two orders of magnitude, which is what lets dozens of runs be aggregated in memory.
+    """
+    row = dict(row)
+    row["genotype"] = {}
+    result = {k: v for k, v in (row.get("result") or {}).items() if k not in HEAVY_RESULT_FIELDS}
+    if isinstance(result.get("estimates"), dict):
+        result["estimates"] = {
+            name: {"total": estimate.get("total")}
+            for name, estimate in result["estimates"].items()
+            if isinstance(estimate, dict)
+        }
+    row["result"] = result
+    proxies = row.get("proxies")
+    if isinstance(proxies, dict):
+        row["proxies"] = {
+            "scores": proxies.get("scores", {}),
+            "errors": dict.fromkeys(proxies.get("errors", {}), ""),
+        }
+    return row
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
     """Read a JSON file, ``None`` if it does not exist."""
     return json.loads(path.read_text()) if path.exists() else None
+
+
+def json_safe(value: Any) -> Any:
+    """Copy of nested lists/dicts with non-finite floats replaced by ``None`` (strict JSON)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
 
 
 @dataclass
@@ -238,12 +298,16 @@ class SamplingData:
         return [r for r in self.records if r.result.feasible]
 
 
-def load_sampling(directory: str | Path) -> SamplingData:
-    """Load a sampling directory (``samples.jsonl``, ``summary.json``, ``config.json``)."""
+def load_sampling(directory: str | Path, slim: bool = False) -> SamplingData:
+    """Load a sampling directory (``samples.jsonl``, ``summary.json``, ``config.json``).
+
+    ``slim`` strips every record with :func:`slim_record` while it is read.
+    """
     from finn.nas.experiments.sampling import RECORDS_FILE, SUMMARY_FILE, summarize
 
     directory = Path(directory)
-    records = [CandidateEvaluation.from_dict(d) for d in read_jsonl(directory / RECORDS_FILE)]
+    rows = read_jsonl(directory / RECORDS_FILE, transform=slim_record if slim else None)
+    records = [CandidateEvaluation.from_dict(d) for d in rows]
     summary = read_json(directory / SUMMARY_FILE)
     if summary is None or summary.get("count") != len(records):
         summary = summarize(records)
@@ -801,14 +865,25 @@ def render_groundtruth(directory: str | Path, out_dir: str | Path) -> list[Path]
 
 
 def render_search(
-    directories: Sequence[str | Path], out_dir: str | Path, baseline: str | Path | None = None
+    directories: Sequence[str | Path],
+    out_dir: str | Path,
+    baseline: str | Path | None = None,
+    normalization: Any = None,
+    reference_lut: float | None = None,
+    cost_model: str | None = None,
 ) -> list[Path]:
-    """Render the search figures of one or more variants (see ``report_search``)."""
+    """Render the search figures of one or more variants (see ``report_search``).
+
+    ``normalization`` (a ``metrics.Normalization`` or the path of a ``normalization.json``),
+    ``reference_lut`` and ``cost_model`` configure the normalized hypervolume.
+    """
     # Imported here: ``report_search`` uses the helpers above, so a module-level import
     # would be circular.
     from finn.nas.experiments.report_search import render_search_dirs
 
-    return render_search_dirs(directories, out_dir, baseline)
+    return render_search_dirs(
+        directories, out_dir, baseline, normalization, reference_lut, cost_model
+    )
 
 
 def render_outcome(
@@ -829,10 +904,24 @@ def render_all(
     search: Sequence[str | Path] = (),
     groundtruth: str | Path | None = None,
     outcome: tuple[str | Path, str | Path] | None = None,
+    fronts: str | Path | None = None,
+    fidelity: Sequence[str | Path] = (),
+    normalization: Any = None,
+    reference_lut: float | None = None,
+    cost_model: str | None = None,
+    budgets: Sequence[float] | None = None,
+    floor_lut: float | None = None,
+    rescore: str | Path | None = None,
 ) -> list[Path]:
     """Render every report whose input is given and combine the tables into ``summary.md``.
 
-    ``outcome`` is the pair (random ground-truth directory, front ground-truth directory).
+    ``outcome`` is the pair (random ground-truth directory, front ground-truth directory),
+    ``fronts`` a ``finn nas train-fronts`` output (outcome per arm and stage, see
+    ``report_fronts``) and ``fidelity`` two or more training directories of the same
+    candidates with different epoch budgets (see ``train_fidelity``). ``reference_lut``
+    and ``cost_model`` apply to the search hypervolume and the outcome per arm, ``budgets``
+    (LUT budgets), ``floor_lut`` and ``rescore`` (a ``finn nas rescore`` output with the
+    estimates of further cost models) to the outcome per arm.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -840,11 +929,29 @@ def render_all(
     if sampling is not None:
         paths += render_sampling(sampling, out_dir)
     if search:
-        paths += render_search(search, out_dir, baseline=sampling)
+        paths += render_search(search, out_dir, sampling, normalization, reference_lut, cost_model)
     if groundtruth is not None:
         paths += render_groundtruth(groundtruth, out_dir)
     if outcome is not None:
         paths += render_outcome(outcome[0], outcome[1], out_dir)
+    if fronts is not None:
+        from finn.nas.experiments.report_fronts import FLOOR_LUT, LUT_BUDGETS, render_fronts
+
+        paths += render_fronts(
+            fronts,
+            out_dir,
+            search=search,
+            sampling=sampling,
+            budgets=budgets or LUT_BUDGETS,
+            reference_lut=reference_lut,
+            cost_model=cost_model,
+            floor_lut=floor_lut or FLOOR_LUT,
+            rescore=rescore,
+        )
+    if fidelity:
+        from finn.nas.experiments.train_fidelity import render_fidelity
+
+        paths += render_fidelity(fidelity, out_dir)
     tables = [p.read_text() for p in paths if p.suffix == ".md"]
     combined = out_dir / "summary.md"
     combined.write_text("# NAS experiment report\n\n" + "\n".join(tables))
