@@ -1,42 +1,136 @@
 {
   "fifo_depths": {
     "StreamingFIFO_rtl_0": 2,
-    "StreamingFIFO_rtl_1": 32,
-    "StreamingFIFO_rtl_2": 32,
-    "StreamingFIFO_rtl_3": 32,
-    "StreamingFIFO_rtl_4": 32,
-    "StreamingFIFO_rtl_5": 32,
-    "StreamingFIFO_rtl_6": 32,
-    "StreamingFIFO_rtl_7": 32,
-    "StreamingFIFO_rtl_8": 32,
-    "StreamingFIFO_rtl_9": 32,
-    "StreamingFIFO_rtl_10": 32
+    "StreamingFIFO_rtl_1": 3,
+    "StreamingFIFO_rtl_2": 3,
+    "StreamingFIFO_rtl_3": 33,
+    "StreamingFIFO_rtl_4": 3,
+    "StreamingFIFO_rtl_5": 7,
+    "StreamingFIFO_rtl_6": 7,
+    "StreamingFIFO_rtl_7": 3,
+    "StreamingFIFO_rtl_8": 3,
+    "StreamingFIFO_rtl_9": 3,
+    "StreamingFIFO_rtl_10": 3
+  },
+  "fifo_capacities": {
+    "StreamingFIFO_rtl_0": 5,
+    "StreamingFIFO_rtl_1": 5,
+    "StreamingFIFO_rtl_2": 5,
+    "StreamingFIFO_rtl_3": 33,
+    "StreamingFIFO_rtl_4": 5,
+    "StreamingFIFO_rtl_5": 7,
+    "StreamingFIFO_rtl_6": 7,
+    "StreamingFIFO_rtl_7": 5,
+    "StreamingFIFO_rtl_8": 5,
+    "StreamingFIFO_rtl_9": 5,
+    "StreamingFIFO_rtl_10": 5
+  },
+  "fifo_primitives": {
+    "StreamingFIFO_rtl_0": {
+      "lut": 232,
+      "ff": 235,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_1": {
+      "lut": 232,
+      "ff": 235,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_2": {
+      "lut": 40,
+      "ff": 43,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_3": {
+      "lut": 84,
+      "ff": 78,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_4": {
+      "lut": 24,
+      "ff": 27,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_5": {
+      "lut": 21,
+      "ff": 22,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_6": {
+      "lut": 21,
+      "ff": 22,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_7": {
+      "lut": 16,
+      "ff": 19,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_8": {
+      "lut": 80,
+      "ff": 83,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_9": {
+      "lut": 16,
+      "ff": 19,
+      "bram18": 0,
+      "uram": 0
+    },
+    "StreamingFIFO_rtl_10": {
+      "lut": 16,
+      "ff": 19,
+      "bram18": 0,
+      "uram": 0
+    }
+  },
+  "fifo_costs": {
+    "StreamingFIFO_rtl_0": 349.5,
+    "StreamingFIFO_rtl_1": 349.5,
+    "StreamingFIFO_rtl_2": 61.5,
+    "StreamingFIFO_rtl_3": 123.0,
+    "StreamingFIFO_rtl_4": 37.5,
+    "StreamingFIFO_rtl_5": 32.0,
+    "StreamingFIFO_rtl_6": 32.0,
+    "StreamingFIFO_rtl_7": 25.5,
+    "StreamingFIFO_rtl_8": 121.5,
+    "StreamingFIFO_rtl_9": 25.5,
+    "StreamingFIFO_rtl_10": 25.5
   },
   "fifo_sizes": {
     "StreamingFIFO_rtl_0": 448,
-    "StreamingFIFO_rtl_1": 7168,
-    "StreamingFIFO_rtl_2": 896,
-    "StreamingFIFO_rtl_3": 1568,
-    "StreamingFIFO_rtl_4": 512,
-    "StreamingFIFO_rtl_5": 256,
-    "StreamingFIFO_rtl_6": 256,
-    "StreamingFIFO_rtl_7": 256,
-    "StreamingFIFO_rtl_8": 2240,
-    "StreamingFIFO_rtl_9": 224,
-    "StreamingFIFO_rtl_10": 256
+    "StreamingFIFO_rtl_1": 672,
+    "StreamingFIFO_rtl_2": 84,
+    "StreamingFIFO_rtl_3": 1617,
+    "StreamingFIFO_rtl_4": 48,
+    "StreamingFIFO_rtl_5": 56,
+    "StreamingFIFO_rtl_6": 56,
+    "StreamingFIFO_rtl_7": 24,
+    "StreamingFIFO_rtl_8": 210,
+    "StreamingFIFO_rtl_9": 21,
+    "StreamingFIFO_rtl_10": 24
   },
   "fifo_sizes_effective": {
-    "StreamingFIFO_rtl_0": 7168,
-    "StreamingFIFO_rtl_1": 7168,
-    "StreamingFIFO_rtl_2": 896,
-    "StreamingFIFO_rtl_3": 1568,
-    "StreamingFIFO_rtl_4": 512,
-    "StreamingFIFO_rtl_5": 256,
-    "StreamingFIFO_rtl_6": 256,
-    "StreamingFIFO_rtl_7": 256,
-    "StreamingFIFO_rtl_8": 2240,
-    "StreamingFIFO_rtl_9": 224,
-    "StreamingFIFO_rtl_10": 256
+    "StreamingFIFO_rtl_0": 1120,
+    "StreamingFIFO_rtl_1": 1120,
+    "StreamingFIFO_rtl_2": 140,
+    "StreamingFIFO_rtl_3": 1617,
+    "StreamingFIFO_rtl_4": 80,
+    "StreamingFIFO_rtl_5": 56,
+    "StreamingFIFO_rtl_6": 56,
+    "StreamingFIFO_rtl_7": 40,
+    "StreamingFIFO_rtl_8": 350,
+    "StreamingFIFO_rtl_9": 35,
+    "StreamingFIFO_rtl_10": 40
   },
   "impl_style": {
     "StreamingFIFO_rtl_0": "rtl",
@@ -52,18 +146,33 @@
     "StreamingFIFO_rtl_10": "rtl"
   },
   "ram_style": {
-    "StreamingFIFO_rtl_0": "block",
-    "StreamingFIFO_rtl_1": "block",
-    "StreamingFIFO_rtl_2": "block",
-    "StreamingFIFO_rtl_3": "block",
-    "StreamingFIFO_rtl_4": "block",
-    "StreamingFIFO_rtl_5": "block",
-    "StreamingFIFO_rtl_6": "block",
-    "StreamingFIFO_rtl_7": "block",
-    "StreamingFIFO_rtl_8": "block",
-    "StreamingFIFO_rtl_9": "block",
-    "StreamingFIFO_rtl_10": "block"
+    "StreamingFIFO_rtl_0": "auto",
+    "StreamingFIFO_rtl_1": "auto",
+    "StreamingFIFO_rtl_2": "auto",
+    "StreamingFIFO_rtl_3": "auto",
+    "StreamingFIFO_rtl_4": "auto",
+    "StreamingFIFO_rtl_5": "auto",
+    "StreamingFIFO_rtl_6": "auto",
+    "StreamingFIFO_rtl_7": "auto",
+    "StreamingFIFO_rtl_8": "auto",
+    "StreamingFIFO_rtl_9": "auto",
+    "StreamingFIFO_rtl_10": "auto"
   },
-  "total_fifo_size_kiB": 1.71875,
-  "total_fifo_size_effective_kiB": 2.5390625
+  "total_fifo_size_kiB": 0.39794921875,
+  "total_fifo_size_effective_kiB": 0.568115234375,
+  "total_fifo_primitives": {
+    "lut": 782,
+    "ff": 802,
+    "bram18": 0,
+    "uram": 0
+  },
+  "total_fifo_cost": 1183.0,
+  "fifo_cost_weights": {
+    "lut": 1.0,
+    "ff": 0.5,
+    "bram18": 196.75925925925927,
+    "uram": 5312.5,
+    "source": "ZCU111 capacity (ZU28DR_Platform)"
+  },
+  "fifo_cost_model_of_search": "primitives"
 }

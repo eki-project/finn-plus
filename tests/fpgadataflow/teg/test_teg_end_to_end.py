@@ -31,18 +31,18 @@
 The models, folding and specialisation configs are the ones of the CI regression benchmark
 (``ci/cfg/regression_small.yml``: ``models/bnn-pynq/*``; ``regression_large.yml``:
 ``models/mobilenetv1``, ``models/resnet18``; DVC-managed; build recipes from
-``src/finn/benchmarking/dut/*.yml``). The reference depths are the ``fifo_sizing.json`` reports
-of the ``distributed_sim`` strategy from a past regression pipeline (``baselines/``), so this
+``src/finn/benchmarking/dut/*.yml``). The references are the ``fifo_sizing.json`` reports
+of the ``distributed_sim`` strategy from a regression pipeline (``baselines/``: PR #334
+pipeline 168645, DVC experiments ``CI_168648_2``/``_5`` and ``CI_168649_0``/``_1``), so this
 test does not re-run the RTL-based sizing. The build runs the flow up to and including
 ``step_generate_hardware`` (HLS synthesis of every node plus the sizing) and compares the
-resulting ``fifo_sizing.json``.
+total FIFO cost of the resulting ``fifo_sizing.json`` with the reference.
 """
 
 import pytest
 
 import fcntl
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -144,8 +144,8 @@ def describe_missing(path: Path) -> str:
     return "; ".join(parts)
 
 
-SRL_BLOCK = 32
-MAX_QSRL_DEPTH = 256
+#: relative margin by which the TEG sizing may cost more than the distributed_sim reference
+COST_TOLERANCE = 0.05
 
 BNN_PYNQ_STEPS = [
     "finn.builder.custom_step_library.general.add_preproc_divide_by_255",
@@ -221,21 +221,15 @@ DUTS: dict[str, dict] = {
 }
 
 
-def load_baseline(name: str) -> dict[str, int]:
-    """FIFO depths of the distributed_sim baseline report."""
+def load_baseline(name: str) -> dict:
+    """The ``fifo_sizing.json`` report of the distributed_sim baseline."""
     with (BASELINES / f"{name}_fifo_sizing_distributed_sim.json").open() as f:
-        return {k: int(v) for k, v in json.load(f)["fifo_depths"].items()}
+        return json.load(f)
 
 
-def depth_class(depth: int) -> int:
-    """Block-granular class of a depth: SRL blocks of 32 up to 256, one class per BRAM step."""
-    if depth <= MAX_QSRL_DEPTH:
-        return math.ceil(depth / SRL_BLOCK)
-    return MAX_QSRL_DEPTH // SRL_BLOCK + math.ceil(math.log2(depth / MAX_QSRL_DEPTH))
-
-
-def build_with_strategy(name: str, strategy: str) -> tuple[dict[str, int], dict, float]:
-    """Run the build flow up to hardware generation and return (depths, sizing report, time)."""
+def build_with_strategy(name: str, strategy: str) -> tuple[dict, dict, float]:
+    """Run the build flow up to hardware generation and return (``fifo_sizing.json``, the
+    strategy's report, time)."""
     dut = DUTS[name]
     model_path = Path(dut["model"])
     pulled = ensure_model(model_path)
@@ -259,48 +253,47 @@ def build_with_strategy(name: str, strategy: str) -> tuple[dict[str, int], dict,
     build.build_dataflow_cfg(str(model_path), cfg)
     dt = time.time() - t0
     with (out_dir / "report" / "fifo_sizing.json").open() as f:
-        depths = {k: int(v) for k, v in json.load(f)["fifo_depths"].items()}
+        sizing = json.load(f)
     report_name = {"abstract_sim": "fifo_sizing_abstract_sim.json", "milp": "fifo_sizing_milp.json"}
     with (out_dir / "report" / report_name[strategy]).open() as f:
         report = json.load(f)
-    return depths, report, dt
+    return sizing, report, dt
 
 
-def compare_to_baseline(name: str, depths: dict[str, int], baseline: dict[str, int]) -> str:
-    """Tabulate both depth sets and assert that the TEG sizing is not more expensive.
+def compare_to_baseline(name: str, sizing: dict, baseline: dict) -> str:
+    """Tabulate both FIFO configurations and assert that the TEG sizing costs no more.
 
-    Smaller TEG depths are reported but do not fail the test: ``distributed_sim`` sizes every
-    node in isolation and is conservative at joins (the ResNet-18 residual adds get 4096-deep
-    FIFOs where the joint model needs 32), and the regression benchmark measures whether the
-    accelerator still reaches its bottleneck interval with the TEG depths. A TEG depth more
-    than one block above the baseline is a cost regression and fails.
+    Both ``fifo_sizing.json`` reports carry the primitive cost of every FIFO under the weights
+    of the same device (``fifo_costs``, ``total_fifo_cost``). The comparison is on the total,
+    not per FIFO: a configuration may hold a burst in a different place, e.g. in front of a
+    sliding window generator instead of behind it, where the same backlog takes fewer tokens.
+    Per-FIFO differences are printed; whether the configuration reaches the bottleneck interval
+    on the board is measured by the regression benchmark.
     """
-    assert set(depths) == set(baseline), (
-        f"{name}: FIFO set differs from baseline: only in result {set(depths) - set(baseline)}, "
-        f"only in baseline {set(baseline) - set(depths)}"
+    depths = {k: int(v) for k, v in sizing["fifo_depths"].items()}
+    base = {k: int(v) for k, v in baseline["fifo_depths"].items()}
+    assert set(depths) == set(base), (
+        f"{name}: FIFO set differs from baseline: only in result {set(depths) - set(base)}, "
+        f"only in baseline {set(base) - set(depths)}"
     )
-    lines = [f"{'FIFO':28s} {'baseline':>9s} {'teg':>7s} {'class_b':>8s} {'class_t':>8s}"]
-    smaller: list[str] = []
-    larger: list[str] = []
-    for k in baseline:
-        cb, ct = depth_class(baseline[k]), depth_class(depths[k])
-        lines.append(f"{k:28s} {baseline[k]:9d} {depths[k]:7d} {cb:8d} {ct:8d}")
-        if ct < cb:
-            smaller.append(f"{k}: {depths[k]} < {baseline[k]}")
-        if ct > cb + 1:
-            larger.append(f"{k}: {depths[k]} >> {baseline[k]}")
+    assert sizing["fifo_cost_weights"] == baseline["fifo_cost_weights"], (
+        f"{name}: cost weights differ from the baseline's: {sizing['fifo_cost_weights']} vs "
+        f"{baseline['fifo_cost_weights']}"
+    )
+    cost, base_cost = sizing["fifo_costs"], baseline["fifo_costs"]
+    lines = [f"{'FIFO':28s} {'baseline':>9s} {'teg':>7s} {'cost_b':>9s} {'cost_t':>9s}"]
+    for k in base:
+        mark = "" if depths[k] == base[k] else "  *"
+        lines.append(
+            f"{k:28s} {base[k]:9d} {depths[k]:7d} {base_cost[k]:9.1f} {cost[k]:9.1f}{mark}"
+        )
+    total, base_total = float(sizing["total_fifo_cost"]), float(baseline["total_fifo_cost"])
+    lines.append(f"{'total cost':28s} {'':9s} {'':7s} {base_total:9.1f} {total:9.1f}")
     table = "\n".join(lines)
     print(f"\n{name}:\n{table}")
-    if smaller:
-        print(
-            f"{name}: TEG depths below the distributed_sim baseline (the benchmark decides "
-            "whether they suffice):\n" + "\n".join(smaller)
-        )
-    assert not larger, (
-        f"{name}: TEG sizing is more than one block larger than the baseline for:\n"
-        + "\n".join(larger)
-        + "\n"
-        + table
+    assert total <= base_total * (1 + COST_TOLERANCE), (
+        f"{name}: TEG sizing costs {total:.1f}, more than {COST_TOLERANCE:.0%} above the "
+        f"distributed_sim baseline ({base_total:.1f}):\n{table}"
     )
     return table
 
@@ -317,15 +310,15 @@ E2E_MODELS = [
 
 @pytest.mark.parametrize("name", E2E_MODELS)
 def test_teg_abstract_sim_end_to_end(name: str) -> None:
-    """``abstract_sim`` reproduces the ``distributed_sim`` depths up to block granularity."""
+    """``abstract_sim`` costs no more than the ``distributed_sim`` sizing."""
     baseline = load_baseline(name)
-    depths, report, dt = build_with_strategy(name, "abstract_sim")
+    sizing, report, dt = build_with_strategy(name, "abstract_sim")
     print(
         f"\n{name} abstract_sim: {report['simulations']} simulations, search "
         f"{report['search_time_s']:.1f} s, build {dt:.0f} s, "
         f"interval {report['final_interval_cycles']} cycles"
     )
-    compare_to_baseline(name, depths, baseline)
+    compare_to_baseline(name, sizing, baseline)
 
 
 @pytest.mark.parametrize("name", E2E_MODELS)
@@ -333,7 +326,7 @@ def test_teg_milp_report_end_to_end(name: str) -> None:
     """``milp`` produces the instance-size report; it solves only when the instance is small."""
     cfg_strategy = "milp"
     try:
-        depths, report, _dt = build_with_strategy(name, cfg_strategy)
+        sizing, report, _dt = build_with_strategy(name, cfg_strategy)
     except Exception as exc:  # the size report is the deliverable even on abort
         msg = str(exc)
         assert "MILP instance too large" in msg, msg
@@ -341,4 +334,4 @@ def test_teg_milp_report_end_to_end(name: str) -> None:
         return
     print(f"\n{name} milp: {json.dumps(report['instance'])}, solve {report.get('solve_time_s')} s")
     assert report["solved"] and report["verified"]
-    compare_to_baseline(name, depths, load_baseline(name))
+    compare_to_baseline(name, sizing, load_baseline(name))
