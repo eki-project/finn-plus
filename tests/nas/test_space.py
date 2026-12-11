@@ -442,3 +442,165 @@ def _is_exchange(a: dict, b: dict, child_a: dict, child_b: dict) -> bool:
         )
 
     return kinds(a, b) == kinds(child_a, child_b)
+
+
+#: A one-dimensional space: sequences of 128 samples in two channels, like RadioML frames.
+SEQUENCE_SHAPE = (2, 1, 128)
+
+
+def sequence_config(**overrides: object) -> SpaceConfig:
+    """Return a small one-dimensional config with the choice lists of the RadioML space."""
+    settings = {
+        "input_shape": SEQUENCE_SHAPE,
+        "num_classes": 5,
+        "max_params": 50_000,
+        "max_nodes": 30,
+        "conv_kernels": [1, 3, 5, 7, 9],
+        "maxpool_kernels": [2, 4],
+        "maxpool_strides": [1, 2, 4],
+        "avgpool_kernels": [2, 4],
+    }
+    return SpaceConfig(**{**settings, **overrides})
+
+
+def sequence(*children: dict, length: int = 128, **kwargs: object) -> dict:
+    """Wrap ``children`` into a genotype for a 2x1xlength input with 5 classes."""
+    return G.make_genotype(
+        G.sequential(*children), input_shape=(2, 1, length), num_classes=5, **kwargs
+    )
+
+
+@pytest.mark.util
+class TestOneDimensional:
+    """Networks whose input has height 1: windows only extend along the width."""
+
+    def test_mode_follows_the_input_shape(self) -> None:
+        from finn.nas.space.shapes import is_one_d, window_2d
+
+        assert is_one_d((2, 1, 1024)) and is_one_d([2, 1, 2])
+        assert not is_one_d((3, 32, 32)) and not is_one_d((3, 1, 1)) and not is_one_d((3, 8, 1))
+        assert window_2d(3, True) == (1, 3) and window_2d(3, False) == (3, 3)
+        assert window_2d(2, True, neutral=0) == (0, 2)
+        assert infer_shapes(sequence(G.identity())).one_d
+        assert not infer_shapes(image(G.identity())).one_d
+
+    def test_conv_and_pool_arithmetic(self) -> None:
+        genotype = sequence(
+            G.conv(16, 3),  # same padding along the width only
+            G.conv(8, 9, stride=2, padding="valid"),
+            G.depthwise_conv(5, stride=2),
+            G.maxpool(4, 4),
+            G.maxpool(4, 1),
+            G.avgpool(2),
+            G.batchnorm(),
+            G.flatten(),
+        )
+        info = infer_shapes(genotype)
+        shapes = [info.nodes[(i,)].out_shape for i in range(8)]
+        assert shapes == [
+            (16, 1, 128),
+            (8, 1, 60),
+            (8, 1, 30),
+            (8, 1, 7),
+            (8, 1, 4),
+            (8, 1, 2),
+            (8, 1, 2),
+            (16,),
+        ]
+        # kernels are 1 x k: a weight per kernel tap, input and output channel
+        params = [info.nodes[(i,)].params for i in range(8)]
+        assert params == [3 * 2 * 16, 9 * 16 * 8, 5 * 8, 0, 0, 0, 16, 0]
+        assert count_params(genotype) == sum(params) + 16 * 5
+
+    def test_window_fits_along_the_width_only(self) -> None:
+        from finn.nas.space.shapes import apply_terminal
+
+        node = G.conv(4, 3, padding="valid")
+        # the same node on the same shape: a 2-D network needs three rows, a 1-D one does not
+        assert apply_terminal(node, (2, 1, 8), one_d=True) == ((4, 1, 6), 3 * 2 * 4)
+        with pytest.raises(InvalidGenotypeError, match="does not fit"):
+            apply_terminal(node, (2, 1, 8))
+        with pytest.raises(InvalidGenotypeError, match="does not fit"):
+            infer_shapes(sequence(G.conv(4, 9, padding="valid"), length=8))
+        with pytest.raises(InvalidGenotypeError, match="does not fit"):
+            infer_shapes(sequence(G.maxpool(4, 4), G.maxpool(4, 4), length=8))
+        # a padded kernel fits a single sample
+        assert infer_shapes(sequence(G.conv(4, 9), length=2)).body_out == (4, 1, 2)
+        assert infer_shapes(sequence(G.maxpool(2, 2), G.conv(4, 9), length=2)).body_out == (4, 1, 1)
+
+    def test_heads_and_aggregations(self) -> None:
+        body = (G.conv(8, 3, stride=2), G.quant_act(4))
+        assert infer_shapes(sequence(*body, head_kind="gap")).head_features == 8
+        assert infer_shapes(sequence(*body, head_kind="flatten")).head_features == 8 * 64
+        join = G.branching(G.conv(4, 3), G.conv(8, 7), agg="concat")
+        assert infer_shapes(sequence(join)).body_out == (12, 1, 128)
+        with pytest.raises(InvalidGenotypeError, match="concat"):
+            infer_shapes(sequence(G.branching(G.identity(), G.maxpool(2, 2), agg="concat")))
+        skip = G.branching(G.identity(), G.conv(2, 5), agg="add")
+        assert infer_shapes(sequence(skip)).body_out == SEQUENCE_SHAPE
+
+    def test_vgg10_like_seed(self) -> None:
+        from finn.nas.space import TASK_SEEDS
+
+        assert set(seed_genotypes()) == set(TASK_SEEDS["cifar10"])
+        assert set(seed_genotypes("radioml")) == {"vgg10_like"}
+        with pytest.raises(ValueError, match="no seeds"):
+            seed_genotypes("imagenet")
+        seed = seed_genotypes("radioml")["vgg10_like"]
+        info = infer_shapes(seed)
+        assert info.input_shape == (2, 1, 1024) and info.output_shape == (24,)
+        assert info.one_d and info.num_nodes == 36 and info.depth == 1
+        # 7 conv stages halve 1024 samples down to 8; about 160k parameters as FINN's VGG-10
+        assert info.nodes[(27,)].out_shape == (64, 1, 8)
+        assert info.params == 160_512
+        text = describe(seed)
+        assert "2x1x1024 (1-D" in text and "conv k3 s1 same c64 w4 -> 64x1x1024" in text
+        assert "1-D" not in describe(seed_genotypes()["cnv_like"])
+
+    def test_samples_are_one_dimensional_members_of_the_space(self) -> None:
+        config = sequence_config()
+        space = SearchSpace(config)
+        drawn = samples(space)
+        assert drawn == samples(space)
+        assert len({genotype_hash(g) for g in drawn}) > 0.9 * N_SAMPLES
+        kinds: set[str] = set()
+        for genotype in drawn:
+            info = validate(genotype, config)
+            assert info.input_shape == SEQUENCE_SHAPE and info.output_shape == (5,)
+            for path, node in info.nodes.items():
+                assert len(node.out_shape) == 1 or node.out_shape[1] == 1, (path, node)
+            kinds.update(node["kind"] for _, node in iter_nodes(genotype["body"]))
+            assert json.loads(json.dumps(genotype)) == genotype
+        assert kinds == {"sequential", "branching", *SpaceConfig().terminal_weights}
+
+    def test_long_kernels_are_only_offered_where_they_fit(self) -> None:
+        """An unpadded kernel of 9 needs nine samples, whatever the (single) height is."""
+        config = sequence_config(input_shape=(2, 1, 8), conv_paddings=["valid"], max_nodes=12)
+        for genotype in samples(SearchSpace(config), 100):
+            info = validate(genotype, config)
+            for path, node in iter_nodes(genotype["body"]):
+                if node["kind"] == "conv":
+                    assert node["kernel"] <= info.nodes[path].in_shape[2]
+
+    def test_variation_stays_in_the_space(self) -> None:
+        config = sequence_config()
+        space = SearchSpace(config)
+        rng = random.Random(3)
+        parents = samples(space, 60)
+        changed = 0
+        for a, b in zip(parents, parents[1:], strict=False):
+            before = copy.deepcopy(a)
+            child = space.mutate(a, rng)
+            assert a == before
+            assert validate(child, config).one_d
+            changed += genotype_hash(child) != genotype_hash(a)
+            for cross in space.crossover(a, b, rng):
+                assert validate(cross, config).one_d
+        assert changed > 50
+
+    def test_default_space_is_unaffected_by_a_single_row(self) -> None:
+        """A 2-D network that has shrunk to one row keeps its square windows."""
+        genotype = image(G.conv(4, 3, stride=2), G.maxpool(2, 2), G.maxpool(2, 2), G.conv(4, 3))
+        info = infer_shapes(genotype)
+        assert info.nodes[(2,)].out_shape == (4, 1, 1)
+        assert info.nodes[(3,)].params == 3 * 3 * 4 * 4

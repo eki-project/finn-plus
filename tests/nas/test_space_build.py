@@ -183,7 +183,18 @@ class TestQuantizers:
 
     @pytest.mark.parametrize(
         ("kernel", "bits"),
-        [(2, 2), (2, 4), (2, 8), (3, 2), (3, 3), (3, 4), (3, 8), ((8, 8), 4), ((5, 3), 3)],
+        [
+            (2, 2),
+            (2, 4),
+            (2, 8),
+            (3, 2),
+            (3, 3),
+            (3, 4),
+            (3, 8),
+            ((8, 8), 4),
+            ((5, 3), 3),
+            ((1, 4), 4),
+        ],
     )
     def test_trunc_avg_pool_matches_brevitas(
         self, kernel: int | tuple[int, int], bits: int
@@ -312,3 +323,98 @@ class TestSeeds:
         assert len(joins) == 1 and joins[0]["join_bits"] == 5
         assert any(n.get("depthwise") for _, n in iter_nodes(seeds["depthwise_separable"]["body"]))
         assert seeds["depthwise_separable"]["head"]["kind"] == "gap"
+
+
+#: A one-dimensional task: two channels of 96 samples.
+SEQUENCE_SHAPE = (2, 1, 96)
+
+
+def sequence(*children: dict, **kwargs: object) -> dict:
+    """Wrap ``children`` into a genotype for a 2x1x96 input with 5 classes."""
+    return G.make_genotype(
+        G.sequential(*children), input_shape=SEQUENCE_SHAPE, num_classes=5, **kwargs
+    )
+
+
+@pytest.mark.util
+class TestOneDimensional:
+    """Networks on ``(C, 1, L)`` inputs are built from 2-D layers with windows of height 1."""
+
+    def test_random_samples(self) -> None:
+        config = SpaceConfig(
+            input_shape=SEQUENCE_SHAPE,
+            num_classes=5,
+            max_params=50_000,
+            max_nodes=30,
+            conv_kernels=[1, 3, 5, 7, 9],
+            maxpool_kernels=[2, 4],
+            maxpool_strides=[1, 2, 4],
+            avgpool_kernels=[2, 4],
+        )
+        space = SearchSpace(config)
+        torch.manual_seed(0)
+        x = torch.randn(BATCH, *config.input_shape)
+        for seed in range(100):
+            genotype = space.sample(random.Random(seed))
+            info = infer_shapes(genotype)
+            net = to_module(genotype)
+            logits = net(x)
+            assert logits.shape == (BATCH, config.num_classes)
+            assert torch.isfinite(logits).all()
+            assert n_weights(net) == count_params(genotype)
+            assert real_shapes(net, list(info.nodes), x) == {
+                path: node.out_shape for path, node in info.nodes.items()
+            }
+            for module in net.body.modules():
+                if isinstance(module, (build.QuantConv2d, nn.MaxPool2d, nn.AvgPool2d)):
+                    assert module.kernel_size[0] == 1, module
+                if isinstance(module, build.QuantConv2d):
+                    assert module.stride[0] == 1 and module.padding[0] == 0, module
+
+    def test_layers_have_windows_of_height_one(self) -> None:
+        genotype = sequence(
+            G.conv(8, 5, stride=2),
+            G.quant_act(4),
+            G.maxpool(4, 2),
+            G.avgpool(2),
+            G.batchnorm(),
+            G.avgpool(4),
+            head_kind="gap",
+        )
+        net = to_module(genotype)
+        conv, _, maxpool, trunc_pool, _, float_pool = net.body
+        assert (conv.kernel_size, conv.stride, conv.padding) == ((1, 5), (1, 2), (0, 2))
+        assert tuple(conv.weight.shape) == (8, 2, 1, 5)
+        assert (maxpool.kernel_size, maxpool.stride) == ((1, 4), (1, 2))
+        assert isinstance(trunc_pool, build.TruncAvgPool)
+        assert trunc_pool.pool.kernel_size == (1, 2)
+        assert isinstance(float_pool, nn.AvgPool2d) and float_pool.kernel_size == (1, 4)
+        assert net(torch.randn(BATCH, *SEQUENCE_SHAPE)).shape == (BATCH, 5)
+        # the global pooling of a sequence on an integer grid: one truncating window
+        gap = to_module(sequence(G.conv(8, 3, stride=2), G.quant_act(2), head_kind="gap"))
+        assert isinstance(gap.reduce[0], build.TruncAvgPool)
+        assert gap.reduce[0].pool.kernel_size == (1, 48)
+        assert gap(torch.randn(BATCH, *SEQUENCE_SHAPE)).shape == (BATCH, 5)
+
+    def test_vgg10_like_seed(self, tmp_path: Path) -> None:
+        import onnx
+
+        from finn.nas.export import export_candidate
+
+        genotype = seed_genotypes("radioml")["vgg10_like"]
+        net = to_module(genotype)
+        assert net(torch.randn(BATCH, 2, 1, 1024)).shape == (BATCH, 24)
+        assert n_weights(net) == count_params(genotype) == 160_512
+        convs = [m for m in net.modules() if isinstance(m, build.QuantConv2d)]
+        assert len(convs) == 7
+        assert all((c.kernel_size, c.padding) == ((1, 3), (0, 1)) for c in convs)
+        onnx_path = export_candidate(net, (1, 2, 1, 1024), tmp_path / "vgg10_like.onnx")
+        graph = onnx.load(str(onnx_path), load_external_data=False).graph
+        kernels = [
+            list(attribute.ints)
+            for node in graph.node
+            if node.op_type in ("Conv", "MaxPool")
+            for attribute in node.attribute
+            if attribute.name == "kernel_shape"
+        ]
+        assert kernels.count([1, 3]) == 7 and kernels.count([1, 2]) == 7

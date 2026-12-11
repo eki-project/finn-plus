@@ -7,7 +7,7 @@ from finn.nas.space.shapes import Shape, infer_shapes
 
 
 def _shape(shape: Shape) -> str:
-    """Format a shape as ``CxHxW`` or ``F``."""
+    """Format a shape as ``CxHxW`` (``Cx1xL`` for a sequence) or ``F``."""
     return "x".join(str(dim) for dim in shape)
 
 
@@ -36,7 +36,9 @@ def _label(node: Node) -> str:
 def describe(genotype: Genotype) -> str:
     """Return an indented description with one line per node and its output shape.
 
-    The shapes are recomputed here; they are not part of the genotype.
+    The shapes are recomputed here; they are not part of the genotype. A one-dimensional
+    network (input ``Cx1xL``) is marked as such on the input line: its kernels and strides
+    (``k``, ``s``) only apply along the width.
     """
     info = infer_shapes(genotype)
     head = genotype["head"]
@@ -45,7 +47,8 @@ def describe(genotype: Genotype) -> str:
     digest = genotype_hash(genotype)[:12]
     lines = [
         f"genotype {digest}: {info.num_nodes} nodes, depth {info.depth}, {info.params} params",
-        f"input_quant a{genotype['input_bits']} -> {_shape(info.input_shape)}",
+        f"input_quant a{genotype['input_bits']} -> {_shape(info.input_shape)}"
+        + (" (1-D: windows 1xk)" if info.one_d else ""),
     ]
     for path, node in iter_nodes(genotype["body"]):
         indent = "  " * len(path)

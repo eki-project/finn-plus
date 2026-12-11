@@ -10,11 +10,12 @@ from finn.nas.space.describe import describe
 from finn.nas.space.genotype import Genotype, InvalidGenotypeError, canonical_json, genotype_hash
 from finn.nas.space.sampler import SamplingError
 from finn.nas.space.search_space import SearchSpace
-from finn.nas.space.seeds import SEEDS, seed_genotypes
+from finn.nas.space.seeds import SEEDS, TASK_SEEDS, seed_genotypes
 from finn.nas.space.shapes import GenotypeInfo, count_params, infer_shapes, validate
 
 __all__ = [
     "SEEDS",
+    "TASK_SEEDS",
     "Genotype",
     "GenotypeInfo",
     "InvalidGenotypeError",

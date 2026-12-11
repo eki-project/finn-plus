@@ -12,6 +12,8 @@ Grammar (weights and choice lists come from :class:`SpaceConfig`)::
 Like einspace, the sampler carries the current shape down the recursion, only offers the
 productions that are applicable to it and to the remaining budget, and backtracks when a
 production turns out to be a dead end. Unlike einspace nothing derived is stored in the tree.
+The grammar is the same for one-dimensional tasks (input ``(C, 1, L)``); only the applicability
+of the window operations differs there, see :mod:`finn.nas.space.shapes`.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from itertools import product
 from typing import TYPE_CHECKING, TypeVar
 
 from finn.nas.space.genotype import VERSION, Genotype, InvalidGenotypeError, Node
-from finn.nas.space.shapes import Shape, aggregate, apply_terminal, validate
+from finn.nas.space.shapes import Shape, aggregate, apply_terminal, is_one_d, validate
 
 if TYPE_CHECKING:
     import random
@@ -94,6 +96,8 @@ class Sampler:
     def __init__(self, config: SpaceConfig) -> None:
         """Precompute the hyperparameter variants of all enabled terminals."""
         self.config = config
+        #: One-dimensional task: windows of conv and pooling only extend along the width.
+        self._one_d = is_one_d(config.input_shape)
         self._terminal_weights = {k: w for k, w in config.terminal_weights.items() if w > 0}
         self._variants = {kind: terminal_variants(config, kind) for kind in self._terminal_weights}
         self._applicable_cache: dict[tuple[str, Shape], dict[int, tuple[float, Shape, int]]] = {}
@@ -259,7 +263,7 @@ class Sampler:
             entry: dict[int, tuple[float, Shape, int]] = {}
             for index, (node, weight) in enumerate(self._variants[kind]):
                 try:
-                    out_shape, params = apply_terminal(node, shape)
+                    out_shape, params = apply_terminal(node, shape, self._one_d)
                 except InvalidGenotypeError:
                     continue
                 entry[index] = (weight, out_shape, params)

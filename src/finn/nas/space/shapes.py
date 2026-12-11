@@ -3,6 +3,11 @@
 The rules here are exactly the ones that make a network well-formed in PyTorch; nothing in
 this module knows about FINN. ``apply_terminal`` is the single source of truth for whether an
 operation is applicable to a shape, and is used by validation and by the sampler alike.
+
+A network whose input has height 1 (and a width above 1) is one-dimensional: a sequence of
+length ``L`` is the feature map ``(C, 1, L)``, and the windows of its convolutions and poolings
+only extend along the width (see :func:`is_one_d` and :func:`window_2d`). The genes are the
+same scalars in both modes.
 """
 
 from __future__ import annotations
@@ -16,11 +21,12 @@ from finn.nas.space.config import AGGREGATIONS, HEAD_KINDS
 from finn.nas.space.genotype import VERSION, Genotype, InvalidGenotypeError, Node, Path, get_node
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Sequence
 
     from finn.nas.space.config import SpaceConfig
 
-#: ``(C, H, W)`` in image mode or ``(F,)`` in vector mode; the batch dimension is implicit.
+#: ``(C, H, W)`` in image mode (``(C, 1, L)`` for a sequence) or ``(F,)`` in vector mode; the
+#: batch dimension is implicit.
 Shape = tuple[int, ...]
 
 #: Hyperparameter fields per terminal kind and their type. ``out_channels`` of a conv is
@@ -64,6 +70,11 @@ class GenotypeInfo:
     output_shape: Shape
 
     @property
+    def one_d(self) -> bool:
+        """Whether the network is one-dimensional (windows only along the width)."""
+        return is_one_d(self.input_shape)
+
+    @property
     def body_out(self) -> Shape:
         """Output shape of the body."""
         return self.nodes[()].out_shape
@@ -87,6 +98,26 @@ class GenotypeInfo:
 def is_image(shape: Shape) -> bool:
     """Return whether ``shape`` is a feature map (as opposed to a vector)."""
     return len(shape) == 3
+
+
+def is_one_d(input_shape: Sequence[int]) -> bool:
+    """Return whether a network with this ``(C, H, W)`` input is one-dimensional.
+
+    That is the case for an input of height 1 and a width above 1: a sequence stored as an
+    image of one row. The mode is a property of the whole network (its input), not of the
+    current feature map: a 2-D network that has shrunk to a single row or pixel keeps its
+    square windows.
+    """
+    return len(input_shape) == 3 and input_shape[1] == 1 and input_shape[2] > 1
+
+
+def window_2d(value: int, one_d: bool, neutral: int = 1) -> tuple[int, int]:
+    """Return the ``(height, width)`` pair of the scalar window gene ``value``.
+
+    A 2-D network uses the value in both dimensions. A one-dimensional network uses it along
+    the width only and ``neutral`` along the height: 1 for kernels and strides, 0 for paddings.
+    """
+    return (neutral if one_d else value, value)
 
 
 def same_padding(kernel: int) -> int:
@@ -134,64 +165,77 @@ def _window_out(size: int, kernel: int, stride: int, pad: int, what: str) -> int
     return (size + 2 * pad - kernel) // stride + 1
 
 
-def _conv(node: Node, shape: Shape) -> tuple[Shape, int]:
+def _windowed(
+    shape: Shape, kernel: int, stride: int, pad: int, one_d: bool, what: str
+) -> tuple[int, int]:
+    """Return the output height and width of a sliding window over the feature map ``shape``.
+
+    ``kernel``, ``stride`` and ``pad`` are the scalar genes; ``one_d`` restricts the window to
+    the width.
+    """
+    kernels = window_2d(kernel, one_d)
+    strides = window_2d(stride, one_d)
+    pads = window_2d(pad, one_d, 0)
+    out_h, out_w = (
+        _window_out(size, k, s, p, what)
+        for size, k, s, p in zip(shape[1:], kernels, strides, pads, strict=True)
+    )
+    return out_h, out_w
+
+
+def _conv(node: Node, shape: Shape, one_d: bool) -> tuple[Shape, int]:
     """Shape and weight count of a convolution without bias."""
     _require_image(shape, "conv")
-    channels, height, width = shape
     if node["padding"] not in PADDINGS:
         raise InvalidGenotypeError(f"conv: padding must be one of {PADDINGS}")
-    kernel, stride = node["kernel"], node["stride"]
+    channels, kernel, stride = shape[0], node["kernel"], node["stride"]
     pad = same_padding(kernel) if node["padding"] == "same" else 0
-    out_h = _window_out(height, kernel, stride, pad, "conv")
-    out_w = _window_out(width, kernel, stride, pad, "conv")
+    out_h, out_w = _windowed(shape, kernel, stride, pad, one_d, "conv")
+    weights_per_channel = prod(window_2d(kernel, one_d)) * channels
     if node["depthwise"]:
-        return (channels, out_h, out_w), kernel * kernel * channels
+        return (channels, out_h, out_w), weights_per_channel
     out_channels = node["out_channels"]
-    return (out_channels, out_h, out_w), kernel * kernel * channels * out_channels
+    return (out_channels, out_h, out_w), weights_per_channel * out_channels
 
 
-def _linear(node: Node, shape: Shape) -> tuple[Shape, int]:
+def _linear(node: Node, shape: Shape, _one_d: bool) -> tuple[Shape, int]:
     """Shape and weight count of a fully connected layer without bias."""
     if is_image(shape):
         raise InvalidGenotypeError(f"linear needs a vector, got feature map {shape}")
     return (node["out_features"],), shape[0] * node["out_features"]
 
 
-def _maxpool(node: Node, shape: Shape) -> tuple[Shape, int]:
+def _maxpool(node: Node, shape: Shape, one_d: bool) -> tuple[Shape, int]:
     """Shape of an unpadded max pooling."""
     _require_image(shape, "maxpool")
-    channels, height, width = shape
-    out_h = _window_out(height, node["kernel"], node["stride"], 0, "maxpool")
-    out_w = _window_out(width, node["kernel"], node["stride"], 0, "maxpool")
-    return (channels, out_h, out_w), 0
+    out_h, out_w = _windowed(shape, node["kernel"], node["stride"], 0, one_d, "maxpool")
+    return (shape[0], out_h, out_w), 0
 
 
-def _avgpool(node: Node, shape: Shape) -> tuple[Shape, int]:
+def _avgpool(node: Node, shape: Shape, one_d: bool) -> tuple[Shape, int]:
     """Shape of an unpadded average pooling with stride = kernel."""
     _require_image(shape, "avgpool")
-    channels, height, width = shape
-    out_h = _window_out(height, node["kernel"], node["kernel"], 0, "avgpool")
-    out_w = _window_out(width, node["kernel"], node["kernel"], 0, "avgpool")
-    return (channels, out_h, out_w), 0
+    out_h, out_w = _windowed(shape, node["kernel"], node["kernel"], 0, one_d, "avgpool")
+    return (shape[0], out_h, out_w), 0
 
 
-def _flatten(_node: Node, shape: Shape) -> tuple[Shape, int]:
+def _flatten(_node: Node, shape: Shape, _one_d: bool) -> tuple[Shape, int]:
     """Shape after flattening a feature map."""
     _require_image(shape, "flatten")
     return (prod(shape),), 0
 
 
-def _batchnorm(_node: Node, shape: Shape) -> tuple[Shape, int]:
+def _batchnorm(_node: Node, shape: Shape, _one_d: bool) -> tuple[Shape, int]:
     """Batch normalization keeps the shape and has a scale and a shift per channel/feature."""
     return shape, 2 * shape[0]
 
 
-def _unchanged(_node: Node, shape: Shape) -> tuple[Shape, int]:
+def _unchanged(_node: Node, shape: Shape, _one_d: bool) -> tuple[Shape, int]:
     """Parameter-free operations that keep the shape."""
     return shape, 0
 
 
-_TERMINALS: dict[str, Callable[[Node, Shape], tuple[Shape, int]]] = {
+_TERMINALS: dict[str, Callable[[Node, Shape, bool], tuple[Shape, int]]] = {
     "conv": _conv,
     "linear": _linear,
     "quant_act": _unchanged,
@@ -204,10 +248,12 @@ _TERMINALS: dict[str, Callable[[Node, Shape], tuple[Shape, int]]] = {
 }
 
 
-def apply_terminal(node: Node, shape: Shape) -> tuple[Shape, int]:
+def apply_terminal(node: Node, shape: Shape, one_d: bool = False) -> tuple[Shape, int]:
     """Return output shape and trainable parameter count of terminal ``node`` on ``shape``.
 
-    Raises :class:`InvalidGenotypeError` if the node is malformed or not applicable.
+    ``one_d`` tells whether the network is one-dimensional (:func:`is_one_d` of its input):
+    windows then only extend along the width. Raises :class:`InvalidGenotypeError` if the node
+    is malformed or not applicable.
     """
     kind = node.get("kind")
     if kind not in _TERMINALS:
@@ -216,7 +262,7 @@ def apply_terminal(node: Node, shape: Shape) -> tuple[Shape, int]:
     if kind == "conv" and node.get("depthwise") is False:
         fields = {**fields, "out_channels": int}
     _check_fields(node, fields, kind)
-    return _TERMINALS[kind](node, shape)
+    return _TERMINALS[kind](node, shape, one_d)
 
 
 def aggregate(agg: str, shapes: list[Shape]) -> Shape:
@@ -251,7 +297,9 @@ def _children(node: Node, fields: dict[str, type], minimum: int, path: Path) -> 
     return node["children"]
 
 
-def _walk(node: Any, shape: Shape, path: Path, nodes: dict[Path, NodeInfo]) -> NodeInfo:
+def _walk(
+    node: Any, shape: Shape, path: Path, nodes: dict[Path, NodeInfo], one_d: bool
+) -> NodeInfo:
     """Infer the subtree at ``path`` for input ``shape`` and record every node in ``nodes``."""
     if not isinstance(node, dict):
         raise InvalidGenotypeError(f"node {list(path)}: not a dict")
@@ -259,18 +307,21 @@ def _walk(node: Any, shape: Shape, path: Path, nodes: dict[Path, NodeInfo]) -> N
     if kind == "sequential":
         out, params, size = shape, 0, 1
         for index, child in enumerate(_children(node, {"children": list}, 1, path)):
-            info = _walk(child, out, (*path, index), nodes)
+            info = _walk(child, out, (*path, index), nodes, one_d)
             out, params, size = info.out_shape, params + info.params, size + info.size
     elif kind == "branching":
         children = _children(node, {"children": list, "agg": str, "join_bits": int}, 2, path)
-        infos = [_walk(child, shape, (*path, index), nodes) for index, child in enumerate(children)]
+        infos = [
+            _walk(child, shape, (*path, index), nodes, one_d)
+            for index, child in enumerate(children)
+        ]
         with _located(path):
             out = aggregate(node["agg"], [info.out_shape for info in infos])
         params = sum(info.params for info in infos)
         size = 1 + sum(info.size for info in infos)
     else:
         with _located(path):
-            out, params = apply_terminal(node, shape)
+            out, params = apply_terminal(node, shape, one_d)
         size = 1
     nodes[path] = NodeInfo(shape, out, params, size)
     return nodes[path]
@@ -303,7 +354,7 @@ def infer_shapes(genotype: Genotype) -> GenotypeInfo:
     _check_fields(head, {"weight_bits": int}, "head")
 
     nodes: dict[Path, NodeInfo] = {}
-    body_out = _walk(genotype["body"], tuple(shape), (), nodes).out_shape
+    body_out = _walk(genotype["body"], tuple(shape), (), nodes, is_one_d(shape)).out_shape
     # Global average pooling only exists for feature maps; a vector is fed to the head as is.
     features = body_out[0] if is_image(body_out) and head["kind"] == "gap" else prod(body_out)
     num_classes = genotype["num_classes"]

@@ -95,6 +95,8 @@ class TestTrain:
         assert result.final_val_acc == accuracy(model, dataset.val_x, dataset.val_y)
         assert result.test_acc is not None and result.test_acc > 0.95
         assert result.best_val_acc == max(result.val_acc)
+        # a dataset without sample groups reports no further metrics
+        assert result.extra == {} and result.to_dict()["extra"] == {}
 
     def test_is_deterministic(self) -> None:
         dataset = _synthetic_dataset()

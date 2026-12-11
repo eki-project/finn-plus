@@ -99,9 +99,51 @@ Results of category `TIMEOUT`, `INTERNAL_ERROR` and `CONFIG_ERROR` are never cac
   candidate for further targets as extra data (`EvalResult.throughput_sweep`); the verdict and
   `resources_total` always belong to the configured target.
 - **Tasks** (`finn.nas.tasks`): a search space names its task (`SpaceConfig.task`); the task
-  provides the dataset loader and training defaults to all experiment drivers.
+  provides the dataset loader and training defaults to all experiment drivers. Registered:
+  `cifar10` and `radioml` (see [RadioML](#radioml-task)).
 - **Quality signal of a search** (`SearchConfig.quality`, `--quality`): `proxy:<measure>`,
   `params` or `train:<epochs>` behind the `quality` objective (older name: `proxy`).
+
+## RadioML task
+
+`radioml` is modulation classification on RadioML 2018.01A (24 classes, I/Q frames of 1024
+samples), comparable to FINN's VGG-10 reference. Its networks are one-dimensional: the input
+is `(2, 1, 1024)` and all windows are `(1, k)` (see the
+[space README](space/README.md#one-dimensional-tasks-sequences)). The search space is
+`ci/nas/radioml.json`, the seed `seed_genotypes("radioml")["vgg10_like"]`.
+
+```bash
+ORACLE="--fpga-part xczu28dr-ffvg1517-2-e --clk-period-ns 5 --target-fps 3000"
+finn nas sample runs/radioml --count 1000 $ORACLE --space-config ci/nas/radioml.json \
+    --data-root ../datasets/radioml --workers 8
+finn nas groundtruth runs/radioml runs/radioml_gt --data-root ../datasets/radioml --device cuda
+```
+
+- **Data** (`finn.nas.data.load_radioml`): `--data-root` is the HDF5 file or a directory
+  containing `data.hdf5` or `GOLD_XYZ_OSC.0001_1024.hdf5`. Used is a fixed, seeded, stratified
+  subset: per (modulation, SNR) cell with SNR >= 0 dB (16 levels) 256 training, 64 validation
+  and 64 test frames, disjoint, i.e. 98,304 / 24,576 / 24,576 frames stored as
+  `(N, 2, 1, 1024)` float tensors (0.8 + 0.2 + 0.2 GB on the device). Sizes, SNR threshold and
+  seed are parameters of the loader. Assembling the subset reads 384 cells of the 20 GB file
+  once; it is then cached as one tensor file in `$FINN_NAS_DATA_CACHE` (default: the system's
+  temporary directory; the dataset directory may be read-only), named after the subset
+  parameters and the size and modification time of the source file. Needs `h5py` (extra `nas`).
+- **Input**: the frame scaled by 1/2 and clipped to the Q1.7 range `[-1, 127/128]` of the
+  candidates' input quantizer (the VGG-10 reference quantizes `[-2, 2]` to 8 bits); no
+  augmentation. The proxy and calibration minibatch is drawn from the training subset.
+- **Training defaults**: batch size 1024, no augmentation, otherwise the shared recipe
+  (`TrainConfig`: AdamW, one-cycle, peak learning rate 2e-3).
+- **Metrics**: `val_acc` is the accuracy on the whole validation subset (all SNRs >= 0 dB).
+  A dataset may assign its validation and test samples to groups (`ImageDataset.val_group`,
+  here the SNR level); `TrainResult.extra` then holds the accuracy per group of the final
+  network: `val_acc_by_snr_db` (`{"0": ..., ..., "30": ...}`) and `val_acc_snr_db_30`, the
+  accuracy at +30 dB that the VGG-10 reference reports (with `eval_test` also `test_acc_...`).
+  `extra` is empty for datasets without groups and absent from older records.
+- **Reference points** of the seed `vgg10_like` (analytical estimates, `xczu28dr-ffvg1517-2-e`,
+  5 ns): 10.9k LUT / 43 BRAM at 1,000 frames/s, 19.4k / 60 at 3,000, 31.1k / 86 at 5,000 and
+  54.7k / 140 at 10,000; the fastest folding `SetFolding` reaches is 16.3k frames/s (the SIMD
+  of its 4-bit convolutions is capped by `mvau_wwidth_max`). With the default recipe it reaches
+  57 % validation accuracy after 3 epochs and 68 % (72 % at +30 dB) after 10.
 
 ## How failures are classified
 
@@ -219,8 +261,9 @@ add whose branches both have scale 1, and the untrained-BatchNorm case above.
   README for provenance, per-measure notes and the default measure list).
 - `search.py` – NSGA-II over genotypes on top of Optuna (sampler subclass, constrained dominance,
   Pareto/hypervolume helpers); `experiments/` – the drivers behind `finn nas sample|search|groundtruth`.
-- `data.py` / `train.py` – CIFAR-10 as device tensors and a short QAT training loop with a
-  robust default recipe, for proxy ground truth and for training selected candidates.
+- `data.py` / `train.py` – CIFAR-10 and the RadioML subset as device tensors and a short QAT
+  training loop with a robust default recipe, for proxy ground truth and for training selected
+  candidates; `tasks.py` – the task registry.
 
 Tests: `tests/nas/`, run from the repository root with
 `finn test --batch --variant custom --args "$PWD/tests/nas"`. They do not run synthesis and
