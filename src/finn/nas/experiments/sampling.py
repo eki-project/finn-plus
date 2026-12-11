@@ -15,6 +15,7 @@ from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from finn.nas.cost import cost_model_provenance
 from finn.nas.evaluate import CandidateEvaluation, GenotypeEvaluator
 from finn.nas.space import SearchSpace, genotype_hash
 
@@ -133,6 +134,8 @@ def run_sampling(
                 "count": count,
                 "seed": seed,
                 "n_workers": n_workers,
+                # which model set, regressor and fit serves each (operator, target)
+                "cost_models": cost_model_provenance(evaluator_config.oracle),
             },
             indent=2,
         )

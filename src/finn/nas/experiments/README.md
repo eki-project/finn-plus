@@ -59,21 +59,100 @@ QONNX models and writes a `finn bench` config next to them:
 finn nas export runs/nsga2_graded exports/nsga2_graded
 # 30 feasible random samples spread over the size range
 finn nas export runs/sampling exports/sampling --select feasible --limit 30
+# 40 front members / 60 feasible samples spread over logarithmic bins of the estimated LUTs
+finn nas export runs/nsga2_graded exports/front40 --limit 40 --stratify LUT
+finn nas export runs/sampling exports/sampling60 --select feasible --limit 60 --stratify LUT
 # the bench config refers to the models under this prefix (when the exports are moved first)
 finn nas export runs/nsga2_graded exports/front --model-path-prefix /share/nas/front
 ```
 
 The output directory holds `<hash>.onnx` per candidate (with its `<hash>.onnx.data` weight file,
-which has to stay next to it), `samples.jsonl` with their records (so
-`finn nas groundtruth exports/front ...` trains exactly the front), `bench_config.yml` and
-`export_summary.json`. The bench config uses the `nas_candidate` DUT
+which has to stay next to it), `samples.jsonl` with their complete records (all estimates and
+node features, so `finn nas groundtruth exports/front ...` trains exactly the front and
+`finn nas rescore`/`fidelity` work on the export), `bench_config.yml` and
+`export_summary.json` (which also carries the oracle configuration: device, clock, folding
+target, budget, cost model). The bench config uses the `nas_candidate` DUT
 (`src/finn/benchmarking/dut/nas_candidate.yml`) and sets, per candidate, the model path, the
-oracle's board, clock and folding target and the step list (the oracle's flow, StreamlinePlus
-included, followed by the rest of the default flow), so the synthesized design is the one the
-oracle estimated. Build locally with `finn bench --bench_config exports/front/bench_config.yml`
+oracle's board or part, clock, folding target and build knobs and the step list (the oracle's
+flow, StreamlinePlus included, followed by the rest of the default flow), so the synthesized
+design is the one the oracle estimated. `--limit` keeps the first candidates of a front and
+candidates evenly spaced over the parameter count for feasible samples; `--stratify LUT`
+spreads them over logarithmically spaced bins of the estimated LUTs instead (one per bin, the
+rest from the fullest bins), `--stratify first|params` forces either of the other two.
+
+The default `--generate-outputs` is what the fidelity study needs:
+`estimate_reports,stitched_ip,out_of_context_synth,rtlsim_performance` (out-of-context
+synthesis needs the stitched IP; no bitfile, the shell is not part of the estimates). With an
+output that involves the stitched IP the config also sets `stitched_ip_gen_dcp`, which
+synthesizes the stitched IP on its own and yields the per-instance resource report
+(`post_synth_resources_dcp.json`); `--no-instance-report` leaves that out, and
+`--generate-outputs estimate_reports,bitfile,...` restores a bitfile build.
+Build locally with `finn bench --bench_config exports/front/bench_config.yml`
 or on the CI as a manual bench run ([ci/nas/README.md](../../../../ci/nas/README.md)). The
 exported weights are random (as during the evaluation), which only matters for the
-weight-dependent part of the bit-width minimization.
+weight-dependent part of the bit-width minimization; `finn nas fidelity` shows the effect as
+the cost model `analytical@build` (the build's own analytical estimate).
+
+## Cost model studies
+
+Do better resource estimates guide the search better? Three commands produce the data; none
+of them needs the compiler, the model sets need their own dependencies (TabPFN: the `tabpfn`
+package, the staged checkpoint via `TABPFN_MODEL_CACHE_DIR` and preferably a GPU).
+
+**Re-scoring** (`finn.nas.experiments.rescore`). Every candidate that reached the estimates
+carries the QoR feature rows of its nodes, so any model set can be evaluated on finished runs:
+
+```bash
+finn nas rescore out/rescore --run runs/sampling --run runs/nsga2_graded \
+    --set trees=$MODELS/trees --set transformer=$MODELS/transformer --set tabpfn=$MODELS/tabpfn \
+    --set best=best:trees,transformer,tabpfn --device cuda
+```
+
+The distinct feature rows of all candidates are predicted once per (operator, resource) in
+batches (`--batch-size` rows per call; TabPFN shares one forward pass per batch), and the
+per-node values are put together with the analytical fallback under the rules of a build (no
+model, uncovered variant, unseen categorical value; a model that cannot predict the recorded
+rows at all, e.g. after a change of the feature specification, falls back as a whole and is
+listed with its error). A set that cannot be loaded completely (missing dependency) is
+skipped with the reason instead of being reported with analytical numbers under its name.
+Output:
+
+| File | Content |
+|---|---|
+| `rescored_<set>.jsonl` | one line per candidate (`run`, `hash`): `total`, `per_node`, `fallback` (node -> resources on the analytical estimate), `fallback_share` |
+| `comparison.json` / `.md` | for every pair of cost models (analytical, the sets recorded during the run, the re-scored sets; a re-scored set with the name of a recorded one is `<name>@rescore`): Spearman and Kendall correlation of the total LUT and BRAM estimates over the feasible candidates, median/5th/95th percentile of their ratio; per search run the Pareto fronts recomputed under every cost model (the run's objectives, resource objectives replaced by that model's totals, candidates over the run's explicit budget under that model left out) and their overlap |
+| `coverage.json` / `.md` | per operator: nodes, distinct rows, share of the analytical LUT estimate (node types without a feature specification in parentheses); per set, operator and resource: share of nodes with an unseen categorical value (and which), share outside the numeric training range per feature (`numeric_ranges` of newer model generations; `not recorded` otherwise) |
+| `target_distribution/<operator>.csv` | the distinct feature rows of the candidates with `count` (nodes) and `candidates`: the configurations the search space produces, as a target distribution for sampling the microbenchmark database |
+| `rescore_summary.json` | runs, sets (provenance, content hash, per-pair prediction account, skipped sets) |
+
+**Fidelity** (`finn.nas.experiments.fidelity`). After the bench run of an export:
+
+```bash
+finn nas fidelity exports/front40 <bench results> out/fidelity \
+    --rescored out/rescore/rescored_tabpfn.jsonl --budget LUT=20000,BRAM_18K=50
+```
+
+`<bench results>` is the directory that holds `runs_output/run_<id>/reports/` (directly or
+below `build_artifacts/`, i.e. the exchange directory `CI_<pipeline>` of a bench pipeline or a
+local `finn bench` working directory). Read per run: `metadata_bench.json` (the model path
+`<hash16>.onnx` matches the candidate; status), `metadata_builder.json`,
+`ooc_synth_and_timing.json` (totals of the placed and routed stitched IP, WNS),
+`post_synth_resources_dcp.json` (per-instance resources; `post_synth_resources.json` of a
+bitfile build as fallback), `rtlsim_performance.json`, `estimate_layer_resources.json`.
+Written: `fidelity.json`/`.md`, `candidates.csv` and scatter plots (estimated against
+synthesized LUT and BRAM per cost model, simulated against estimated interval).
+
+Per cost model and resource (LUT, BRAM in 18K equivalents, DSP, URAM): MAPE, median signed
+error, MAE and Spearman correlation against (a) the whole stitched IP, which contains FIFOs,
+width converters and the bench flow's TLastMarker that the oracle does not estimate, (b) the
+sum of the other instances (`layers`) and (c) per operator category (per-node estimates and
+instances summed per category, so the comparison does not depend on node names matching one
+to one). The false-feasible rate counts builds that failed before synthesis and synthesized
+designs over the budget (of the exported oracle configuration, or `--budget`; checked against
+the layers when instance numbers exist); per cost model it lists how many candidates
+estimated within the budget are over it once synthesized. Timing (WNS >= 0) and the simulated
+against the estimated interval (share slower than estimated, share missing the target) are
+reported next to it.
 
 ## The variants
 

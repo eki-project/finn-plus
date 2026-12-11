@@ -89,6 +89,42 @@ Results of category `TIMEOUT`, `INTERNAL_ERROR` and `CONFIG_ERROR` are never cac
   i.e. what a search optimizes and what the budget is checked against. `node_features` holds
   the QoR feature row of every hardware node (the layout of a build's
   `qor_node_features.json`), so a recorded candidate can be re-scored with any model set later.
+  The entry of an empirical cost model also lists where the analytical fallback applied
+  (`fallback`: node -> resource types the model did not serve: no model, uncovered variant or
+  an unseen categorical value).
+- **Composite cost models** (`OracleConfig.cost_composites`, `CompositeCost`): several model
+  sets with one choice per (operator, resource),
+  `--qor-model-dir NAME=POLICY:SET[,SET...]` where every `SET` is the name of another
+  `--qor-model-dir` or `MEMBER=DIR` (a set used inside the composite only). `best` takes the
+  model with the best recorded cross-validation score (`cv_score` of the sidecars; only
+  scores of the same scoring are compared, models without one rank last in the listed order)
+  and fails if that model cannot be loaded; `best_fast` does the same among the models that
+  can run in a worker: it passes over the sets of its exclusion list (default `tabpfn`, a
+  third `:`-separated part replaces it), models whose runtime dependencies are missing
+  (`QoREstimator.check_runtime`) and, with `max_predict_ms`, models whose sidecar records a
+  slower single prediction. The scores were measured on the database of the day each set was
+  fitted, so they are comparable only as far as the fit dates and sample counts are.
+
+  ```bash
+  finn nas sample runs/sampling --fpga-part xczu28dr-ffvg1517-2-e --clk-period-ns 5 --target-fps 1000 \
+      --qor-model-dir trees=$MODELS/trees --qor-model-dir transformer=$MODELS/transformer \
+      --qor-model-dir fast=best_fast:trees,transformer,symbolic=$MODELS/symbolic --cost-model fast
+  ```
+- **Provenance**: `finn.nas.cost.cost_model_provenance(oracle_config)` tells for every cost
+  model which set, regressor, fit date, sample count and score serves each (operator,
+  resource), whether the model loads here, the content hash of every set directory and the
+  snapshot it belongs to. The sampling and search drivers store it as `cost_models` in the
+  run's `config.json`.
+- **Model snapshots** (`finn.nas.snapshot`): the model store is overwritten by every fit.
+  `finn nas snapshot-models OUT --set NAME=DIR [--set ...]` copies the model files (pickles
+  and sidecars only) into `OUT/<NAME>/` and writes `OUT/snapshot.json` with a content hash per
+  set and overall, the file list and the provenance of every model; it needs none of the
+  models' dependencies. Running it again verifies the existing snapshot instead of copying
+  (and reports sets whose source has changed since). Point `--qor-model-dir` at
+  `OUT/<NAME>` and the run's `cost_models` record names the snapshot hash.
+- **Offline re-scoring, comparison, coverage** (`finn nas rescore`) and **fidelity against
+  synthesis** (`finn nas fidelity`): see
+  [experiments/README.md](experiments/README.md#cost-model-studies).
 - **Budget**: `OracleConfig.resource_budget` (`--resource-budget LUT=20000,BRAM_18K=50`) is an
   explicit budget for the listed resources; without it the budget is the capacity of the
   configured board times `max_utilization`. `device_fit` is the share of the budget used.

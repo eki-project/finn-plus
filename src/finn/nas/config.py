@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 @dataclass
@@ -23,6 +27,100 @@ class FoldingSpec:
     #: Treat "SetFolding doesn't know how to handle op_type X" as infeasible. If False the node
     #: silently keeps PE=SIMD=1, which makes the estimates for it unreliable.
     fail_on_unhandled_op: bool = True
+
+
+#: Selection policies of a composite cost model (see :class:`CompositeCost`).
+COMPOSITE_POLICIES = ("best", "best_fast")
+
+
+@dataclass
+class CompositeCost:
+    """A cost model composed from several QoR model sets, one choice per (operator, target).
+
+    ``policy="best"`` serves every (operator, target) pair with the model that has the best
+    recorded cross-validation score among ``sets``; ``"best_fast"`` does the same among the
+    models that can run inside an oracle worker: sets named in ``exclude`` are left out, as
+    are models whose runtime dependencies are missing in the worker's environment and (with
+    ``max_predict_ms``) models whose sidecar records a slower single prediction. The
+    selection rules are those of ``finn.nas.cost.select_models``.
+    """
+
+    policy: Literal["best", "best_fast"] = "best_fast"
+    #: Member sets: name -> directory with fitted ``finn.qor`` estimators. The order breaks
+    #: ties and ranks models without a comparable score.
+    sets: dict[str, str] = field(default_factory=dict)
+    #: Set names ``best_fast`` never selects (too slow per prediction for the search loop).
+    exclude: list[str] = field(default_factory=lambda: ["tabpfn"])
+    #: ``best_fast`` only: upper bound on the single-prediction latency recorded in a model's
+    #: sidecar (``single_predict_ms``); models without that record are not filtered.
+    max_predict_ms: float | None = None
+
+    def __post_init__(self) -> None:
+        """Reject an unknown policy."""
+        if self.policy not in COMPOSITE_POLICIES:
+            raise ValueError(
+                f"unknown composite policy {self.policy!r} (one of {', '.join(COMPOSITE_POLICIES)})"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to a JSON-serializable dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CompositeCost:
+        """Reconstruct from :meth:`to_dict` output, ignoring unknown keys."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
+def parse_model_set_options(
+    items: Iterable[str],
+) -> tuple[dict[str, str], dict[str, CompositeCost]]:
+    """Parse ``NAME=DIRECTORY`` and ``NAME=POLICY:SET[,SET...][:EXCLUDED[,...]]`` items.
+
+    The first form names one model set directory, the second a composite of sets with a
+    selection policy (``best`` or ``best_fast``). A member ``SET`` is either the name of a
+    directory item of the same call or ``MEMBER=DIRECTORY`` for a set that is only used
+    inside the composite (e.g. a slow set that must not be evaluated on its own for every
+    candidate). The optional third part replaces the default exclusion list of ``best_fast``.
+    Raises ``ValueError`` on malformed items.
+    """
+    items = list(items)
+    plain: dict[str, str] = {}
+    composite_items: list[tuple[str, str]] = []
+    for item in items:
+        name, sep, value = item.partition("=")
+        name = name.strip()
+        if not sep or not name or not value:
+            raise ValueError(f"expected NAME=DIRECTORY or NAME=POLICY:SET[,SET...], got {item!r}")
+        if value.partition(":")[0] in COMPOSITE_POLICIES and ":" in value:
+            composite_items.append((name, value))
+        else:
+            plain[name] = str(Path(value).expanduser().absolute())
+    composites: dict[str, CompositeCost] = {}
+    for name, value in composite_items:
+        policy, members, *rest = value.split(":")
+        if len(rest) > 1:
+            raise ValueError(f"too many ':' in composite {name}={value!r}")
+        sets: dict[str, str] = {}
+        for member in filter(None, (m.strip() for m in members.split(","))):
+            member_name, sep, directory = member.partition("=")
+            if sep:
+                sets[member_name] = str(Path(directory).expanduser().absolute())
+            elif member_name in plain:
+                sets[member_name] = plain[member_name]
+            else:
+                raise ValueError(
+                    f"composite {name!r}: member {member_name!r} is neither NAME=DIRECTORY nor "
+                    f"the name of a model set ({', '.join(plain) or 'none given'})"
+                )
+        if not sets:
+            raise ValueError(f"composite {name!r} has no member sets")
+        spec = CompositeCost(policy=policy, sets=sets)  # type: ignore[arg-type]
+        if rest:
+            spec.exclude = [e.strip() for e in rest[0].split(",") if e.strip()]
+        composites[name] = spec
+    return plain, composites
 
 
 @dataclass
@@ -72,11 +170,14 @@ class OracleConfig:
     #: candidate or has no entry in ``finn.util.platforms``.
     resource_budget: dict[str, float] | None = None
     #: Cost model behind ``resources_total`` and the budget check: ``"analytical"`` or a key
-    #: of ``qor_model_dirs`` (see ``finn.nas.cost``).
+    #: of ``qor_model_dirs`` or ``cost_composites`` (see ``finn.nas.cost``).
     cost_model: str = "analytical"
     #: Empirical QoR model sets to evaluate for every candidate: name -> directory with fitted
     #: ``finn.qor`` estimators. All of them are recorded in ``EvalResult.estimates``.
     qor_model_dirs: dict[str, str] = field(default_factory=dict)
+    #: Composite cost models: name -> sets and selection policy. Evaluated and recorded for
+    #: every candidate like the sets of ``qor_model_dirs``.
+    cost_composites: dict[str, CompositeCost] = field(default_factory=dict)
     #: Record the QoR feature row of every hardware node (``EvalResult.node_features``).
     record_node_features: bool = True
     #: Additional throughput targets (frames per second) every candidate that reaches the
@@ -112,11 +213,16 @@ class OracleConfig:
             kwargs["considered_resources"] = tuple(kwargs["considered_resources"])
         if "throughput_sweep" in kwargs:
             kwargs["throughput_sweep"] = tuple(int(t) for t in kwargs["throughput_sweep"])
+        if "cost_composites" in kwargs:
+            kwargs["cost_composites"] = {
+                name: spec if isinstance(spec, CompositeCost) else CompositeCost.from_dict(spec)
+                for name, spec in (kwargs["cost_composites"] or {}).items()
+            }
         return cls(**kwargs)
 
     def hash_relevant(self) -> dict[str, Any]:
         """Return the subset of settings that influences the result (used for cache keys)."""
-        return {
+        relevant = {
             "fpga_part": self.fpga_part,
             "board": self.board,
             "synth_clk_period_ns": self.synth_clk_period_ns,
@@ -138,3 +244,7 @@ class OracleConfig:
             "boundary_unmapped_is_failure": self.boundary_unmapped_is_failure,
             "float_interior_is_failure": self.float_interior_is_failure,
         }
+        if self.cost_composites:
+            # only when used, so the keys of configurations without composites stay as before
+            relevant["cost_composites"] = {n: c.to_dict() for n, c in self.cost_composites.items()}
+        return relevant
