@@ -38,9 +38,7 @@ namespace lsp {
                 ap_uint<ChunkWidth> result = 0;
                 for (int c = 0; c < Chunks; c++) {
                     #pragma HLS unroll
-                    if (index == c) {
-                        result = data.range((c + 1) * ChunkWidth - 1, c * ChunkWidth);
-                    }
+                    result |= (index == c) ? data.range((c + 1) * ChunkWidth - 1, c * ChunkWidth) : 0;
                 }
                 return result;
             }
