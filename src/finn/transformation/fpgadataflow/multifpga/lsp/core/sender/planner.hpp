@@ -65,20 +65,29 @@ namespace lsp {
                 valid_bytes_t lastChunkBytes;   // Valid bytes in the last payload chunk
             };
 
-            enum class PlaceResult {
-                IDLE,       // No word to place; close frame IFF the link is soon free, otherwise stay open
-                PLACED,     // A word (or a part of it) was placed, the beat stays open
-                BEAT_DONE   // The beat is complete and is emitted in this call
+            /* Outcome of placeWord(). Neither flag set: a word (or a part of it) was placed, the open beat
+            stays open. Two flags instead of an enum, so that HLS does not encode and decode the outcome on the
+            critical path. */
+            struct place_result_t {
+                bool idle;      // No word to place, and the open beat is not done. run() closes the frame
+                                // without a beat if linkSoonFree is set and earlier beats of the frame are out
+                bool beatDone;  // The beat is complete and is emitted in this call
             };
 
             /* PREFETCH STATE */
-            round_robin_selector_t<Streams> selector; // TODO: Parallel select to commit multiple narrow words at once
+            round_robin_selector_t<Streams> selector; // TODO: Parallel select to place multiple narrow words per call
             word_slot_t next;
             bool nextValid = false;
 
             /* WORD STATE: the word being placed, possibly over several beats */
             word_slot_t current;
-            wordchunk_index chunkInWord = 0;    // Payload chunks of current already placed. 0: take the next word
+            wordchunk_index chunkInWord = 0;        // Payload chunks of current already placed
+            // Payload chunks of current not placed yet, valid while needWord is not set. Stored instead of
+            // computed as current.widthChunks - chunkInWord, so that placeWord() does not wait for that
+            // subtraction
+            wordchunk_index remainingChunks = 0;
+            // Set once current is placed completely: placeWord() then takes next as the new current
+            bool needWord = true;
 
             /* BEAT STATE */
             chunk_t beatChunks[constants::CHUNKS_PER_BEAT];    // Entries only; finalizeBeat adds the headers of beat 0
@@ -114,33 +123,40 @@ namespace lsp {
 
             /* Place one word, or the part of it that fits, into the open beat, as a segment header
             followed by the payload. Fills a single chunk left at the end with a filler. */
-            PlaceResult placeWord() {
-                if (chunkInWord == 0) {
-                    if (!nextValid) {
-                        // No word to place. If the link is soon free, end a beat that holds entries here, so
-                        // that the frame closes with it. The rest of the beat is padding, which only the last
-                        // beat of a frame may have.
-                        const chunk_index beatStart = beatIsHeader ? chunk_index(L2Chunks + 1) : chunk_index(0);
-                        return linkSoonFree && currentChunk != beatStart ? PlaceResult::BEAT_DONE : PlaceResult::IDLE;
-                    }
+            place_result_t placeWord() {
+                if (needWord && !nextValid) {
+                    // No word to place. If linkSoonFree is set and the open beat holds entries, the open
+                    // beat is done (flush), and run() closes the frame with this beat.
+                    // The chunks behind the entries stay padding, which only the last beat of a frame may have.
+                    const chunk_index beatStart = beatIsHeader ? chunk_index(L2Chunks + 1) : chunk_index(0);
+                    const bool flush = linkSoonFree && currentChunk != beatStart;
+                    return place_result_t{!flush, flush};
+                }
+                const wordchunk_index remainingInWord = needWord ? next.widthChunks : remainingChunks;
+                if (needWord) {
                     current = next;
-                    nextValid = false; // prefetchWord refills it in the same call
+                    needWord = false;
+                    nextValid = false; // prefetchWord() refills next in the same call
                 }
 
-                // Determine the end of this word's segment in this beat
+                // Size and end of this word's segment in the open beat
                 const chunk_index free = constants::CHUNKS_PER_BEAT - currentChunk;
-                const wordchunk_index remainingInWord = current.widthChunks - chunkInWord;
+                // The rest of the word fits behind its segment header
                 const bool fitsInBeat = remainingInWord + 1 <= free;
-                const chunk_index endChunk = fitsInBeat
-                    ? chunk_index(currentChunk + 1 + remainingInWord)
-                    : chunk_index(constants::CHUNKS_PER_BEAT);
+                // The beat is done if at most one chunk is left behind the segment
+                const bool beatDone = remainingInWord + 2 >= free;
+                // A single chunk left behind the segment gets a filler: a segment needs at least two
+                // chunks, its header and one payload chunk
+                const bool needsFiller = remainingInWord + 2 == free;
+                const chunk_index segmentPayload = fitsInBeat ? chunk_index(remainingInWord) : chunk_index(free - 1);
+                const chunk_index endChunk = currentChunk + 1 + segmentPayload;
 
                 // Only the segment that ends the word has a partial last chunk; a BLOCKED report has no
                 // payload and writes 0.
                 const valid_bytes_t validBytes = current.word.blocked
                     ? valid_bytes_t(0)
                     : (fitsInBeat ? current.lastChunkBytes : valid_bytes_t(constants::CHUNK_SIZE_BYTES));
-                const chunk_t header = messages::segmentHeader(current.index, endChunk - currentChunk - 1, validBytes);
+                const chunk_t header = messages::segmentHeader(current.index, segmentPayload, validBytes);
 
                 for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
                     #pragma HLS unroll
@@ -150,26 +166,26 @@ namespace lsp {
                         beatChunks[i] = current.word.chunk(chunkInWord + i - currentChunk - 1);
                     }
                 }
-
-                // Every segment has a header, so its payload is one chunk less than its length
-                chunkInWord += endChunk - currentChunk - 1;
-                totalChunks += endChunk - currentChunk;
-                currentChunk = endChunk;
-                if (chunkInWord == current.widthChunks) {
-                    chunkInWord = 0;
-                }
-
-                // A single chunk left cannot hold a segment, since that needs a header and a payload chunk
-                if (currentChunk == constants::CHUNKS_PER_BEAT - 1) {
+                if (needsFiller) {
                     beatChunks[constants::CHUNKS_PER_BEAT - 1] = messages::fillerHeader();
-                    totalChunks++;
-                    return PlaceResult::BEAT_DONE;
                 }
-                return currentChunk == constants::CHUNKS_PER_BEAT ? PlaceResult::BEAT_DONE : PlaceResult::PLACED;
+
+                // A segment is its header plus segmentPayload; a filler adds one more entry
+                totalChunks += segmentPayload + 1 + needsFiller;
+                // If beatDone is set, startNewBeat() overwrites currentChunk for the next beat
+                currentChunk = endChunk;
+                if (fitsInBeat) {
+                    chunkInWord = 0;
+                    needWord = true;
+                } else {
+                    chunkInWord += segmentPayload;
+                    remainingChunks = remainingInWord - segmentPayload;
+                }
+                return place_result_t{false, beatDone};
             }
 
             /* The open beat as one word. Beat 0 gets the L2 and LSP headers in front of its entries.
-            payloadChunks is only known when the frame closes, so it is 0 here and filled in downstream. */
+            payloadChunks is only known when the frame closes. It is 0 here, and frame_closer_t fills it in. */
             ap_uint<constants::BEAT_WIDTH> finalizeBeat() const {
                 ap_uint<constants::BEAT_WIDTH> data = fromChunks(beatChunks);
                 if (beatIsHeader) {
@@ -210,22 +226,27 @@ namespace lsp {
                 // last possible beat of a frame
                 const payload_chunks_t chunksBefore = totalChunks;
 
-                // Place the newest word
-                const PlaceResult result = placeWord();
-                const bool beatDone = result == PlaceResult::BEAT_DONE;
+                // True if the frame must close once its open beat is done: linkSoonFree is set, or the
+                // open beat is the last one the frame may have.
+                // Computed from registers only, so it is known before placeWord() returns. closeNow below
+                // then only waits for result.beatDone.
+                const bool closeAfterBeat = linkSoonFree || isLastBeatOfFrame(chunksBefore);
 
-                // Fetch the word for the next call. Placed before the close logic, which it does not
-                // depend on, so that its FIFO read is not scheduled behind it.
+                // Place the newest word
+                const place_result_t result = placeWord();
+
+                // Fetch the word for the next call. Called before closeWithoutBeat and closeNow are
+                // computed, since prefetchWord() does not depend on them. Otherwise HLS schedules the FIFO
+                // read of prefetchWord() after closeNow.
                 prefetchWord(inStreams...);
 
-                // closeWithBeat: Word was written. Link: soon free or frame approaches its limit.
+                // With beat: Word was written. Link: soon free or frame approaches its limit.
                 // closeWithoutBeat: No word written. Link: soon free. Frame already has > 0 beats.
-                const bool closeWithBeat = beatDone && (linkSoonFree || isLastBeatOfFrame(chunksBefore));
-                const bool closeWithoutBeat = result == PlaceResult::IDLE && linkSoonFree && chunksBefore != 0;
-                const bool closeNow = closeWithBeat || closeWithoutBeat;
+                const bool closeWithoutBeat = result.idle && linkSoonFree && chunksBefore != 0;
+                const bool closeNow = result.beatDone ? closeAfterBeat : closeWithoutBeat;
 
-                if (beatDone || closeNow) {
-                    outBeats.write(planned_beat_t{finalizeBeat(), beatIsHeader, closeNow, totalChunks, beatDone});
+                if (result.beatDone || closeWithoutBeat) {
+                    outBeats.write(planned_beat_t{finalizeBeat(), beatIsHeader, closeNow, totalChunks, result.beatDone});
                     startNewBeat(closeNow);
                 }
             }
