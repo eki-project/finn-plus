@@ -1,10 +1,20 @@
 """Generate the LSP sender top function from a JSON config of its connections.
 
 Config: {
-    "connections": [{"mac": "0xA1", "replay_depth": 64, "streams": [{"width": 64}, ...]}, ...]
+    "local_mac": "0xA0",
+    "blocked_repeat_interval": 1000,
+    "connections": [
+        {"mac": "0xA1", "replay_depth": 64, "streams": [{"width": 64, "initial_credit": 512}, ...]},
+        ...
+    ]
 }
-mac is the MAC address of the peer. replay_depth is the capacity of the connection's replay ring in
-beats, a power of 2. Connection I gets its own frame buffer and the input ports c<I>_s<J>.
+local_mac is the MAC address of this node. blocked_repeat_interval is the number of cycles after
+which a stream gate repeats its BLOCKED report while the stream
+stays held back by credit. mac is the
+MAC address of the peer. replay_depth is the capacity of the connection's replay ring in beats, a
+power of 2. initial_credit is the credit limit of a stream before the first credit update, the
+capacity of the peer's stream ring in words. Connection I gets its own stream gates, planner, frame
+closer and frame buffer, and the input ports c<I>_s<J>.
 
 Usage: python generate_sender_top.py <config.json> <output.cpp>
 """
@@ -31,6 +41,8 @@ def render_sender_top(config: dict, config_name: str) -> str:
     )
     return environment.get_template("sender_top.cpp.j2").render(
         connections=connections,
+        local_mac=config["local_mac"],
+        blocked_repeat_interval=config["blocked_repeat_interval"],
         config_name=config_name,
     )
 

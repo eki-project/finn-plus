@@ -166,6 +166,42 @@ namespace lsp {
                 return axis;
             }
         };
+
+        // Depth of a CMAC side FIFO: it has to hold at least one whole frame, because CMAC RX cannot
+        // be paused and CMAC TX must not see a gap in a frame.
+        constexpr size_t CMAC_BEAT_BUFFER = constants::MAX_BEATS_PER_FRAME;
+
+        /** Copy one whole frame from the CMAC into the ingress FIFO. CMAC RX cannot be paused, so this
+        process does nothing else: a stalled dispatcher backs up into the FIFO instead of losing beats on
+        the port. */
+        inline void cmacIngress(
+            hls::stream<axis_beat_t>& fromCMAC,
+            hls::stream<beat_t>& ingress
+        ) {
+            beat_t beat;
+            do {
+                #pragma HLS PIPELINE II=1
+                beat = beat_t::fromAxis(fromCMAC.read());
+                ingress.write(beat);
+            } while (!beat.last);
+        }
+
+        /** Copy one whole frame from the egress FIFO to the CMAC, starting only once the frame is
+        complete, so that the CMAC never sees a gap inside the frame. The writer of egress writes one
+        token on egressFrames after the last beat of each frame. */
+        inline void cmacEgress(
+            hls::stream<beat_t>& egress,
+            hls::stream<bool, CMAC_BEAT_BUFFER>& egressFrames,
+            hls::stream<axis_beat_t>& toCMAC
+        ) {
+            egressFrames.read();
+            beat_t beat;
+            do {
+                #pragma HLS PIPELINE II=1
+                beat = egress.read();
+                toCMAC.write(beat.toAxis());
+            } while (!beat.last);
+        }
     }
 
     namespace messages {

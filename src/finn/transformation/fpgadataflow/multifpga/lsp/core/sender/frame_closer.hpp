@@ -64,6 +64,15 @@ namespace lsp {
                 header = beat0;
             }
         };
+
+        /* hls::task needs a free function. Every connection gets its own instantiation through Connection,
+        and with it its own frame closer. */
+        template<int Connection, utils::ethertype_or_tag Tag>
+        void frameCloser(hls::stream<planned_beat_t> &in, hls::stream<assembled_beat_t> &out) {
+            #pragma HLS pipeline II=1
+            static frame_closer_t<Tag> closer;
+            closer.run(in, out);
+        }
     }
 }
 

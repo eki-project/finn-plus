@@ -32,7 +32,7 @@ namespace lsp {
         };
 
         template<
-            int Connection, utils::ethertype_or_tag Tag, uint64_t SourceMAC, uint64_t TargetMAC, int BufferDepth, int... Ws
+            int Connection, utils::ethertype_or_tag Tag, uint64_t SourceMAC, uint64_t TargetMAC, int... Ws
         >
         struct planner_t {
             static constexpr int Streams = sizeof...(Ws);
@@ -216,7 +216,6 @@ namespace lsp {
             void run(
                 hls::stream<chunked_word_t<constants::chunksPerWord(Ws), constants::CHUNK_SIZE_BITS>>&... inStreams,
                 hls::stream<ap_uint<1>> &soonFree,
-                hls::stream<ap_uint<clog2(1 + BufferDepth)>> &beatsFreed,
                 hls::stream<planned_beat_t> &outBeats
             ) {
                 #pragma HLS pipeline II=1

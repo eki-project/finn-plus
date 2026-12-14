@@ -96,6 +96,21 @@ namespace lsp {
                 }
             }
         };
+
+        /* hls::task needs a free function. Every stream gets its own instantiation through Connection and
+        Stream, and with it its own gate. */
+        template<int Connection, int Stream, int StreamWidth, int InitialCreditLimit, int BlockedRepeatInterval>
+        void streamGate(
+            hls::stream<ap_uint<StreamWidth>> &stream,
+            hls::stream<ap_uint<constants::CREDIT_LIMIT_WIDTH>> &newCreditLimit,
+            hls::stream<chunked_word_t<constants::chunksPerWord(StreamWidth), constants::CHUNK_SIZE_BITS>> &out
+        ) {
+            #pragma HLS pipeline II=1
+            static stream_gate_t<
+                Connection, StreamWidth, constants::CHUNK_SIZE_BITS, InitialCreditLimit, BlockedRepeatInterval
+            > gate;
+            gate.run(stream, newCreditLimit, out);
+        }
     }
 }
 

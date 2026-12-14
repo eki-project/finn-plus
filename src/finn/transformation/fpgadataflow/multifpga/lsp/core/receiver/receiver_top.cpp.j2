@@ -1,6 +1,6 @@
 // Generated from {{ config_name }}, do not edit
 #include "helpers.hpp"
-#include "manager.hpp"
+#include "io_utils.hpp"
 #include "parse_beat.hpp"
 #include "controller_tx.hpp"
 #include "utils.hpp"
@@ -67,13 +67,8 @@ void receiver_top(
     // Cycles after which a NACK is repeated while its gap stays open
     constexpr unsigned int NACK_REPEAT_INTERVAL = {{ nack_repeat_interval }};
 
-    // Streams that connect to the CMAC
-    hls_thread_local hls::stream<beat_t, CMAC_BEAT_BUFFER> ingress("ingress");
-    hls_thread_local hls::stream<beat_t, CMAC_BEAT_BUFFER> egress("egress");
-    hls_thread_local hls::stream<bool, CMAC_BEAT_BUFFER> egressFrames("egressFrames");
-
-    // Streams between the manager (MAC dispatcher) and the frame gates
-    hls_thread_local hls::stream<beat_t> macStreams[CONNECTIONS];
+    // Streams between cmacIOManager and the frame gates
+    hls_thread_local hls::stream<beat_t> peerStreams[CONNECTIONS];
 
     // Streams between the frame gates and parseBeat: whole frames only, with the FCS verdict in
     // user on every beat
@@ -84,27 +79,16 @@ void receiver_top(
     hls_thread_local hls::stream<ctrl_status_t<{{ conn.streams | length }}>> ctrl{{ loop.index0 }}("ctrl_stream_{{ loop.index0 }}");
 {%- endfor %}
 
-    // Streams between the controller TXs and writeToEgress
+    // Streams between the controller TXs and cmacIOManager
     hls_thread_local hls::stream<beat_t> ctrlTx[CONNECTIONS];
 
-    // Copy whole frames from the CMAC into the ingress buffer, and from the egress buffer to the CMAC
-    hls_thread_local hls::task ingressTask(cmacIngress, fromCMAC, ingress);
-    hls_thread_local hls::task egressTask(cmacEgress, egress, egressFrames, toCMAC);
-
-    // Dispatch the ingress frames by source MAC address to the connections.
-    // The C simulation model of hls::task passes a stream array as a pointer, which does not convert
-    // back to the array reference of manager and writeToEgress, so in C simulation these tasks get a
-    // lambda instead. It binds the streams explicitly: they are thread_local there, so a lambda that
-    // only names them would use the (unconnected) streams of the task's own thread.
-#ifdef __SYNTHESIS__
-    hls_thread_local hls::task dispatchTask(manager<PEERS>, ingress, macStreams);
-#else
-    hls_thread_local hls::task dispatchTask([&in = ingress, &out = macStreams]() { manager<PEERS>(in, out); });
-#endif
+    // Dispatch the frames from the CMAC by source MAC address to the connections, and forward the
+    // CTRL frames of all controller TXs round robin to the CMAC
+    cmacIOManager<PEERS>(fromCMAC, toCMAC, peerStreams, ctrlTx);
 {% for conn in connections %}
 {%- set c = loop.index0 %}
     // Connection {{ c }}, peer {{ conn.mac }}
-    hls_thread_local hls::task frameGate{{ c }}Task(frameGate<{{ c }}>, macStreams[{{ c }}], gatedStreams[{{ c }}]);
+    hls_thread_local hls::task frameGate{{ c }}Task(frameGate<{{ c }}>, peerStreams[{{ c }}], gatedStreams[{{ c }}]);
     hls_thread_local hls::task parseBeat{{ c }}Task(
         connection{{ c }}ParseBeat,
         gatedStreams[{{ c }}],
@@ -118,14 +102,5 @@ void receiver_top(
         ctrl{{ c }},
         ctrlTx[{{ c }}]
     );
-{% endfor %}
-    // Forward the CTRL frames of all controller TXs round robin to the CMAC (lambda in C simulation:
-    // see dispatchTask)
-#ifdef __SYNTHESIS__
-    hls_thread_local hls::task egressDispatchTask(writeToEgress<CONNECTIONS>, egress, egressFrames, ctrlTx);
-#else
-    hls_thread_local hls::task egressDispatchTask(
-        [&out = egress, &frames = egressFrames, &in = ctrlTx]() { writeToEgress<CONNECTIONS>(out, frames, in); }
-    );
-#endif
+{% endfor -%}
 }
