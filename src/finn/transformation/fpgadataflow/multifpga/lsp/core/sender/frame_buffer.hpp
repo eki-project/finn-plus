@@ -7,6 +7,7 @@
 #include "comptime.hpp"
 #include "constants.hpp"
 #include "common.hpp"
+#include "frame_closer.hpp"
 #include "frame_lookup_table.hpp"
 #include "helpers.hpp"
 #include "utils.hpp"
@@ -17,79 +18,107 @@ namespace lsp {
         using namespace utils;
 
         /* Store frames beat-wise. Earlier beats within a frame are further back. */
-        template<int Depth>
+        template<int Depth, utils::ethertype_or_tag Tag>
         struct frame_buffer_t {
             static constexpr int PosWidth = clog2(Depth);
             using position_t = ap_uint<PosWidth>;
-            // The buffer cannot store anything if not even one frame has space
-            static_assert(Depth > constants::MAX_BEATS_PER_FRAME,
-                "Depth must be larger than MAX_BEATS_PER_FRAME, or the ring never has space for a frame.");
+            using keep_t = ap_uint<constants::BEAT_WIDTH / 8>;
+            using chunk_index = ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)>;
+            static constexpr int HeaderOffset = utils::getOffsetFromEthertype(Tag);
+            static constexpr int HeaderChunks = utils::l2HeaderChunks(Tag) + 1;
+            // A frame of MAX_BEATS_PER_FRAME beats, the slot reserved for beat 0 of the next frame and the
+            // one slot run() keeps free must fit.
+            static_assert(Depth >= constants::MAX_BEATS_PER_FRAME + 2,
+                "Depth must be at least MAX_BEATS_PER_FRAME + 2, or a maximum size frame never fits.");
 
-            // Points to newest beat
-            position_t front = 0;
+
+            /**** STATE ****/
+            // Points to the next free slot behind the open frame
+            position_t front = 1;
             fsn_t frontFSN = 0;
-
-            // Points to current read position (equal to or behind front)
-            position_t head = 0;
-
-            // Points to the last valid beat
-            position_t tail = 0;
-
-            beat_t entries[Depth];
-            frame_lookup_table<Depth> fsnTable;
-
-            position_t beatsThisFrame = 0;
 
             // Lookup result of a NACK, applied in the next call
             frame_entry_t<PosWidth> nackEntry;
             bool nackPending = false;
 
-            /* Return whether the ring buffer has enough space for an entire max size frame. Keeps at least one
-            beat free, so that front == tail always means empty and never full. */
-            bool hasSpaceForFrame() {
-                #pragma HLS inline
-                // The difference of two ap_uint is a wider signed value; truncating it to position_t
-                // makes it wrap around the ring
-                position_t used = front - tail;
-                return Depth - used > constants::MAX_BEATS_PER_FRAME;
-            }
+            // Points to current read position (equal to or behind reservedHeaderSlot)
+            position_t head = 0;
 
-            /* Insert a beat. On last beat make an entry into frame lookup table and increment internal FSN counter.
-            Does _NOT_ check for space. The caller needs to check using hasSpaceForFrame. This can be checked in an earlier cycle,
-            and will still be valid next cycle. */
-            void insert(beat_t &beat) {
+            // Points to the last valid beat
+            position_t tail = 0;
+
+            // Only the data is stored. last, keep and strb are derived from payloadChunks of beat 0 when
+            // the frame is read
+            ap_uint<constants::BEAT_WIDTH> entries[Depth];
+            frame_lookup_table<Depth> fsnTable;
+
+
+            /**** WRITING ****/
+            // Beats already received and written for this current frame
+            position_t beatsThisFrame = 0;
+
+            // We first receive every beat after the first, and the first beat (header beat) arrives last.
+            // Here we store which slot the header will be inserted to when it arrives.
+            position_t reservedHeaderSlot = 0;
+
+
+            /**** READING ****/
+            // Beats left to be sent out. Is initialized to 0, and set to the remaining beat count after the first beat was sent out
+            beat_count_t beatsLeft = 0;
+
+            // Chunks in the last beat (last beat may only be partly used/filled). Initialized when reading beat0 of a frame.
+            chunk_index lastBeatChunks = constants::CHUNKS_PER_BEAT;
+
+
+            /* Insert a beat. On beat 0 make an entry into frame lookup table and increment internal FSN counter.
+            Does _NOT_ check for space: run() only calls it if a slot is free. */
+            void insert(const assembled_beat_t &assembled) {
                 #pragma HLS inline
-                entries[front] = beat;
-                front++;
-                if (beat.last) {
-                    fsnTable.insert(frontFSN, frame_entry_t<PosWidth>{front - (beatsThisFrame + 1), beatsThisFrame + 1});
+                if (assembled.isHead) {
+                    // Beat 0 completes the frame. front is reserved for beat 0 of the next frame.
+                    entries[reservedHeaderSlot] = assembled.data;
+                    fsnTable.insert(frontFSN, frame_entry_t<PosWidth>{reservedHeaderSlot, beatsThisFrame + 1});
+                    reservedHeaderSlot = front;
                     beatsThisFrame = 0;
                     frontFSN++;
                 } else {
+                    entries[front] = assembled.data;
                     beatsThisFrame++;
                 }
+                front++;
             }
 
-            void run(hls::stream<beat_t> &fromAssembly, hls::stream<ctrl_message_t> &fromCtrl, hls::stream<beat_t> &toSend) {
+            void run(hls::stream<assembled_beat_t> &fromAssembly, hls::stream<ctrl_message_t> &fromCtrl, hls::stream<beat_t> &toSend) {
                 #pragma HLS inline
                 #pragma HLS bind_storage variable=entries type=ram_s2p impl=bram
                 #pragma HLS dependence variable=fsnTable.entries inter false
-                beat_t currentBeat;
+                assembled_beat_t currentAssembledBeat;
                 ctrl_message_t currentCtrl;
 
+                // A slot is free if fewer than Depth - 1 slots are used. One slot always stays free, so
+                // front never reaches tail.
+                // Computed before processACK(), so it uses the tail register of the previous call and not the
+                // fsnTable read of processACK().
+                const bool hasSpace = position_t(front - tail) < Depth - 1;
+
                 // Apply the NACK looked up in the previous call, so that the address of entries[head]
-                // comes from a register and not from the lookup table read
-                if (nackPending) {
+                // comes from a register and not from the lookup table read.
+                // Waits until the frame at head is written to toSend completely: a frame cut off without
+                // last would merge with the replayed frame on the link.
+                if (nackPending && beatsLeft == 0) {
                     head = nackEntry.pos;
                     nackPending = false;
                 }
 
                 // Handle control streams
                 if (fromCtrl.read_nb(currentCtrl)) {
+                    // ACK and NACK both need the entry of currentCtrl.fsn. One read for both keeps
+                    // fsnTable.entries at one read per call.
+                    const frame_entry_t<PosWidth> entry = fsnTable.getEntry(currentCtrl.fsn);
                     if (currentCtrl.type == message_type::ACK) {
-                        processACK(currentCtrl.fsn);
+                        processACK(currentCtrl.fsn, entry);
                     } else if (currentCtrl.type == message_type::NACK) {
-                        processNACK(currentCtrl.fsn);
+                        processNACK(currentCtrl.fsn, entry);
                     }
                 }
 
@@ -97,44 +126,88 @@ namespace lsp {
                 tryReadInto(toSend);
 
                 // Handle insertion
-                if (fromAssembly.read_nb(currentBeat)) {
-                    insert(currentBeat);
+                if (hasSpace && fromAssembly.read_nb(currentAssembledBeat)) {
+                    insert(currentAssembledBeat);
                 }
             }
 
-            /* Try to read a beat from the head pointer, advancing it. If the head is already
-            at the front, this does nothing. */
+            /* keep with the first `chunks` chunks of a beat valid. */
+            static keep_t tkeepFromChunkCount(const chunk_index &chunks) {
+                #pragma HLS inline
+                keep_t keep = 0;
+                for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
+                    #pragma HLS unroll
+                    // Assigned in every iteration: a conditional assignment becomes a select on all of keep,
+                    // and the selects of the iterations form a chain
+                    keep.range((i + 1) * constants::CHUNK_SIZE_BYTES - 1, i * constants::CHUNK_SIZE_BYTES) =
+                        i < chunks ? ap_uint<constants::CHUNK_SIZE_BYTES>(-1) : ap_uint<constants::CHUNK_SIZE_BYTES>(0);
+                }
+                return keep;
+            }
+
+            /* Try to read a beat from the head pointer, advancing it. Only complete frames are read, so if
+            the head is at reservedHeaderSlot, this does nothing. */
             void tryReadInto(hls::stream<beat_t> &out) {
-                if (head != front) {
-                    if(out.write_nb(entries[head])) {
-                        head++;
+                #pragma HLS inline
+                if (head == reservedHeaderSlot) {
+                    return;
+                }
+                const ap_uint<constants::BEAT_WIDTH> data = entries[head];
+                const bool isHead = beatsLeft == 0;
+
+                // Beat 0: its payloadChunks gives the length of the frame
+                const messages::header_t header = messages::header_t::unpack(
+                    data.range(HeaderOffset + messages::header_t::WIDTH - 1, HeaderOffset)
+                );
+                const ap_uint<clog2(HeaderChunks + constants::MAX_PAYLOAD_CHUNKS)> lastChunkIndex =
+                    HeaderChunks + header.payloadChunks - 1;
+
+                beat_t beat;
+                beat.data = data;
+                const bool singleBeat = header.payloadChunks <= constants::CHUNKS_PER_BEAT - HeaderChunks;
+
+                // Last beat either if the frame only has one beat, or if this beat was the last one to be read
+                beat.last = (isHead && singleBeat) || beatsLeft == 1;
+
+                // Calculate keep and strobe. User is set by the CMAC
+                beat.keep = (!isHead && beatsLeft == 1) ? tkeepFromChunkCount(lastBeatChunks) : ~keep_t(0);
+                beat.strb = beat.keep;
+                beat.user = 0;
+                if (out.write_nb(beat)) {
+                    head++;
+                    if (isHead) {
+                        // Beats of the frame behind beat 0, and chunks in its last beat
+                        beatsLeft = lastChunkIndex / constants::CHUNKS_PER_BEAT;
+                        lastBeatChunks = lastChunkIndex % constants::CHUNKS_PER_BEAT + 1;
+                    } else {
+                        beatsLeft--;
                     }
                 }
             }
 
             /* Process a NACK with the supplied FSN. Look up the position of the frame in the ring buffer;
             the next call moves the head pointer back to it. */
-            void processNACK(const fsn_t &expectedFSN) {
+            void processNACK(const fsn_t &expectedFSN, const frame_entry_t<PosWidth> &entry) {
                 #pragma HLS inline
                 // Every frame is acked, so there is nothing to replay. The lookup table has no entry for
                 // frontFSN yet and would return the one of frontFSN - Depth.
                 if (expectedFSN != frontFSN) {
-                    nackEntry = fsnTable.getEntry(expectedFSN);
+                    nackEntry = entry;
                     nackPending = true;
                 }
             }
 
             /* Process an ACK with the supplied FSN. Moves forward the tail pointer and drops the entries
             up until the supplied FSN from the frame lookup table. */
-            void processACK(const fsn_t &expectedFSN) {
+            void processACK(const fsn_t &expectedFSN, const frame_entry_t<PosWidth> &entry) {
                 #pragma HLS inline
                 fsnTable.dropUntil(expectedFSN);
                 if (expectedFSN == frontFSN) {
                     // Every frame is acked and the lookup table has no entry for frontFSN yet: the ring is
                     // empty up to the start of the frame currently being inserted
-                    tail = front - beatsThisFrame;
+                    tail = reservedHeaderSlot;
                 } else {
-                    tail = fsnTable.getEntry(expectedFSN).pos;
+                    tail = entry.pos;
                 }
             }
 
@@ -142,14 +215,14 @@ namespace lsp {
 
         /* hls::task needs a free function. Every connection gets its own instantiation through Conn,
         and with it its own buffer. */
-        template<int Conn, int Depth>
+        template<int Conn, int Depth, utils::ethertype_or_tag Tag>
         void frameBuffer(
-            hls::stream<beat_t> &fromAssembly,
+            hls::stream<assembled_beat_t> &fromAssembly,
             hls::stream<ctrl_message_t> &fromCtrl,
             hls::stream<beat_t> &toSend
         ) {
             #pragma HLS pipeline II=1
-            static frame_buffer_t<Depth> buffer;
+            static frame_buffer_t<Depth, Tag> buffer;
             buffer.run(fromAssembly, fromCtrl, toSend);
         }
     }
