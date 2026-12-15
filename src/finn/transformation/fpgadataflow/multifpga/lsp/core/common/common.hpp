@@ -387,7 +387,7 @@ namespace lsp {
             /** Unpack a credit record from its packed representation. Inverse of `pack()`. */
             static credit_record_t unpack(const ap_uint<WIDTH>& bits) {
                 credit_record_t record;
-                // TODO
+                helpers::unpackFrom<WIDTH, 0>(bits, record.stream, record.limit, record._reserved);
                 return record;
             }
         };
