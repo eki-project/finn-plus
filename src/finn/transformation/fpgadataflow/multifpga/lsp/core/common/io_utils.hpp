@@ -1,5 +1,3 @@
-// IO of a node at the CMAC, shared by sender and receiver: dispatches each frame from the CMAC by its
-// source MAC address to the streams of that peer, and forwards whole frames round robin to the CMAC.
 #ifndef LSP_COMMON_IO_UTILS_HPP
 #define LSP_COMMON_IO_UTILS_HPP
 
@@ -34,6 +32,38 @@ namespace lsp {
                 }
             }
         };
+
+        /** Pass on each frame from the CMAC only once it is complete, with its FCS verdict in `user` on
+        every beat. The CMAC sets `user` only on the last beat of a frame with a bad FCS, so a parser
+        that sees the frame without the gate learns about a bad frame too late. */
+        inline void fcsGate(hls::stream<beat_t>& incoming, hls::stream<beat_t>& outgoing) {
+            #pragma HLS pipeline II=1
+            // +2: a read and a write in the same call must never make the write block
+            static hls::stream<beat_t, constants::MAX_BEATS_PER_FRAME + 2> beats;
+            // One verdict per buffered frame; at most one frame per beat
+            static hls::stream<ap_uint<1>, constants::MAX_BEATS_PER_FRAME + 2> verdicts;
+            static bool draining = false;
+            static ap_uint<1> badFCS = 0;
+
+            // Start sending a frame once its verdict is known; all its beats are buffered by then
+            if (!draining) {
+                draining = verdicts.read_nb(badFCS);
+            }
+            if (draining) {
+                beat_t out = beats.read();
+                out.user = badFCS;
+                outgoing.write(out);
+                draining = !out.last;
+            }
+
+            beat_t in;
+            if (incoming.read_nb(in)) {
+                beats.write(in);
+                if (in.last) {
+                    verdicts.write(in.user);
+                }
+            }
+        }
 
         enum class manager_rx_state : unsigned char {
             EXPECT_FRAME_START,
@@ -102,7 +132,9 @@ namespace lsp {
         /* IO handling at the CMAC, one per node:
         - Buffers an entire frame from CMAC
         - Sends data out to CMAC, once a whole frame is complete to not leave gaps
-        - INCOMING frames are dispatched to streams by their MAC address
+        - INCOMING frames pass the fcsGate, so every beat carries the frame's FCS verdict in user,
+          and are then dispatched to streams by their MAC address. Bad frames are dispatched as well,
+          so that the parsers can answer or drop them
         - OUTGOING frames are selected rotating/round-robin-wise. Only sends full frames.
         Peers (a mac_index_lookup_t) gives the dispatched stream of each peer address, and Sources the
         number of streams whose frames go to the CMAC. */
@@ -115,26 +147,28 @@ namespace lsp {
         ) {
             #pragma HLS dataflow
             hls_thread_local hls::stream<beat_t, CMAC_BEAT_BUFFER> ingress("ingress");
+            hls_thread_local hls::stream<beat_t> gated("gated");
             hls_thread_local hls::stream<beat_t, CMAC_BEAT_BUFFER> egress("egress");
             hls_thread_local hls::stream<bool, CMAC_BEAT_BUFFER> egressFrames("egressFrames");
 
-            // fromCMAC -> cmacIngress -> ingress, and egress -> cmacEgress -> toCMAC
+            // fromCMAC -> cmacIngress -> ingress -> fcsGate -> gated, and egress -> cmacEgress -> toCMAC
             hls_thread_local hls::task ingressTask(cmacIngress, fromCMAC, ingress);
+            hls_thread_local hls::task gateTask(fcsGate, ingress, gated);
             hls_thread_local hls::task egressTask(cmacEgress, egress, egressFrames, toCMAC);
 
             // The C simulation model of hls::task passes a stream array as a pointer, which does not
             // convert back to the array reference of dispatchByMAC and rotatingFrameForwarder, so in C
             // simulation these tasks get a lambda instead.
 #ifdef __SYNTHESIS__
-            // ingress -> dispatchByMAC -> dispatchedStreams
-            hls_thread_local hls::task dispatchTask(dispatchByMAC<Peers>, ingress, dispatchedStreams);
+            // gated -> dispatchByMAC -> dispatchedStreams
+            hls_thread_local hls::task dispatchTask(dispatchByMAC<Peers>, gated, dispatchedStreams);
             // sourceStreams -> rotatingFrameForwarder -> egress, egressFrames
             hls_thread_local hls::task forwardTask(
                 rotatingFrameForwarder<Sources>, egress, egressFrames, sourceStreams
             );
 #else
             hls_thread_local hls::task dispatchTask(
-                [&in = ingress, &out = dispatchedStreams]() { dispatchByMAC<Peers>(in, out); }
+                [&in = gated, &out = dispatchedStreams]() { dispatchByMAC<Peers>(in, out); }
             );
             hls_thread_local hls::task forwardTask(
                 [&out = egress, &frames = egressFrames, &in = sourceStreams]() {

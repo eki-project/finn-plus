@@ -11,40 +11,6 @@ namespace lsp {
         using namespace utils;
 
 
-        /** Reads an incoming frame until the frame is complete. Sets the beat.user value to the value
-        of the last one of the incoming frame (effectively moving the frame-is-malformed message to the
-        beginning of the frame instead of to the end). */
-        template <size_t ConnId>
-        void frameGate(hls::stream<beat_t>& incoming, hls::stream<beat_t>& outgoing) {
-        #pragma HLS pipeline II=1
-            // +2: a read and a write in the same call must never make the write block
-            static hls::stream<beat_t, constants::MAX_BEATS_PER_FRAME + 2> beats;
-            // One verdict per buffered frame; at most one frame per beat
-            static hls::stream<ap_uint<1>, constants::MAX_BEATS_PER_FRAME + 2> verdicts;
-            static bool draining = false;
-            static ap_uint<1> badFCS = 0;
-
-            // Start sending a frame once its verdict is known; all its beats are buffered by then
-            if (!draining) {
-                draining = verdicts.read_nb(badFCS);
-            }
-            if (draining) {
-                beat_t out = beats.read();
-                out.user = badFCS;
-                outgoing.write(out);
-                draining = !out.last;
-            }
-
-            beat_t in;
-            if (incoming.read_nb(in)) {
-                beats.write(in);
-                if (in.last) {
-                    verdicts.write(in.user);
-                }
-            }
-        }
-
-
 
         /** CTRL status of one connection with Streams streams, sent by its parseBeat to the
         controller_tx whenever a CTRL frame becomes due. The controller_tx reads it non-blocking and

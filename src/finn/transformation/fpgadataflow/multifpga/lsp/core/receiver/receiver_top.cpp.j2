@@ -67,12 +67,9 @@ void receiver_top(
     // Cycles after which a NACK is repeated while its gap stays open
     constexpr unsigned int NACK_REPEAT_INTERVAL = {{ nack_repeat_interval }};
 
-    // Streams between cmacIOManager and the frame gates
+    // Streams between cmacIOManager and parseBeat: whole frames only, with the FCS verdict in user
+    // on every beat
     hls_thread_local hls::stream<beat_t> peerStreams[CONNECTIONS];
-
-    // Streams between the frame gates and parseBeat: whole frames only, with the FCS verdict in
-    // user on every beat
-    hls_thread_local hls::stream<beat_t> gatedStreams[CONNECTIONS];
 
     // Streams between each connection's parseBeat and its controller TX
 {%- for conn in connections %}
@@ -88,10 +85,9 @@ void receiver_top(
 {% for conn in connections %}
 {%- set c = loop.index0 %}
     // Connection {{ c }}, peer {{ conn.mac }}
-    hls_thread_local hls::task frameGate{{ c }}Task(frameGate<{{ c }}>, peerStreams[{{ c }}], gatedStreams[{{ c }}]);
     hls_thread_local hls::task parseBeat{{ c }}Task(
         connection{{ c }}ParseBeat,
-        gatedStreams[{{ c }}],
+        peerStreams[{{ c }}],
         ctrl{{ c }}
         {%- for stream in conn.streams %},
         c{{ c }}_s{{ loop.index0 }}

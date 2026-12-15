@@ -154,10 +154,13 @@ namespace lsp {
             // Parse every chunk in parallel as a credit record
             chunked = credit_chunked_beat_t::decode<Tag>(decoded, chunksLeft);
 
-            // Read and decode the newest beat. Without a beat, decoded is invalid and keeps the header
+            // Read and decode the newest beat. Without a beat, decoded is invalid and keeps the header.
+            // The fcsGate sets user on every beat of a frame with a bad FCS, so the whole frame is
+            // dropped from its first beat on
             beat_t beat;
             const bool beatRead = fromCMAC.read_nb(beat);
-            decoded = decoded_beat_t::decode<Tag>(beat, beatRead, state == parse_state::INITIAL_BEAT, decoded.header);
+            const bool goodBeat = beatRead && !beat.user;
+            decoded = decoded_beat_t::decode<Tag>(beat, goodBeat, state == parse_state::INITIAL_BEAT, decoded.header);
 
             // The next beat starts a frame if this one ended it
             if (beatRead) {
