@@ -54,6 +54,10 @@ namespace lsp {
             using stream_index = ap_uint<clog2(1 + Streams)>;
             using chunk_index = ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)>;
             using wordchunk_index = ap_uint<clog2(1 + MaxChunkWidth)>;
+            // Chunks of a segment, its header plus payload: up to 1 + MaxChunkWidth
+            using segment_chunks_t = ap_uint<clog2(2 + MaxChunkWidth)>;
+            // currentChunk + segment chunks: up to CHUNKS_PER_BEAT + 1 + MaxChunkWidth
+            using word_end_t = ap_uint<clog2(constants::CHUNKS_PER_BEAT + 2 + MaxChunkWidth)>;
             using chunk_t = ap_uint<constants::CHUNK_SIZE_BITS>;
             using valid_bytes_t = decltype(messages::max_size_segment_t::validBytesLastChunk);
 
@@ -62,6 +66,9 @@ namespace lsp {
                 chunked_word_t<MaxChunkWidth, constants::CHUNK_SIZE_BITS> word;
                 stream_index index;             // Stream the word came from
                 wordchunk_index widthChunks;    // Payload chunks, 0 for a BLOCKED report
+                // widthChunks + 1, the chunks of the word's segment with its header. Stored, so that
+                // placeWord() does not wait for that addition
+                segment_chunks_t segmentChunks;
                 valid_bytes_t lastChunkBytes;   // Valid bytes in the last payload chunk
             };
 
@@ -86,6 +93,9 @@ namespace lsp {
             // computed as current.widthChunks - chunkInWord, so that placeWord() does not wait for that
             // subtraction
             wordchunk_index remainingChunks = 0;
+            // remainingChunks + 1, the chunks of the next segment of current with its header. Stored for
+            // the same reason as remainingChunks
+            segment_chunks_t remainingSegmentChunks = 0;
             // Set once current is placed completely: placeWord() then takes next as the new current
             bool needWord = true;
 
@@ -117,6 +127,7 @@ namespace lsp {
                 next.index = index;
                 next.word = readStreamAt<decltype(next.word)>(index, inStreams...);
                 next.widthChunks = next.word.blocked ? 0 : getParameterPackValue<constants::chunksPerWord(Ws)...>(index);
+                next.segmentChunks = next.word.blocked ? 1 : getParameterPackValue<(constants::chunksPerWord(Ws) + 1)...>(index);
                 next.lastChunkBytes = getParameterPackValue<constants::validBytesLastChunk(Ws)...>(index);
                 nextValid = true;
             }
@@ -132,24 +143,34 @@ namespace lsp {
                     const bool flush = linkSoonFree && currentChunk != beatStart;
                     return place_result_t{!flush, flush};
                 }
-                const wordchunk_index remainingInWord = needWord ? next.widthChunks : remainingChunks;
+                // True if this call places next as the new current. Kept, since the block below clears
+                // needWord
+                const bool takesNext = needWord;
+                const wordchunk_index remainingInWord = takesNext ? next.widthChunks : remainingChunks;
                 if (needWord) {
                     current = next;
                     needWord = false;
                     nextValid = false; // prefetchWord() refills next in the same call
                 }
 
-                // Size and end of this word's segment in the open beat
-                const chunk_index free = constants::CHUNKS_PER_BEAT - currentChunk;
+                // Chunk behind the segment if the rest of the word fits into the open beat. fitsInBeat,
+                // beatDone, needsFiller and the loop below all compare against wordEnd, so they wait for
+                // one addition only. Both candidates are added in parallel, and takesNext selects one
+                // afterwards, so the select of remainingInWord is not in front of the addition
+                const word_end_t wordEndOfNext = currentChunk + next.segmentChunks;
+                const word_end_t wordEndOfCurrent = currentChunk + remainingSegmentChunks;
+                const word_end_t wordEnd = takesNext ? wordEndOfNext : wordEndOfCurrent;
                 // The rest of the word fits behind its segment header
-                const bool fitsInBeat = remainingInWord + 1 <= free;
+                const bool fitsInBeat = wordEnd <= constants::CHUNKS_PER_BEAT;
                 // The beat is done if at most one chunk is left behind the segment
-                const bool beatDone = remainingInWord + 2 >= free;
+                const bool beatDone = wordEnd >= constants::CHUNKS_PER_BEAT - 1;
                 // A single chunk left behind the segment gets a filler: a segment needs at least two
                 // chunks, its header and one payload chunk
-                const bool needsFiller = remainingInWord + 2 == free;
-                const chunk_index segmentPayload = fitsInBeat ? chunk_index(remainingInWord) : chunk_index(free - 1);
-                const chunk_index endChunk = currentChunk + 1 + segmentPayload;
+                const bool needsFiller = wordEnd == constants::CHUNKS_PER_BEAT - 1;
+                // Computed from currentChunk alone, in parallel with wordEnd
+                const chunk_index payloadToBeatEnd = constants::CHUNKS_PER_BEAT - 1 - currentChunk;
+                const chunk_index segmentPayload = fitsInBeat ? chunk_index(remainingInWord) : payloadToBeatEnd;
+                const chunk_index endChunk = fitsInBeat ? chunk_index(wordEnd) : chunk_index(constants::CHUNKS_PER_BEAT);
 
                 // Only the segment that ends the word has a partial last chunk; a BLOCKED report has no
                 // payload and writes 0.
@@ -158,11 +179,14 @@ namespace lsp {
                     : (fitsInBeat ? current.lastChunkBytes : valid_bytes_t(constants::CHUNK_SIZE_BYTES));
                 const chunk_t header = messages::segmentHeader(current.index, segmentPayload, validBytes);
 
+                // The payload goes into the chunks i with currentChunk < i < endChunk. The loop checks
+                // i < endChunk without endChunk: if the word does not fit, the segment fills the beat,
+                // so every i is below endChunk, and otherwise endChunk is wordEnd
                 for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
                     #pragma HLS unroll
                     if (i == currentChunk) {
                         beatChunks[i] = header;
-                    } else if (i > currentChunk && i < endChunk) {
+                    } else if (i > currentChunk && (!fitsInBeat || i < wordEnd)) {
                         beatChunks[i] = current.word.chunk(chunkInWord + i - currentChunk - 1);
                     }
                 }
@@ -180,6 +204,7 @@ namespace lsp {
                 } else {
                     chunkInWord += segmentPayload;
                     remainingChunks = remainingInWord - segmentPayload;
+                    remainingSegmentChunks = remainingInWord + 1 - segmentPayload;
                 }
                 return place_result_t{false, beatDone};
             }

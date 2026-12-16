@@ -100,7 +100,7 @@ namespace lsp {
 
         /* Parse Stage 3: Send credit updates. Since we only update a stream once per beat, there is no double write on one FIFO. */
         template<ethertype_or_tag Tag, size_t Streams>
-        void sendCreditUpdates(const credit_chunked_beat_t &chunked,hls::stream<credit_t> (&newCreditLimit)[Streams]) {
+        void sendCreditUpdates(const credit_chunked_beat_t &chunked, hls::stream<credit_t> newCreditLimit[Streams]) {
             #pragma HLS inline
             for (int s = 0; s < Streams; s++) {
                 bool found = false;
@@ -132,11 +132,12 @@ namespace lsp {
 
         /* Parse a new beat every cycle, send out credit messages and control updates. The stages run
         in reverse order, so each stage works on the result of the previous call. Connection only
-        gives every connection its own static state. */
+        gives every connection its own static state. newCreditLimit is an array parameter, not an
+        array reference: the C simulation model of hls::task passes a stream array as a pointer. */
         template<int Connection, ethertype_or_tag Tag, size_t Streams>
         void parseBeat(
             hls::stream<beat_t> &fromCMAC,
-            hls::stream<credit_t> (&newCreditLimit)[Streams],
+            hls::stream<credit_t> newCreditLimit[Streams],
             hls::stream<ctrl_message_t> &ctrlOut
         ) {
             #pragma HLS pipeline II=1
@@ -149,7 +150,7 @@ namespace lsp {
             sendControlUpdate(decoded, ctrlOut);
 
             // Send new credit updates to all streams
-            sendCreditUpdates<Tag>(chunked, newCreditLimit);
+            sendCreditUpdates<Tag, Streams>(chunked, newCreditLimit);
 
             // Parse every chunk in parallel as a credit record
             chunked = credit_chunked_beat_t::decode<Tag>(decoded, chunksLeft);

@@ -38,11 +38,24 @@ namespace lsp {
             ap_uint<clog2(constants::CHUNKS_PER_BEAT + 1)> index;
         };
 
-        /* Get the value of the index-th parameter pack element. */
+        /** Implementation of getParameterPackValue: one compare per element, only the matching one
+        selects its value. */
+        template<int... Ws, size_t... Is>
+        int _getParameterPackValue(size_t index, std::index_sequence<Is...>) {
+            #pragma HLS inline
+            int value = 0;
+            int expanded[] = {0, (index == Is ? (value = Ws, 0) : 0)...};
+            (void) expanded;
+            return value;
+        }
+
+        /** Get the value of the index-th parameter pack element, or 0 if no element has that index.
+        In hardware a multiplexer, not an array: HLS implements an array read at a runtime index as a
+        ROM, whose read latency delays every register written from the result by one cycle. */
         template<int... Ws>
-        constexpr int getParameterPackValue(size_t index) {
-            constexpr int values[] = {0, Ws...};
-            return values[index + 1];
+        int getParameterPackValue(size_t index) {
+            #pragma HLS inline
+            return _getParameterPackValue<Ws...>(index, std::make_index_sequence<sizeof...(Ws)>{});
         }
 
 
