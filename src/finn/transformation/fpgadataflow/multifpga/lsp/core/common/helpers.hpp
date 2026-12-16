@@ -245,6 +245,11 @@ namespace lsp {
             static constexpr int INDEX_WIDTH = clog2(N + 1);
             ap_uint<INDEX_WIDTH> index = 0;
 
+          public:
+            using index_t = ap_uint<INDEX_WIDTH>;
+
+          private:
+
             ap_uint<INDEX_WIDTH> _select(ap_uint<N> valids) {
                 // Return faulty value if no index is valid
                 if (valids == 0) {
@@ -300,6 +305,47 @@ namespace lsp {
             }
 
         };
+
+        /** Selector over no streams, e.g. for a top without receiver or without sender connections.
+        select() always returns 0, the value N for "no stream selected". */
+        template<>
+        struct round_robin_selector_t<0> {
+            using index_t = ap_uint<1>;
+
+            template<typename... Es>
+            index_t select(hls::stream<Es>&... streams) {
+                #pragma HLS inline
+                static_assert(sizeof...(Es) == 0, "A selector over no streams takes no streams");
+                return 0;
+            }
+
+            void advancePast(index_t) {}
+        };
+
+        /** Implementation of writeStreamAt: one write per stream, only the matching one enabled. */
+        template<typename T, typename... Ts, size_t... Is>
+        void _writeStreamAt(unsigned index, const T& value, std::index_sequence<Is...>, hls::stream<Ts>&... streams) {
+            #pragma HLS inline
+            // Same expansion as in _readStreamAt
+            int expanded[] = {0, (index == Is ? ((void) streams.write(value), 0) : 0)...};
+            (void) expanded;
+        }
+
+        /** Write `value` to the stream at runtime position `index`. If no stream has that index (e.g.
+        index == sizeof...(streams)), nothing is written. Blocking. */
+        template<typename T, typename... Ts>
+        void writeStreamAt(unsigned index, const T& value, hls::stream<Ts>&... streams) {
+            #pragma HLS inline
+            _writeStreamAt(index, value, std::make_index_sequence<sizeof...(Ts)>{}, streams...);
+        }
+
+        /** Write `value` to every stream. Blocking. */
+        template<typename T, typename... Ts>
+        void writeAll(const T& value, hls::stream<Ts>&... streams) {
+            #pragma HLS inline
+            int expanded[] = {0, ((void) streams.write(value), 0)...};
+            (void) expanded;
+        }
 
         template <int W>
         ap_uint<clog2(W + 1)> popcount(const ap_uint<W>& x) {
@@ -519,6 +565,25 @@ namespace lsp {
                 }
             }
             return mac;
+        }
+    };
+
+    /** No peers, e.g. for a top without receiver or without sender connections: every MAC address is
+    unknown. */
+    template<>
+    struct mac_index_lookup_t<> {
+        static constexpr size_t N = 0;
+        using index_t = ap_uint<1>;
+        static constexpr size_t INVALID_INDEX = 0;
+
+        static index_t getIndexFromMAC(const MAC&) {
+            #pragma HLS inline
+            return INVALID_INDEX;
+        }
+
+        static bool isKnownMAC(const MAC&) {
+            #pragma HLS inline
+            return false;
         }
     };
 }

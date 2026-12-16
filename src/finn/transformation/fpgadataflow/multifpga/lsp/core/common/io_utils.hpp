@@ -2,37 +2,11 @@
 #define LSP_COMMON_IO_UTILS_HPP
 
 #include <hls_stream.h>
-#include <hls_task.h>
 #include "common.hpp"
 #include "helpers.hpp"
 
 namespace lsp {
     namespace utils {
-        // Effectively a dict that maps the MAC addresses of the peers (Peers, an mac_index_lookup_t) to AXI
-        // Streams. These streams are connected to the connecting kernels which read the beats.
-        // Frames are forwarded unchanged; the connection parses the L2 header itself.
-        template<typename Peers>
-        struct mac_dispatcher {
-            // Stream array used to forward data, indexed by connection index
-            hls::stream<beat_t> (&streams)[Peers::N];
-
-            // Construct with the given array
-            explicit mac_dispatcher(hls::stream<beat_t> (&s)[Peers::N]) : streams(s) {}
-
-            /** Forward the given data to the stream of the peer with the given MAC address. If the
-            address is unknown, nothing is done. */
-            void forwardData(const MAC& sourceMAC, const beat_t& data) {
-                // An unknown MAC yields Peers::INVALID_INDEX, which matches no stream
-                const typename Peers::index_t idx = Peers::getIndexFromMAC(sourceMAC);
-                for (size_t i = 0; i < Peers::N; ++i) {
-                    #pragma HLS unroll
-                    if (i == idx) {
-                        streams[i].write(data);
-                    }
-                }
-            }
-        };
-
         /** Pass on each frame from the CMAC only once it is complete, with its FCS verdict in `user` on
         every beat. The CMAC sets `user` only on the last beat of a frame with a bad FCS, so a parser
         that sees the frame without the gate learns about a bad frame too late. */
@@ -65,118 +39,132 @@ namespace lsp {
             }
         }
 
-        enum class manager_rx_state : unsigned char {
-            EXPECT_FRAME_START,
-            EXPECT_BEAT
+        /** Decides for each incoming frame from the fcsGate which connection receives it: first the
+        role by frameType, then the connection of that role by source MAC address.
+        - A receiver connection accepts DATA and PROBE frames (ReceiverPeers).
+        - A sender connection accepts CREDIT_ACK and NACK frames (SenderPeers).
+        - Any other frame, or a frame from an unknown MAC, goes to no connection.
+        CMAC -> peer_dispatcher_t -> Receiver/Sender (indexed by MAC)
+        route() only decides: it sets `receiver` and `sender`, and the caller writes the
+        beat to the stream with that index.
+        INVALID_INDEX means "none of this role". Call route() once per beat; it decides on beat 0, and
+        the later beats of the frame keep that decision. */
+        template<ethertype_or_tag Tag, typename ReceiverPeers, typename SenderPeers>
+        struct peer_dispatcher_t {
+            static constexpr int HeaderOffset = getOffsetFromEthertype(Tag);
+
+            // The next beat is beat 0 of a frame
+            bool frameStart = true;
+            typename ReceiverPeers::index_t receiver = ReceiverPeers::INVALID_INDEX;
+            typename SenderPeers::index_t sender = SenderPeers::INVALID_INDEX;
+
+            void route(const beat_t& beat) {
+                #pragma HLS inline
+                // Beat 0 of a frame: read the source MAC address (bytes 6-11) and frameType. Later beats
+                // of the frame skip this block, so receiver and sender keep their values from beat 0
+                if (frameStart) {
+                    const MAC source = helpers::swapBytes<48>(beat.data, 95, 48);
+                    const auto frameType = messages::header_t::unpack(
+                        beat.data.range(HeaderOffset + messages::header_t::WIDTH - 1, HeaderOffset)
+                    ).frameType;
+                    const bool badFCS = beat.user;
+                    const bool toReceiver =
+                        badFCS || frameType == constants::FRAME_DATA || frameType == constants::FRAME_PROBE;
+                    const bool toSender =
+                        !badFCS && (frameType == constants::FRAME_CREDIT_ACK || frameType == constants::FRAME_NACK);
+                    receiver = toReceiver
+                        ? ReceiverPeers::getIndexFromMAC(source)
+                        : typename ReceiverPeers::index_t(ReceiverPeers::INVALID_INDEX);
+                    sender = toSender
+                        ? SenderPeers::getIndexFromMAC(source)
+                        : typename SenderPeers::index_t(SenderPeers::INVALID_INDEX);
+                }
+                frameStart = beat.last;
+            }
         };
 
-        /** Forward one beat from ingress to the stream of the peer that sent its frame. The peer is
-        taken from the source MAC address in beat 0 and kept until the frame's last beat. */
-        template<typename Peers>
-        void dispatchByMAC(
-            hls::stream<beat_t>& ingress,
-            hls::stream<beat_t> (&peerStreams)[Peers::N]
-        ) {
-            // State kept across iterations
-            static manager_rx_state state = manager_rx_state::EXPECT_FRAME_START;
-            static MAC sourceMAC;
-
-            // Create the dispatcher
-            mac_dispatcher<Peers> dispatcher(peerStreams);
-
-            // Get the MAC and dispatch until a new frame arrives
-            beat_t data = ingress.read();
-            if (state == manager_rx_state::EXPECT_FRAME_START) {
-                // Read the source MAC so that we can dispatch to the correct kernel (bytes 6-11)
-                sourceMAC = helpers::swapBytes<48>(data.data, 95, 48);
-            }
-            dispatcher.forwardData(sourceMAC, data);
-            if (data.last) {
-                state = manager_rx_state::EXPECT_FRAME_START;
-            } else {
-                state = manager_rx_state::EXPECT_BEAT;
-            }
-        }
-
-
-        /** Forward from the source stream to the egress until tlast==1 was seen.  */
-        inline void forwardUntilLastBeat(hls::stream<beat_t>& target, hls::stream<beat_t>& source) {
+        /** Copy one frame from the stream of sources at runtime position `index` into egress, up to and
+        including the beat with last set. Blocking: the copy waits for beats that have not arrived. */
+        template<typename... Ts>
+        void forwardFrameAt(unsigned index, hls::stream<beat_t>& egress, hls::stream<Ts>&... sources) {
             beat_t beat;
             do {
-                beat = source.read();
-                target.write(beat);
+                #pragma HLS pipeline II=1
+                beat = helpers::readStreamAt<beat_t>(index, sources...);
+                egress.write(beat);
             } while (!beat.last);
         }
 
-        /** In round-robin fashion select a stream, read beats from it until tlast was seen. Only forwards
-        whole frames. If no stream has data, this does nothing. */
-        template<size_t N>
-        void rotatingFrameForwarder(
-            hls::stream<beat_t>& out,
-            hls::stream<bool, CMAC_BEAT_BUFFER>& frameComplete,
-            hls::stream<beat_t> (&sourceStreams)[N]
-        ) {
-            // Selector to decide which control stream may write
-            static helpers::round_robin_selector_t<N> selector;
+        /** Copies the outgoing frames of all connections of a CMAC port into egress, at most one whole
+        frame per call, and writes one token to egressFrames per copied frame.
+        Receivers/Senders -> frame_merger_t -> CMAC
+        - ctrlSources: CREDIT_ACK and NACK frames, one stream per receiver connection.
+        - frameSources: DATA frames, one stream per sender connection.
+        - CREDIT_ACK and NACK frames go first: if a stream of ctrlSources holds a beat, no DATA frame
+          is copied in that call.
+        - Within each list, the streams take turns round robin.
+        - soonFree (one stream per sender connection): 1 if every stream of ctrlSources and
+          frameSources is empty, else 0. Written only when the value changes.
+        Call the methods in this order in
+        every call: selectCtrl(), selectFrame(), updateSoonFree(), forwardCtrl(), forwardFrame(). */
+        template<size_t CtrlSources, size_t FrameSources>
+        struct frame_merger_t {
+            using ctrl_index_t = typename helpers::round_robin_selector_t<CtrlSources>::index_t;
+            using frame_index_t = typename helpers::round_robin_selector_t<FrameSources>::index_t;
 
-            // Write into egress. select() returns N if no stream holds a frame
-            auto selectedStream = selector.select(sourceStreams);
-            if (selectedStream == N) {
-                return;
+            helpers::round_robin_selector_t<CtrlSources> ctrlSelector;
+            helpers::round_robin_selector_t<FrameSources> frameSelector;
+            // Selected sources of this call. CtrlSources and FrameSources mean that none is selected
+            ctrl_index_t ctrl = CtrlSources;
+            frame_index_t frame = FrameSources;
+            // Last value written to soonFree
+            ap_uint<1> linkFree = 0;
+
+            template<typename... Ts>
+            void selectCtrl(hls::stream<Ts>&... ctrlSources) {
+                #pragma HLS inline
+                ctrl = ctrlSelector.select(ctrlSources...);
             }
-            forwardUntilLastBeat(out, sourceStreams[selectedStream]);
-            frameComplete.write(true);
-            selector.advancePast(selectedStream);
-        }
 
-        /* IO handling at the CMAC, one per node:
-        - Buffers an entire frame from CMAC
-        - Sends data out to CMAC, once a whole frame is complete to not leave gaps
-        - INCOMING frames pass the fcsGate, so every beat carries the frame's FCS verdict in user,
-          and are then dispatched to streams by their MAC address. Bad frames are dispatched as well,
-          so that the parsers can answer or drop them
-        - OUTGOING frames are selected rotating/round-robin-wise. Only sends full frames.
-        Peers (a mac_index_lookup_t) gives the dispatched stream of each peer address, and Sources the
-        number of streams whose frames go to the CMAC. */
-        template<typename Peers, size_t Sources>
-        void cmacIOManager(
-            hls::stream<axis_beat_t> &fromCMAC,
-            hls::stream<axis_beat_t> &toCMAC,
-            hls::stream<beat_t> (&dispatchedStreams)[Peers::N],
-            hls::stream<beat_t> (&sourceStreams)[Sources]
-        ) {
-            #pragma HLS dataflow
-            hls_thread_local hls::stream<beat_t, CMAC_BEAT_BUFFER> ingress("ingress");
-            hls_thread_local hls::stream<beat_t> gated("gated");
-            hls_thread_local hls::stream<beat_t, CMAC_BEAT_BUFFER> egress("egress");
-            hls_thread_local hls::stream<bool, CMAC_BEAT_BUFFER> egressFrames("egressFrames");
+            template<typename... Ts>
+            void selectFrame(hls::stream<Ts>&... frameSources) {
+                #pragma HLS inline
+                frame = frameSelector.select(frameSources...);
+            }
 
-            // fromCMAC -> cmacIngress -> ingress -> fcsGate -> gated, and egress -> cmacEgress -> toCMAC
-            hls_thread_local hls::task ingressTask(cmacIngress, fromCMAC, ingress);
-            hls_thread_local hls::task gateTask(fcsGate, ingress, gated);
-            hls_thread_local hls::task egressTask(cmacEgress, egress, egressFrames, toCMAC);
-
-            // The C simulation model of hls::task passes a stream array as a pointer, which does not
-            // convert back to the array reference of dispatchByMAC and rotatingFrameForwarder, so in C
-            // simulation these tasks get a lambda instead.
-#ifdef __SYNTHESIS__
-            // gated -> dispatchByMAC -> dispatchedStreams
-            hls_thread_local hls::task dispatchTask(dispatchByMAC<Peers>, gated, dispatchedStreams);
-            // sourceStreams -> rotatingFrameForwarder -> egress, egressFrames
-            hls_thread_local hls::task forwardTask(
-                rotatingFrameForwarder<Sources>, egress, egressFrames, sourceStreams
-            );
-#else
-            hls_thread_local hls::task dispatchTask(
-                [&in = gated, &out = dispatchedStreams]() { dispatchByMAC<Peers>(in, out); }
-            );
-            hls_thread_local hls::task forwardTask(
-                [&out = egress, &frames = egressFrames, &in = sourceStreams]() {
-                    rotatingFrameForwarder<Sources>(out, frames, in);
+            template<typename... Ts>
+            void updateSoonFree(hls::stream<Ts>&... soonFree) {
+                #pragma HLS inline
+                const ap_uint<1> isFree = ctrl == CtrlSources && frame == FrameSources;
+                if (isFree != linkFree) {
+                    helpers::writeAll(isFree, soonFree...);
+                    linkFree = isFree;
                 }
-            );
-#endif
-        }
+            }
+
+            template<typename... Ts>
+            void forwardCtrl(hls::stream<beat_t>& egress, hls::stream<bool, CMAC_BEAT_BUFFER>& egressFrames, hls::stream<Ts>&... ctrlSources) {
+                #pragma HLS inline
+                // CtrlSources > 0 removes the copy loop at compile time for a port without CTRL sources
+                if (CtrlSources > 0 && ctrl != CtrlSources) {
+                    forwardFrameAt(ctrl, egress, ctrlSources...);
+                    egressFrames.write(true);
+                    ctrlSelector.advancePast(ctrl);
+                }
+            }
+
+            // Forwards only if no CTRL source was selected in this call
+            template<typename... Ts>
+            void forwardFrame(hls::stream<beat_t>& egress, hls::stream<bool, CMAC_BEAT_BUFFER>& egressFrames, hls::stream<Ts>&... frameSources) {
+                #pragma HLS inline
+                // FrameSources > 0 removes the copy loop at compile time for a port without frame sources
+                if (FrameSources > 0 && ctrl == CtrlSources && frame != FrameSources) {
+                    forwardFrameAt(frame, egress, frameSources...);
+                    egressFrames.write(true);
+                    frameSelector.advancePast(frame);
+                }
+            }
+        };
     }
 }
 #endif  // LSP_COMMON_IO_UTILS_HPP

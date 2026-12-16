@@ -1,0 +1,21 @@
+local_mac: "0xA0"
+nack_repeat_interval: 1000
+blocked_repeat_interval: 1000
+receivers:
+  - mac: "0xA1"
+    streams:
+      - {width: 64, depth: 512}
+      - {width: 32, depth: 256}
+  - mac: "0xA2"
+    streams:
+      - {width: 128, depth: 1024}
+senders:
+  - mac: "0xA1"
+    replay_depth: 256
+    streams:
+      - {width: 64, initial_credit: 512}
+      - {width: 32, initial_credit: 256}
+  - mac: "0xA3"
+    replay_depth: 256
+    streams:
+      - {width: 128, initial_credit: 1024}

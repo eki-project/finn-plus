@@ -40,6 +40,8 @@ namespace lsp {
             // Lookup result of a NACK, applied in the next call
             frame_entry_t<PosWidth> nackEntry;
             bool nackPending = false;
+            position_t replayEnd;
+            bool nackReplayInProgress = false;
 
             // Points to current read position (equal to or behind reservedHeaderSlot)
             position_t head = 0;
@@ -95,19 +97,31 @@ namespace lsp {
                 assembled_beat_t currentAssembledBeat;
                 ctrl_message_t currentCtrl;
 
+                // During a replay from frame N, an ACK for N+1 (in flight before the NACK) moves tail past
+                // head. The replay still reads the slots between head and tail, so the used slots are
+                // counted from whichever of head and tail lies further behind front.
+                const position_t behindHead = front - head;
+                const position_t behindTail = front - tail;
+                const position_t used = behindHead > behindTail ? behindHead : behindTail;
+
                 // A slot is free if fewer than Depth - 1 slots are used. One slot always stays free, so
-                // front never reaches tail.
+                // front never reaches the older of head and tail.
                 // Computed before processACK(), so it uses the tail register of the previous call and not the
                 // fsnTable read of processACK().
-                const bool hasSpace = position_t(front - tail) < Depth - 1;
+                const bool hasSpace = used < Depth - 1;
 
                 // Apply the NACK looked up in the previous call, so that the address of entries[head]
                 // comes from a register and not from the lookup table read.
                 // Waits until the frame at head is written to toSend completely: a frame cut off without
                 // last would merge with the replayed frame on the link.
+                if (nackReplayInProgress && head == replayEnd) {
+                    nackReplayInProgress = false;
+                }
                 if (nackPending && beatsLeft == 0) {
+                    replayEnd = head;
                     head = nackEntry.pos;
                     nackPending = false;
+                    nackReplayInProgress = true;
                 }
 
                 // Handle control streams
@@ -118,6 +132,7 @@ namespace lsp {
                     if (currentCtrl.type == message_type::ACK) {
                         processACK(currentCtrl.fsn, entry);
                     } else if (currentCtrl.type == message_type::NACK) {
+
                         processNACK(currentCtrl.fsn, entry);
                     }
                 }
@@ -167,7 +182,8 @@ namespace lsp {
                 const bool singleBeat = header.payloadChunks <= constants::CHUNKS_PER_BEAT - HeaderChunks;
 
                 // Last beat either if the frame only has one beat, or if this beat was the last one to be read
-                beat.last = (isHead && singleBeat) || beatsLeft == 1;
+                const bool isLast = (isHead && singleBeat) || beatsLeft == 1;
+                beat.last = isLast;
 
                 // Calculate keep and strobe. User is set by the CMAC
                 beat.keep = (!isHead && beatsLeft == 1) ? tkeepFromChunkCount(lastBeatChunks) : ~keep_t(0);
@@ -186,12 +202,14 @@ namespace lsp {
             }
 
             /* Process a NACK with the supplied FSN. Look up the position of the frame in the ring buffer;
-            the next call moves the head pointer back to it. */
+            the next call moves the head pointer back to it. Also advances the tail, since a NACK for a replay
+            from frame N implicitly is also an ACK for N-1 and smaller. */
             void processNACK(const fsn_t &expectedFSN, const frame_entry_t<PosWidth> &entry) {
                 #pragma HLS inline
                 // Every frame is acked, so there is nothing to replay. The lookup table has no entry for
                 // frontFSN yet and would return the one of frontFSN - Depth.
-                if (expectedFSN != frontFSN) {
+                processACK(expectedFSN, entry);
+                if (expectedFSN != frontFSN && !nackReplayInProgress && !nackPending) {
                     nackEntry = entry;
                     nackPending = true;
                 }
