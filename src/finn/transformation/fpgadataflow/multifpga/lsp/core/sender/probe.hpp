@@ -1,0 +1,190 @@
+#ifndef LSP_SENDER_PROBE_HPP
+#define LSP_SENDER_PROBE_HPP
+
+#include "common.hpp"
+#include "constants.hpp"
+#include "frame_closer.hpp"
+#include "helpers.hpp"
+#include "stream_gate.hpp"
+#include <ap_int.h>
+#include <cstdint>
+#include <hls_stream.h>
+
+namespace lsp {
+    namespace sender {
+        using namespace helpers;
+        using namespace utils;
+
+        /* Checks for blocks and stalls, sends out PROBE frames if needed. Receives "blocked" status messages
+        from stream_gate_t. */
+        template <uint64_t SourceMAC, uint64_t TargetMAC, utils::ethertype_or_tag Tag, int... Ws>
+        struct probe_builder_t {
+            static constexpr int Streams = sizeof...(Ws);
+            static_assert(Streams > 0, "The probe builder needs at least one stream!");
+            static constexpr int BlockedSegmentHeaderWidth = messages::data_segment_t<64>::HEADER_WIDTH;
+            static constexpr int L2Chunks = l2HeaderChunks(Tag);
+            // Chunks of the L2 and LSP headers in beat 0; the BLOCKED reports follow behind them
+            static constexpr int HeaderChunks = L2Chunks + 1;
+
+            /* Contains the newest blocked state per Stream. */
+            // Cycle N
+            bool blocked[Streams] = {};
+            ap_uint<Streams> blockedBits = 0;
+            // Cycle N-2
+            ap_uint<constants::STREAM_ID_WIDTH> blockedCount = 0;
+            ap_uint<constants::STREAM_ID_WIDTH> compactedBlockedStreamIDs[Streams];
+            ap_uint<Streams> compatedBlockedStreamIDsValids = 0;
+
+            /* The current expected FSN, as sent by the frameBuffer, which keeps track of it. */
+            fsn_t expectedFSN = 0;
+
+            /* Mark whether we are currently constructing a PROBE.
+            During construction, we cannot build new compacted entries (but can accept new blocked stream
+            messages). */
+            bool probePending = false;
+
+            /* Beat construction state */
+            bool newFrame = true;
+            ap_uint<clog2(1 + Streams)> currentChunk = 0;
+            ap_uint<clog2(1 + Streams)> remainingChunks = 0;
+
+            // `writeSuccess` tells whether we could write. If not, we dont advance the beat construction.
+            // This is done so that we dont need a blocking write, so that we can still accept new data during PROBE
+            // construction.
+            beat_t currentBeat;
+            bool writeSuccess = true;
+
+
+            /* Read from all blocked streams, and only change if there was a new message. */
+            void updateBlocked(hls::stream<bool> (&blockedStreams)[Streams]) {
+                #pragma HLS inline
+                for (int i = 0; i < Streams; i++) {
+                    #pragma HLS unroll
+                    bool newBlocked;
+                    if (blockedStreams[i].read_nb(newBlocked)) {
+                        blocked[i] = newBlocked;
+                        blockedBits[i] = newBlocked;
+                    }
+                }
+            }
+
+            /* Compact the stream IDs that are valid. `compactedBlockedStreamIDs` (+ valids) then
+            contains the packet stream IDs. Since a BLOCKED segment header needs nothing else (all 0 otherwise)
+            this suffices to build the segment header. */
+            void compactBlockedStreamIDs() {
+                #pragma HLS inline
+                // This array should be const initialized by HLS...
+                ap_uint<clog2(Streams)> streamIDs[Streams];
+                for (int s = 0; s < Streams; s++) {
+                    #pragma HLS unroll
+                    streamIDs[s] = s;
+                }
+                scatter(
+                    streamIDs,
+                    blockedBits,
+                    compactedBlockedStreamIDs,
+                    compatedBlockedStreamIDsValids
+                );
+            }
+
+            /* Update FSN from the given stream. If the stream is empty, nothing happens. */
+            void updateFSN(hls::stream<fsn_t>& fsnStream) {
+                #pragma HLS inline
+                fsn_t fsn;
+                if (fsnStream.read_nb(fsn)) {
+                    expectedFSN = fsn;
+                }
+            }
+
+            /* Construct a new beat. Keeps state and sets tlast. */
+            beat_t constructProbeBeat() {
+                #pragma HLS inline
+                const bool firstBeat = newFrame;
+                // BLOCKED reports that fit into this beat
+                const int capacity = firstBeat ? constants::CHUNKS_PER_BEAT - HeaderChunks : constants::CHUNKS_PER_BEAT;
+                const ap_uint<clog2(1 + Streams)> remaining = firstBeat ? blockedCount : remainingChunks;
+                const ap_uint<clog2(1 + Streams)> startChunk = firstBeat ? ap_uint<clog2(1 + Streams)>(0) : currentChunk;
+
+                beat_t beat;
+                beat.data = 0;
+                ap_uint<constants::BEAT_WIDTH> payload = 0;
+
+                // Build L2 and LSP headers
+                if (firstBeat) {
+                    beat.data = utils::ethernetHeader<Tag, SourceMAC, TargetMAC>();
+                    chunk(beat.data, L2Chunks) = messages::header_t::make(
+                        constants::FRAME_PROBE, expectedFSN, blockedCount
+                    ).pack();
+                }
+
+                // True if all remaining BLOCKED reports fit into this beat, which then is the frame's last
+                const bool fits = remaining <= capacity;
+                const ap_uint<clog2(1 + Streams)> chunksThisIteration
+                    = fits ? remaining : ap_uint<clog2(1 + Streams)>(capacity);
+
+                currentChunk = startChunk + chunksThisIteration;
+                remainingChunks = remaining - chunksThisIteration;
+
+                // Set beat metadata
+                beat.keep_all();
+                beat.user = 0;
+                beat.last = fits;
+                newFrame = fits;
+
+                // Report i of this beat goes into payload chunk i. Every report below blockedCount is valid,
+                // since blockedCount and the compacted reports come from the same blockedBits.
+                for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
+                    #pragma HLS unroll
+                    if (i < chunksThisIteration) {
+                        chunk(payload, i) = messages::data_segment_t<64>{
+                            compactedBlockedStreamIDs[startChunk + i], 0, 0, 0, 0
+                        }.packHeader();
+                    }
+                }
+
+                // Beat 0 has the headers in its first HeaderChunks chunks. Two constant shifts and a select,
+                // since a shift by a runtime amount would become a barrel shifter.
+                beat.data |= firstBeat
+                    ? ap_uint<constants::BEAT_WIDTH>(payload << (HeaderChunks * constants::CHUNK_SIZE_BITS))
+                    : payload;
+                return beat;
+            }
+
+            /* Every cycle accept new blocked entries, expected FSN, etc.
+            From this decide whether we need to build a probe. If so, the beats are sent out via `probeOut`. */
+            void run(
+                hls::stream<fsn_t> &expectedFSN,
+                hls::stream<bool> (&blocked)[Streams],
+                hls::stream<beat_t> &probeOut
+            ) {
+                #pragma HLS pipeline II=1
+                const bool sendProbe = true; // TODO
+
+                // Send probe beat. We only need the current state (FSN, blocked entries, etc.) for the first beat
+                // so we can accept new data while the frame is being built. Only the compacted headers cannot
+                // be changed during construction.
+                if (sendProbe || probePending) {
+                    if (writeSuccess) {
+                        currentBeat = constructProbeBeat();
+                    }
+                    writeSuccess = probeOut.write_nb(currentBeat);
+                    // Pending until the last beat is written, also if the first write fails
+                    probePending = !(writeSuccess && currentBeat.last);
+                }
+
+                // Compacted reports and their count, both from the blockedBits of the previous call, so
+                // that payloadChunks always matches the reports. Frozen while a PROBE is pending.
+                if (!probePending) {
+                    compactBlockedStreamIDs();
+                    blockedCount = popcount(blockedBits);
+                }
+
+                updateFSN(expectedFSN);
+                updateBlocked(blocked);
+            }
+
+        };
+    }
+}
+
+#endif

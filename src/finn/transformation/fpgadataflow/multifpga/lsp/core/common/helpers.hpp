@@ -75,13 +75,28 @@ namespace lsp {
             return ap_uint<W>(((ap_uint<W+1>(1) << bits) - 1) << offset);
         }
 
+        /** Chunk `index` of `value`, chunk 0 in the lowest bits. Returns the range proxy of `value`,
+        * so the chunk can also be assigned: `chunk(data, i) = record.pack()`. */
+        template<int ChunkWidth = constants::CHUNK_SIZE_BITS, int W>
+        auto chunk(ap_uint<W> &value, int index) -> decltype(value.range(0, 0)) {
+            #pragma HLS inline
+            return value.range((index + 1) * ChunkWidth - 1, index * ChunkWidth);
+        }
+
+        /** Chunk `index` of `value`, chunk 0 in the lowest bits, as a copy. */
+        template<int ChunkWidth = constants::CHUNK_SIZE_BITS, int W>
+        ap_uint<ChunkWidth> chunk(const ap_uint<W> &value, int index) {
+            #pragma HLS inline
+            return value.range((index + 1) * ChunkWidth - 1, index * ChunkWidth);
+        }
+
         /* Convert a flat ap_uint into chunks of the given size. */
         template<int ChunkWidth, int BeatWidth>
         void intoChunks(const ap_uint<BeatWidth> &in, ap_uint<ChunkWidth> (&out)[BeatWidth/ChunkWidth]) {
             #pragma HLS inline
             for (int i = 0; i < BeatWidth/ChunkWidth; i++) {
                 #pragma HLS unroll
-                out[i] = in.range((i+1) * ChunkWidth - 1, i * ChunkWidth);
+                out[i] = chunk<ChunkWidth>(in, i);
             }
         }
 
@@ -92,7 +107,7 @@ namespace lsp {
             ap_uint<ChunkWidth * Chunks> out;
             for (int i = 0; i < Chunks; i++) {
                 #pragma HLS unroll
-                out.range((i+1) * ChunkWidth - 1, i * ChunkWidth) = in[i];
+                chunk<ChunkWidth>(out, i) = in[i];
             }
             return out;
         }
