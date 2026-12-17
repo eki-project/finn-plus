@@ -11,6 +11,8 @@
 
 namespace lsp {
     namespace sender {
+        using namespace helpers;
+
         /* A stream word, zero-padded to whole chunks. It is only partitioned into chunks here; cutting it
         at beat boundaries is up to the planner and the assembler.
 
@@ -38,7 +40,7 @@ namespace lsp {
                 ap_uint<ChunkWidth> result = 0;
                 for (int c = 0; c < Chunks; c++) {
                     #pragma HLS unroll
-                    result |= (index == c) ? data.range((c + 1) * ChunkWidth - 1, c * ChunkWidth) : 0;
+                    result |= (index == c) ? helpers::chunk<ChunkWidth>(data, c) : ap_uint<ChunkWidth>(0);
                 }
                 return result;
             }
@@ -63,7 +65,8 @@ namespace lsp {
             void run(
                 hls::stream<ap_uint<StreamWidth>> &stream,
                 hls::stream<credit_t> &newCreditLimit,
-                hls::stream<word_t> &out
+                hls::stream<word_t> &out,
+                hls::stream<bool> &blockedOut
             ) {
                 #pragma HLS pipeline II=1
                 const bool hasCredit = helpers::serialBefore(usedCredit, currentCreditLimit);
@@ -76,6 +79,7 @@ namespace lsp {
                     // Pass one word per call. Its credit is used up as soon as it is read.
                     if (hasData) {
                         out.write(word_t{stream.read(), false});
+                        blockedOut.write(false);
                         usedCredit++;
                     }
                 } else if (!hasData) {
@@ -83,6 +87,7 @@ namespace lsp {
                 } else if (blockedCounter != 0) {
                     blockedCounter--;
                 } else if (out.write_nb(word_t{0, true})) {
+                    blockedOut.write(true);
                     blockedCounter = BlockedRepeatInterval; // repeat while the stall lasts
                 }
 

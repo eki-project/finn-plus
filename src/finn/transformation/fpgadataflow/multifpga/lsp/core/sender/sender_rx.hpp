@@ -12,6 +12,7 @@ namespace lsp {
     namespace sender {
         using namespace utils;
         using namespace messages;
+        using namespace helpers;
         using credit_t = ap_uint<constants::CREDIT_LIMIT_WIDTH>;
 
         enum class parse_state : unsigned char {
@@ -78,7 +79,7 @@ namespace lsp {
                 const chunk_count_t payloadChunks = beat.header.payloadChunks;
                 for (int i = 0; i < constants::CHUNKS_PER_BEAT; i++) {
                     #pragma HLS unroll
-                    decoded.records[i] = credit_record_t::unpack(beat.data.range((i + 1) * constants::CHUNK_SIZE_BITS - 1, i * constants::CHUNK_SIZE_BITS));
+                    decoded.records[i] = credit_record_t::unpack(chunk(beat.data, i));
                     // Each compare is against a constant, so no adder sits in front of it
                     const bool isEntry = beat.isHeader
                         ? (i >= ChunkAfterHeader && payloadChunks > i - ChunkAfterHeader)

@@ -16,6 +16,7 @@
 namespace lsp {
     namespace sender {
         using namespace utils;
+        using namespace helpers;
 
         /* Store frames beat-wise. Earlier beats within a frame are further back. */
         template<int Depth, utils::ethertype_or_tag Tag>
@@ -40,7 +41,7 @@ namespace lsp {
             // Lookup result of a NACK, applied in the next call
             frame_entry_t<PosWidth> nackEntry;
             bool nackPending = false;
-            position_t replayEnd;
+            position_t replayEnd = 0;
             bool nackReplayInProgress = false;
 
             // Points to current read position (equal to or behind reservedHeaderSlot)
@@ -154,7 +155,7 @@ namespace lsp {
                     #pragma HLS unroll
                     // Assigned in every iteration: a conditional assignment becomes a select on all of keep,
                     // and the selects of the iterations form a chain
-                    keep.range((i + 1) * constants::CHUNK_SIZE_BYTES - 1, i * constants::CHUNK_SIZE_BYTES) =
+                    chunk<constants::CHUNK_SIZE_BYTES>(keep, i) =
                         i < chunks ? ap_uint<constants::CHUNK_SIZE_BYTES>(-1) : ap_uint<constants::CHUNK_SIZE_BYTES>(0);
                 }
                 return keep;
