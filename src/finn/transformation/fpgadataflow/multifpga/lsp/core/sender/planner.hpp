@@ -81,6 +81,10 @@ namespace lsp {
                 bool beatDone;  // The beat is complete and is emitted in this call
             };
 
+            /* GENERAL STATE */
+            // Set if no stream has words and no beat is being constructed
+            bool idle = false;
+
             /* PREFETCH STATE */
             round_robin_selector_t<Streams> selector; // TODO: Parallel select to place multiple narrow words per call
             word_slot_t next;
@@ -238,10 +242,24 @@ namespace lsp {
                 }
             }
 
+            /* Return whether all streams are empty. */
+            bool noStreamHasWord(
+                hls::stream<chunked_word_t<constants::chunksPerWord(Ws), constants::CHUNK_SIZE_BITS>>&... inStreams
+            ) {
+                bool allEmpty = true;
+                bool empties[] = {inStreams.empty()...};
+                for (int i = 0; i < sizeof...(Ws); i++) {
+                    #pragma HLS unroll
+                    allEmpty &= empties[i];
+                }
+                return allEmpty;
+            }
+
             void run(
                 hls::stream<chunked_word_t<constants::chunksPerWord(Ws), constants::CHUNK_SIZE_BITS>>&... inStreams,
                 hls::stream<ap_uint<1>> &soonFree,
-                hls::stream<planned_beat_t> &outBeats
+                hls::stream<planned_beat_t> &outBeats,
+                hls::stream<bool> &outIdle
             ) {
                 #pragma HLS pipeline II=1
                 updateFromStream(soonFree, linkSoonFree);
@@ -258,6 +276,13 @@ namespace lsp {
 
                 // Place the newest word
                 const place_result_t result = placeWord();
+
+                // Send a message if the idle status changed
+                const bool newIdle = noStreamHasWord(inStreams...) && result.beatDone;
+                if (newIdle != idle) {
+                    outIdle.write(newIdle);
+                    idle = newIdle;
+                }
 
                 // Fetch the word for the next call. Called before closeWithoutBeat and closeNow are
                 // computed, since prefetchWord() does not depend on them. Otherwise HLS schedules the FIFO

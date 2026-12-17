@@ -3,6 +3,7 @@
 
 #include "common.hpp"
 #include "constants.hpp"
+#include "frame_buffer.hpp"
 #include "frame_closer.hpp"
 #include "helpers.hpp"
 #include "stream_gate.hpp"
@@ -35,8 +36,8 @@ namespace lsp {
             ap_uint<constants::STREAM_ID_WIDTH> compactedBlockedStreamIDs[Streams];
             ap_uint<Streams> compatedBlockedStreamIDsValids = 0;
 
-            /* The current expected FSN, as sent by the frameBuffer, which keeps track of it. */
-            fsn_t expectedFSN = 0;
+            /* Newest state of the frameBuffer; frameBufferInfo.fsn is the FSN the PROBE carries. */
+            fb_probe_info_t frameBufferInfo;
 
             /* Mark whether we are currently constructing a PROBE.
             During construction, we cannot build new compacted entries (but can accept new blocked stream
@@ -87,13 +88,15 @@ namespace lsp {
                 );
             }
 
-            /* Update FSN from the given stream. If the stream is empty, nothing happens. */
-            void updateFSN(hls::stream<fsn_t>& fsnStream) {
+            /* Take over the newest frameBuffer state, if one arrived. Returns true if one arrived. */
+            bool updateFrameBufferInfo(hls::stream<fb_probe_info_t>& fbInfo) {
                 #pragma HLS inline
-                fsn_t fsn;
-                if (fsnStream.read_nb(fsn)) {
-                    expectedFSN = fsn;
+                fb_probe_info_t info;
+                const bool arrived = fbInfo.read_nb(info);
+                if (arrived) {
+                    frameBufferInfo = info;
                 }
+                return arrived;
             }
 
             /* Construct a new beat. Keeps state and sets tlast. */
@@ -113,7 +116,7 @@ namespace lsp {
                 if (firstBeat) {
                     beat.data = utils::ethernetHeader<Tag, SourceMAC, TargetMAC>();
                     chunk(beat.data, L2Chunks) = messages::header_t::make(
-                        constants::FRAME_PROBE, expectedFSN, blockedCount
+                        constants::FRAME_PROBE, frameBufferInfo.fsn, blockedCount
                     ).pack();
                 }
 
@@ -153,8 +156,9 @@ namespace lsp {
             /* Every cycle accept new blocked entries, expected FSN, etc.
             From this decide whether we need to build a probe. If so, the beats are sent out via `probeOut`. */
             void run(
-                hls::stream<fsn_t> &expectedFSN,
                 hls::stream<bool> (&blocked)[Streams],
+                hls::stream<bool> &plannerIdle,
+                hls::stream<fb_probe_info_t> &fbInfo,
                 hls::stream<beat_t> &probeOut
             ) {
                 #pragma HLS pipeline II=1
@@ -179,7 +183,7 @@ namespace lsp {
                     blockedCount = popcount(blockedBits);
                 }
 
-                updateFSN(expectedFSN);
+                updateFrameBufferInfo(fbInfo);
                 updateBlocked(blocked);
             }
 

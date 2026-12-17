@@ -18,6 +18,23 @@ namespace lsp {
         using namespace utils;
         using namespace helpers;
 
+        /* Struct with information sent on state change to the PROBE trigger and builder.
+        frameBuffer -> probe_planner_t */
+        struct fb_probe_info_t {
+            fsn_t fsn = 0;
+            bool outstandingACK = false;
+            bool replayActive = false;
+            // Event, not state: true in the one message sent after the ring's fill level crossed the
+            // PROBE threshold upwards. Not part of operator==.
+            bool ringPressure = false;
+
+            bool operator==(const fb_probe_info_t& other) const {
+                #pragma HLS inline
+                return fsn == other.fsn && outstandingACK == other.outstandingACK && replayActive == other.replayActive;
+            }
+            bool operator!=(const fb_probe_info_t& other) const { return !(*this == other); }
+        };
+
         /* Store frames beat-wise. Earlier beats within a frame are further back. */
         template<int Depth, utils::ethertype_or_tag Tag>
         struct frame_buffer_t {
@@ -27,6 +44,8 @@ namespace lsp {
             using chunk_index = ap_uint<clog2(1 + constants::CHUNKS_PER_BEAT)>;
             static constexpr int HeaderOffset = utils::getOffsetFromEthertype(Tag);
             static constexpr int HeaderChunks = utils::l2HeaderChunks(Tag) + 1;
+            // Fill level in slots at which the PROBE planner is notified of ring pressure
+            static constexpr int ProbeThreshold = Depth / 2;
             // A frame of MAX_BEATS_PER_FRAME beats, the slot reserved for beat 0 of the next frame and the
             // one slot run() keeps free must fit.
             static_assert(Depth >= constants::MAX_BEATS_PER_FRAME + 2,
@@ -34,9 +53,13 @@ namespace lsp {
 
 
             /**** STATE ****/
+            // Information for the PROBE planner
+            fb_probe_info_t probeInfo;
+
             // Points to the next free slot behind the open frame
             position_t front = 1;
             fsn_t frontFSN = 0;
+            fsn_t lastACKedFSN = 0;
 
             // Lookup result of a NACK, applied in the next call
             frame_entry_t<PosWidth> nackEntry;
@@ -54,6 +77,12 @@ namespace lsp {
             // the frame is read
             ap_uint<constants::BEAT_WIDTH> entries[Depth];
             frame_lookup_table<Depth> fsnTable;
+
+            // Whether used was at or above ProbeThreshold in the previous call, to detect the upward crossing
+            bool wasAboveThreshold = false;
+            // Set at the upward crossing, cleared once a message with ringPressure is written to the
+            // PROBE planner
+            bool ringPressurePending = false;
 
 
             /**** WRITING ****/
@@ -91,7 +120,23 @@ namespace lsp {
                 front++;
             }
 
-            void run(hls::stream<assembled_beat_t> &fromAssembly, hls::stream<ctrl_message_t> &fromCtrl, hls::stream<beat_t> &toSend) {
+            /* Build a probe info. Compared (and maybe sent) in `run()`. */
+            fb_probe_info_t generateProbeInfo() {
+                #pragma HLS inline
+                fb_probe_info_t info;
+                info.fsn = frontFSN;
+                info.outstandingACK = frontFSN != lastACKedFSN;
+                info.replayActive = nackPending || nackReplayInProgress;
+                info.ringPressure = ringPressurePending;
+                return info;
+            }
+
+            void run(
+                hls::stream<assembled_beat_t> &fromAssembly,
+                hls::stream<ctrl_message_t> &fromCtrl,
+                hls::stream<fb_probe_info_t> &toProbe,
+                hls::stream<beat_t> &toSend
+            ) {
                 #pragma HLS inline
                 #pragma HLS bind_storage variable=entries type=ram_s2p impl=bram
                 #pragma HLS dependence variable=fsnTable.entries inter false
@@ -104,6 +149,23 @@ namespace lsp {
                 const position_t behindHead = front - head;
                 const position_t behindTail = front - tail;
                 const position_t used = behindHead > behindTail ? behindHead : behindTail;
+
+                // Send probe info on state change, or once per upward crossing of ProbeThreshold.
+                // probeInfo and ringPressurePending only change on a successful write, so a failed write
+                // is repeated in the next call.
+                const fb_probe_info_t newProbeInfo = generateProbeInfo();
+                if (newProbeInfo != probeInfo || ringPressurePending) {
+                    if (toProbe.write_nb(newProbeInfo)) {
+                        probeInfo = newProbeInfo;
+                        ringPressurePending = false;
+                    }
+                }
+                // Set after the write, so the crossing is sent in the next call
+                const bool aboveThreshold = used >= ProbeThreshold;
+                if (aboveThreshold && !wasAboveThreshold) {
+                    ringPressurePending = true;
+                }
+                wasAboveThreshold = aboveThreshold;
 
                 // A slot is free if fewer than Depth - 1 slots are used. One slot always stays free, so
                 // front never reaches the older of head and tail.
@@ -221,6 +283,7 @@ namespace lsp {
             void processACK(const fsn_t &expectedFSN, const frame_entry_t<PosWidth> &entry) {
                 #pragma HLS inline
                 fsnTable.dropUntil(expectedFSN);
+                lastACKedFSN = expectedFSN;
                 if (expectedFSN == frontFSN) {
                     // Every frame is acked and the lookup table has no entry for frontFSN yet: the ring is
                     // empty up to the start of the frame currently being inserted
@@ -238,11 +301,12 @@ namespace lsp {
         void frameBuffer(
             hls::stream<assembled_beat_t> &fromAssembly,
             hls::stream<ctrl_message_t> &fromCtrl,
+            hls::stream<fb_probe_info_t> &toProbe,
             hls::stream<beat_t> &toSend
         ) {
             #pragma HLS pipeline II=1
             static frame_buffer_t<Depth, Tag> buffer;
-            buffer.run(fromAssembly, fromCtrl, toSend);
+            buffer.run(fromAssembly, fromCtrl, toProbe, toSend);
         }
     }
 }
