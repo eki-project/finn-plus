@@ -108,13 +108,14 @@ namespace lsp {
         void streamGate(
             hls::stream<ap_uint<StreamWidth>> &stream,
             hls::stream<ap_uint<constants::CREDIT_LIMIT_WIDTH>> &newCreditLimit,
-            hls::stream<chunked_word_t<constants::chunksPerWord(StreamWidth), constants::CHUNK_SIZE_BITS>> &out
+            hls::stream<chunked_word_t<constants::chunksPerWord(StreamWidth), constants::CHUNK_SIZE_BITS>> &out,
+            hls::stream<bool> &blockedOut
         ) {
             #pragma HLS pipeline II=1
             static stream_gate_t<
                 Connection, StreamWidth, constants::CHUNK_SIZE_BITS, InitialCreditLimit, BlockedRepeatInterval
             > gate;
-            gate.run(stream, newCreditLimit, out);
+            gate.run(stream, newCreditLimit, out, blockedOut);
         }
     }
 }

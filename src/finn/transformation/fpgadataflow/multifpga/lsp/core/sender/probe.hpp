@@ -113,7 +113,7 @@ namespace lsp {
             /* Store the state that the last PROBE was sent for, so we don't repeatedly send. */
 
             /* Read from all blocked streams, and only change if there was a new message. */
-            void updateBlocked(hls::stream<bool> (&blockedStreams)[Streams]) {
+            void updateBlocked(hls::stream<bool> blockedStreams[Streams]) {
                 #pragma HLS inline
                 for (int i = 0; i < Streams; i++) {
                     #pragma HLS unroll
@@ -131,7 +131,7 @@ namespace lsp {
             void compactBlockedStreamIDs() {
                 #pragma HLS inline
                 // This array should be const initialized by HLS...
-                ap_uint<clog2(Streams)> streamIDs[Streams];
+                ap_uint<constants::STREAM_ID_WIDTH> streamIDs[Streams];
                 for (int s = 0; s < Streams; s++) {
                     #pragma HLS unroll
                     streamIDs[s] = s;
@@ -164,7 +164,8 @@ namespace lsp {
                 const bool firstBeat = newFrame;
                 // BLOCKED reports that fit into this beat
                 const int capacity = firstBeat ? constants::CHUNKS_PER_BEAT - HeaderChunks : constants::CHUNKS_PER_BEAT;
-                const ap_uint<clog2(1 + Streams)> remaining = firstBeat ? blockedCount : remainingChunks;
+                const ap_uint<clog2(1 + Streams)> remaining
+                    = firstBeat ? ap_uint<clog2(1 + Streams)>(blockedCount) : remainingChunks;
                 const ap_uint<clog2(1 + Streams)> startChunk = firstBeat ? ap_uint<clog2(1 + Streams)>(0) : currentChunk;
 
                 beat_t beat;
@@ -224,8 +225,10 @@ namespace lsp {
 
             /* Every cycle accept new blocked entries, expected FSN, etc.
             From this decide whether we need to build a probe. If so, the beats are sent out via `probeOut`. */
+            // blocked is an array parameter, not an array reference: the hls::task model of C simulation
+            // passes a stream array as a pointer
             void run(
-                hls::stream<bool> (&blocked)[Streams],
+                hls::stream<bool> blocked[Streams],
                 hls::stream<bool> &plannerIdleStream,
                 hls::stream<fb_probe_info_t> &fbInfo,
                 hls::stream<beat_t> &probeOut

@@ -1,0 +1,161 @@
+// Generated from {{ config_name }}, do not edit
+// Constants and hls::task wrappers of the LSP top of one CMAC port, included by lsp_top.cpp.
+#ifndef LSP_TOP_TASKS_HPP
+#define LSP_TOP_TASKS_HPP
+
+#include "hls_task.h"
+#include "common.hpp"
+#include "helpers.hpp"
+#include "io_utils.hpp"
+// Receiver
+#include "controller_tx.hpp"
+#include "parse_beat.hpp"
+// Sender
+#include "frame_buffer.hpp"
+#include "frame_closer.hpp"
+#include "planner.hpp"
+#include "probe.hpp"
+#include "sender_rx.hpp"
+#include "stream_gate.hpp"
+
+using namespace lsp;
+using namespace lsp::utils;
+
+// EtherType of every frame, the same at both ends of a connection
+constexpr ethertype_or_tag TAG = LOCAL_ETHTYPE_1;
+// TODO: Make source AND target MAC settable via register
+// MAC address of this CMAC port, the source of every frame sent
+constexpr uint64_t LOCAL_MAC = {{ local_mac }};
+// Cycles after which a receiver repeats a NACK while its gap stays open
+constexpr unsigned int NACK_REPEAT_INTERVAL = {{ nack_repeat_interval }};
+// Cycles after which a stream gate repeats its BLOCKED report while the stream stays held back by credit
+constexpr int BLOCKED_REPEAT_INTERVAL = {{ blocked_repeat_interval }};
+// Cycles after which a sender repeats a PROBE frame while its state is unchanged and it still waits
+// for an answer
+constexpr int PROBE_TIMEOUT = {{ probe_timeout }};
+
+// Peers of the receiver connections (DATA and PROBE frames come from them) and of the sender
+// connections (CREDIT_ACK and NACK frames come from them). Index I is connection I of each list.
+using RECEIVER_PEERS = mac_index_lookup_t<{{ receivers | map(attribute="mac") | join(", ") }}>;
+using SENDER_PEERS = mac_index_lookup_t<{{ senders | map(attribute="mac") | join(", ") }}>;
+
+// Every hls::task of lsp_top gets a wrapper, since an hls::task takes only streams.
+// The wrapper names must not end in _<number>: when the mangled name of a template instance gets too
+// long, HLS names it <function>_<number> instead (e.g. parseBeat_1). A wrapper of the same name
+// would clash with it, and HLS then overwrites one module with the other, which breaks the RTL and
+// hangs export_design.
+
+// Writes each frame from the fcsGate to the connection that peer_dispatcher_t routes it to
+void cmacDispatch(
+    hls::stream<beat_t>& gated
+{%- for conn in receivers %},
+    hls::stream<beat_t>& toReceiver{{ loop.index0 }}
+{%- endfor %}
+{%- for conn in senders %},
+    hls::stream<beat_t>& toSender{{ loop.index0 }}
+{%- endfor %}
+) {
+    #pragma HLS pipeline II=1
+    static peer_dispatcher_t<TAG, RECEIVER_PEERS, SENDER_PEERS> dispatcher;
+    const beat_t beat = gated.read();
+    dispatcher.route(beat);
+    helpers::writeStreamAt(dispatcher.receiver, beat
+        {%- for conn in receivers %}, toReceiver{{ loop.index0 }}{% endfor %});
+    helpers::writeStreamAt(dispatcher.sender, beat
+        {%- for conn in senders %}, toSender{{ loop.index0 }}{% endfor %});
+}
+
+// Merges the CTRL frames of the receiver connections and the DATA and PROBE frames of the sender
+// connections into egress (see frame_merger_t)
+void cmacMerge(
+    hls::stream<beat_t>& egress,
+    hls::stream<bool, CMAC_BEAT_BUFFER>& egressFrames
+{%- for conn in receivers %},
+    hls::stream<beat_t>& ctrlFromReceiver{{ loop.index0 }}
+{%- endfor %}
+{%- for conn in senders %},
+    hls::stream<beat_t>& framesFromSender{{ loop.index0 }},
+    hls::stream<beat_t>& probeFromSender{{ loop.index0 }},
+    hls::stream<ap_uint<1>>& soonFreeToSender{{ loop.index0 }}
+{%- endfor %}
+) {
+    static frame_merger_t<{{ receivers | length }}, {{ 2 * (senders | length) }}> merger;
+    merger.selectCtrl(
+        {%- for conn in receivers %}ctrlFromReceiver{{ loop.index0 }}{{ ", " if not loop.last }}{% endfor %});
+    merger.selectFrame(
+        {%- for conn in senders %}framesFromSender{{ loop.index0 }}, probeFromSender{{ loop.index0 }}{{ ", " if not loop.last }}{% endfor %});
+    merger.updateSoonFree(
+        {%- for conn in senders %}soonFreeToSender{{ loop.index0 }}{{ ", " if not loop.last }}{% endfor %});
+    merger.forwardCtrl(egress, egressFrames
+        {%- for conn in receivers %}, ctrlFromReceiver{{ loop.index0 }}{% endfor %});
+    merger.forwardFrame(egress, egressFrames
+        {%- for conn in senders %}, framesFromSender{{ loop.index0 }}, probeFromSender{{ loop.index0 }}{% endfor %});
+}
+{%- for conn in receivers %}
+{%- set c = loop.index0 %}
+
+// Receiver connection {{ c }}, peer {{ conn.mac }}
+void receiver{{ c }}Parser(
+    hls::stream<beat_t>& fromCMAC,
+    hls::stream<receiver::ctrl_status_t<{{ conn.streams | length }}>>& controlStream
+{%- for stream in conn.streams %},
+    hls::stream<ap_uint<{{ stream.width }}>>& s{{ loop.index0 }}
+{%- endfor %}
+) {
+    #pragma HLS pipeline II=1
+    receiver::parseBeat<{{ c }}, TAG>(
+        stream_widths_t<{{ conn.streams | map(attribute="width") | join(", ") }}>{},
+        ring_depths_t<{{ conn.streams | map(attribute="depth") | join(", ") }}>{},
+        fromCMAC,
+        controlStream
+        {%- for stream in conn.streams %},
+        s{{ loop.index0 }}
+        {%- endfor %}
+    );
+}
+{%- endfor %}
+{%- for conn in senders %}
+{%- set c = loop.index0 %}
+
+// Sender connection {{ c }}, peer {{ conn.mac }}
+void sender{{ c }}Planner(
+{%- for stream in conn.streams %}
+    hls::stream<sender::chunked_word_t<constants::chunksPerWord({{ stream.width }}), constants::CHUNK_SIZE_BITS>>& s{{ loop.index0 }},
+{%- endfor %}
+    hls::stream<ap_uint<1>>& soonFree,
+    hls::stream<sender::planned_beat_t>& outBeats,
+    hls::stream<bool>& idle
+) {
+    #pragma HLS pipeline II=1
+    static sender::planner_t<{{ c }}, TAG, LOCAL_MAC, {{ conn.mac }}, {{ conn.streams | map(attribute="width") | join(", ") }}> planner;
+    planner.run(
+        {%- for stream in conn.streams %}
+        s{{ loop.index0 }},
+        {%- endfor %}
+        soonFree,
+        outBeats,
+        idle
+    );
+}
+
+void sender{{ c }}CtrlParser(
+    hls::stream<beat_t>& fromCMAC,
+    hls::stream<sender::credit_t> newCreditLimit[{{ conn.streams | length }}],
+    hls::stream<sender::ctrl_message_t>& ctrlOut
+) {
+    sender::parseBeat<{{ c }}, TAG, {{ conn.streams | length }}>(fromCMAC, newCreditLimit, ctrlOut);
+}
+
+void sender{{ c }}ProbeBuilder(
+    hls::stream<bool> blocked[{{ conn.streams | length }}],
+    hls::stream<bool>& plannerIdle,
+    hls::stream<sender::fb_probe_info_t>& fbInfo,
+    hls::stream<beat_t>& probeOut
+) {
+    #pragma HLS pipeline II=1
+    static sender::probe_builder_t<LOCAL_MAC, {{ conn.mac }}, TAG, PROBE_TIMEOUT, {{ conn.streams | map(attribute="width") | join(", ") }}> builder;
+    builder.run(blocked, plannerIdle, fbInfo, probeOut);
+}
+{%- endfor %}
+
+#endif  // LSP_TOP_TASKS_HPP

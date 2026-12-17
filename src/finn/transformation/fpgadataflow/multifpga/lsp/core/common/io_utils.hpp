@@ -99,9 +99,10 @@ namespace lsp {
         frame per call, and writes one token to egressFrames per copied frame.
         Receivers/Senders -> frame_merger_t -> CMAC
         - ctrlSources: CREDIT_ACK and NACK frames, one stream per receiver connection.
-        - frameSources: DATA frames, one stream per sender connection.
-        - CREDIT_ACK and NACK frames go first: if a stream of ctrlSources holds a beat, no DATA frame
-          is copied in that call.
+        - frameSources: DATA and PROBE frames, two streams per sender connection (its frameBuffer and
+          its probe builder).
+        - CREDIT_ACK and NACK frames go first: if a stream of ctrlSources holds a beat, no DATA or
+          PROBE frame is copied in that call.
         - Within each list, the streams take turns round robin.
         - soonFree (one stream per sender connection): 1 if every stream of ctrlSources and
           frameSources is empty, else 0. Written only when the value changes.

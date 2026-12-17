@@ -1,6 +1,7 @@
 local_mac: "0xA0"
 nack_repeat_interval: 1000
 blocked_repeat_interval: 1000
+probe_timeout: 3000
 receivers:
   - mac: "0xA1"
     streams:
