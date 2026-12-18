@@ -50,6 +50,8 @@ namespace lsp {
             // one slot run() keeps free must fit.
             static_assert(Depth >= constants::MAX_BEATS_PER_FRAME + 2,
                 "Depth must be at least MAX_BEATS_PER_FRAME + 2, or a maximum size frame never fits.");
+            // position_t wraps at Depth, which hasSpace and aboveThreshold in run() rely on
+            static_assert(helpers::isPow2(Depth), "Depth must be a power of 2.");
 
 
             /**** STATE ****/
@@ -146,9 +148,14 @@ namespace lsp {
                 // During a replay from frame N, an ACK for N+1 (in flight before the NACK) moves tail past
                 // head. The replay still reads the slots between head and tail, so the used slots are
                 // counted from whichever of head and tail lies further behind front.
+                // While jumpAhead is set, head jumps back to nackEntry.pos or replays from it, so nackEntry.pos
+                // is counted as a third such pointer: an ACK may move tail past nackEntry.pos before the jump.
+                // hasSpace and aboveThreshold test each counted pointer on its own and combine the results, so
+                // no maximum of the distances is computed.
+                const bool jumpAhead = nackPending || nackReplayInProgress;
                 const position_t behindHead = front - head;
                 const position_t behindTail = front - tail;
-                const position_t used = behindHead > behindTail ? behindHead : behindTail;
+                const position_t behindNack = front - nackEntry.pos;
 
                 // Send probe info on state change, or once per upward crossing of ProbeThreshold.
                 // probeInfo and ringPressurePending only change on a successful write, so a failed write
@@ -161,7 +168,9 @@ namespace lsp {
                     }
                 }
                 // Set after the write, so the crossing is sent in the next call
-                const bool aboveThreshold = used >= ProbeThreshold;
+                // At least ProbeThreshold = Depth / 2 slots are used if the top bit of one counted distance is set
+                const bool aboveThreshold = behindHead[PosWidth - 1] || behindTail[PosWidth - 1]
+                    || (jumpAhead && behindNack[PosWidth - 1]);
                 if (aboveThreshold && !wasAboveThreshold) {
                     ringPressurePending = true;
                 }
@@ -171,7 +180,10 @@ namespace lsp {
                 // front never reaches the older of head and tail.
                 // Computed before processACK(), so it uses the tail register of the previous call and not the
                 // fsnTable read of processACK().
-                const bool hasSpace = used < Depth - 1;
+                // Depth - 1 slots are used exactly if a counted pointer is at front + 1: that slot lies Depth - 1
+                // slots behind front, since position_t wraps at Depth.
+                const position_t afterFront = front + 1;
+                const bool hasSpace = head != afterFront && tail != afterFront && !(jumpAhead && nackEntry.pos == afterFront);
 
                 // Apply the NACK looked up in the previous call, so that the address of entries[head]
                 // comes from a register and not from the lookup table read.

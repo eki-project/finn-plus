@@ -234,6 +234,10 @@ namespace lsp {
                 hls::stream<beat_t> &probeOut
             ) {
                 #pragma HLS pipeline II=1
+                // Registers, not a RAM: compactBlockedStreamIDs() writes every element of
+                // compactedBlockedStreamIDs in one call, and constructProbeBeat() reads up to
+                // constants::CHUNKS_PER_BEAT of them in the next call
+                #pragma HLS array_partition variable=compactedBlockedStreamIDs complete
                 // The state a PROBE started now would report. compactedBlockedBits, not blockedBits: these are
                 // the streams whose reports constructProbeBeat() writes.
                 probe_state_t<Streams> currentState;
