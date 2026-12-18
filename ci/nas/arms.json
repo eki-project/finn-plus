@@ -126,5 +126,22 @@
     ],
     "proxies": true,
     "gpu": true
+  },
+  "graded_train3_seeded": {
+    "description": "as graded_train3, generation 0 starts from the seed architectures of the task",
+    "algorithm": "nsga2",
+    "feasibility": "constraint",
+    "violation": "graded",
+    "quality": "train:3",
+    "proxy": "synflow",
+    "cost_model": "analytical",
+    "objectives": [
+      "quality",
+      "LUT",
+      "BRAM"
+    ],
+    "proxies": true,
+    "gpu": true,
+    "seeded": true
   }
 }

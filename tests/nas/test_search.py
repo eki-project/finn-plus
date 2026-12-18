@@ -479,6 +479,45 @@ class TestSearchLoopWithStub:
                 generation, filled = generation + 1, 0
         assert [r.meta["generation"] for r in records] == expected
 
+    def test_seeded_generation_zero(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import finn.nas.space as space_module
+
+        search_space = SearchSpace(SMALL_SPACE)
+        rng = random.Random(99)
+        members = {f"member{i}": search_space.sample(rng) for i in range(2)}
+        outsider = space_module.seed_genotypes()["cnv_like"]
+        with pytest.raises(space_module.InvalidGenotypeError):
+            search_space.validate(outsider)
+        monkeypatch.setattr(
+            space_module, "seed_genotypes", lambda task="cifar10": {"big": outsider, **members}
+        )
+        plain = tmp_path / "plain"
+        seeded = tmp_path / "seeded"
+        self._run(plain, budget=12)
+        self._run(seeded, budget=12, seeded=True)
+
+        def first_generation(run: Path) -> list[CandidateEvaluation]:
+            lines = (run / "run" / driver.RECORDS_FILE).read_text().splitlines()
+            records = [CandidateEvaluation.from_dict(json.loads(line)) for line in lines]
+            return sorted(records, key=lambda r: r.meta["trial"])[:6]
+
+        unseeded, with_seeds = first_generation(plain), first_generation(seeded)
+        # the seeds that are members of the space lead generation 0, in their order
+        assert [r.genotype for r in with_seeds[:2]] == list(members.values())
+        assert [r.meta.get("seed_architecture") for r in with_seeds] == [
+            "member0",
+            "member1",
+            None,
+            None,
+            None,
+            None,
+        ]
+        # the other trials of generation 0 are the unseeded run's samples
+        assert [r.genotype for r in with_seeds[2:]] == [r.genotype for r in unseeded[2:]]
+        assert all("seed_architecture" not in r.meta for r in unseeded)
+        with pytest.raises(ValueError, match="seeded"):
+            SearchConfig(algorithm="random", seeded=True)
+
     def test_random_baseline(self, tmp_path: Path) -> None:
         summary = self._run(tmp_path, algorithm="random", budget=12)
         assert summary["count"] == 12

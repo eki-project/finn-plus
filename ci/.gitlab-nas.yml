@@ -351,6 +351,13 @@ NAS Sample:
   rules:
     - if: '$NAS_ARMS =~ /(^| )graded_train3_emp( |$)/'
 
+"NAS Search: graded_train3_seeded":
+  extends: .nas_search_gpu
+  variables:
+    NAS_ARM: graded_train3_seeded
+  rules:
+    - if: '$NAS_ARMS =~ /(^| )graded_train3_seeded( |$)/'
+
 # QONNX exports of the Pareto fronts and of a slice of the feasible samples, with bench configs
 # that build them through to synthesis (dut nas_candidate). The models (gigabytes for large
 # fronts) are written to the result store directly, where the bench configs refer to them, so a
@@ -378,6 +385,8 @@ NAS Export:
     - job: "NAS Search: graded_synflow_emp"
       optional: true
     - job: "NAS Search: graded_train3_emp"
+      optional: true
+    - job: "NAS Search: graded_train3_seeded"
       optional: true
   rules:
     # Also run on failure of previous jobs to export partial results
@@ -515,6 +524,8 @@ NAS Train Fronts:
       optional: true
     - job: "NAS Search: graded_train3_emp"
       optional: true
+    - job: "NAS Search: graded_train3_seeded"
+      optional: true
   rules:
     # Also run on failure of search jobs (the fronts of the others), and never skipped (see
     # NAS Ground Truth)
@@ -568,6 +579,8 @@ NAS Rescore:
     - job: "NAS Search: graded_synflow_emp"
       optional: true
     - job: "NAS Search: graded_train3_emp"
+      optional: true
+    - job: "NAS Search: graded_train3_seeded"
       optional: true
   rules:
     - if: $NAS_RESCORE_SETS
@@ -626,6 +639,8 @@ NAS Report:
     - job: "NAS Search: graded_synflow_emp"
       optional: true
     - job: "NAS Search: graded_train3_emp"
+      optional: true
+    - job: "NAS Search: graded_train3_seeded"
       optional: true
     - job: NAS Export
     - job: NAS Ground Truth

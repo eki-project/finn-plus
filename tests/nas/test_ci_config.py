@@ -23,6 +23,7 @@ RADIOML_CONFIG = REPO / "ci" / "nas" / "radioml.json"
 ARMS_FILE = REPO / "ci" / "nas" / "arms.json"
 ARM_ARGS_SCRIPT = REPO / "ci" / "nas" / "arm_args.py"
 NAS_PIPELINE = REPO / "ci" / ".gitlab-nas.yml"
+FIDELITY_PIPELINE = REPO / "ci" / ".gitlab-nas-fidelity.yml"
 PARENT_PIPELINE = REPO / ".gitlab-ci.yml"
 SETUP_INCLUDE = REPO / "ci" / ".gitlab-setup.yml"
 
@@ -37,7 +38,10 @@ EXPECTED_ARMS = {
     "graded_train3": ("nsga2", "constraint", "graded", "train:3", "analytical", True),
     "graded_synflow_emp": ("nsga2", "constraint", "graded", "proxy:synflow", "emp", False),
     "graded_train3_emp": ("nsga2", "constraint", "graded", "train:3", "emp", True),
+    "graded_train3_seeded": ("nsga2", "constraint", "graded", "train:3", "analytical", True),
 }
+#: Arms that start generation 0 from the seed architectures of the task.
+SEEDED_ARMS = {"graded_train3_seeded"}
 ARM_JOB_PREFIX = "NAS Search: "
 #: Keys of a GitLab CI file that are not jobs.
 NON_JOB_KEYS = {"include", "stages", "variables", "workflow", "default"}
@@ -208,6 +212,7 @@ class TestArms:
             )
             assert settings == expected, name
             assert arm["objectives"] == ["quality", "LUT", "BRAM"], name
+            assert arm.get("seeded", False) == (name in SEEDED_ARMS), name
 
     def test_every_arm_is_a_valid_search(self) -> None:
         """The options of every arm parse as ``finn nas search`` options and configure it."""
@@ -236,6 +241,7 @@ class TestArms:
             # arms that train need a GPU job, the others must not ask for one
             assert (config.train_epochs > 0) == arm["gpu"], name
             assert params["cost_model"] == arm["cost_model"], name
+            assert params["seeded"] == (name in SEEDED_ARMS), name
             # proxies are recorded for every arm, so all fronts can be drawn in one plane
             assert params["proxies"] is True, name
             if config.needs_proxies:
@@ -370,6 +376,7 @@ class TestNasPipeline:
         assigned = set(re.findall(r"^\s*(?:export )?(NAS_[A-Z0-9_]+)=", pipeline.text, re.M))
         assert used - declared - assigned == set()
         # no knob of the parent pipeline is left without a user
+        used |= set(re.findall(r"\$\{?(NAS_[A-Z0-9_]+)", FIDELITY_PIPELINE.read_text()))
         knobs = {name for name in pipeline.parent["variables"] if name.startswith("NAS_")}
         assert knobs - used == set()
 
@@ -413,3 +420,23 @@ class TestNasPipeline:
         assert variables["NAS_CLK_PERIOD_NS"]["value"] == "5"
         for name in ("NAS_QOR_SETS", "NAS_RESCORE_SETS", "NAS_LONG_TRAIN_EPOCHS", "NAS_BOARD"):
             assert variables[name]["value"] == "", name
+
+    def test_fidelity_pipeline(self, pipeline: _Pipeline) -> None:
+        """The fidelity child pipeline is triggered by its own variable, in place of the rest."""
+        bridge = pipeline.parent["NAS Fidelity (Manual)"]
+        assert bridge["trigger"]["include"] == "ci/.gitlab-nas-fidelity.yml"
+        assert bridge["trigger"]["forward"]["pipeline_variables"] is True
+        assert pipeline.parent["variables"]["NAS_FIDELITY"]["value"] == ""
+        child = _load_yaml(FIDELITY_PIPELINE)
+        job = child["NAS Fidelity"]
+        assert job["stage"] in child["stages"]
+        assert job["extends"] in _load_yaml(SETUP_INCLUDE)
+        script = "\n".join(part for part in job["script"] if isinstance(part, str))
+        assert "finn nas fidelity" in script and "--rescored" in script
+        # a NAS experiment or fidelity pipeline runs neither the test suite nor the benchmarks
+        for name, job in pipeline.parent.items():
+            if not isinstance(job, dict) or "rules" not in job or name.startswith("NAS"):
+                continue
+            conditions = " ".join(str(rule.get("if", "")) for rule in job["rules"])
+            if "$NAS_CFG" in conditions:
+                assert "$NAS_FIDELITY" in conditions, name

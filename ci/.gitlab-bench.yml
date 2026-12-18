@@ -179,6 +179,9 @@ Result Collection:
       case "$BENCH_CFG:$MANUAL_CFG_PATH" in
         *microbenchmark_da*) DVC_EXPERIMENTS=1; COLLECT_ARGS="--no-enforce-comparison" ;;
         *microbenchmark*) DVC_EXPERIMENTS=0; COLLECT_ARGS="--no-dvc-experiments" ;;
+        # Exported NAS candidates (bench_config.yml of a `finn nas export`, see ci/nas/README.md):
+        # their reports are read from the exchange directory by `finn nas fidelity`
+        */export/*/bench_config.yml) DVC_EXPERIMENTS=0; COLLECT_ARGS="--no-dvc-experiments" ;;
         *) DVC_EXPERIMENTS=1; COLLECT_ARGS="" ;;
       esac
       if [ "$DVC_EXPERIMENTS" = 1 ]; then

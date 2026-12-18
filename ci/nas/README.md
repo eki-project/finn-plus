@@ -44,6 +44,7 @@ separated) and `ci/.gitlab-nas.yml` has one job `NAS Search: <arm>` per arm. All
 | `graded_train3` | NSGA-II | graded | `train:3` (validation accuracy after 3 epochs) | analytical | GPU |
 | `graded_synflow_emp` | NSGA-II | graded | `proxy:synflow` | `emp` (empirical QoR models) | CPU |
 | `graded_train3_emp` | NSGA-II | graded | `train:3` | `emp` | GPU |
+| `graded_train3_seeded` | NSGA-II, generation 0 starts from the seed architectures of the task (`--seeded`) | graded | `train:3` | analytical | GPU |
 
 `python3 ci/nas/arm_args.py ARM` prints the `finn nas search` options of an arm (standard
 library only; `--list`, `--field NAME ARM`, `--check ARM...`). Arms with the cost model `emp`
@@ -80,11 +81,13 @@ job, so the queue is the dominant cost of a study.
 ### Pilot recipes
 
 Pilot A (CIFAR-10 on the RFSoC part, both estimates recorded; one pipeline per seed). The model
-set directories are written with the cluster's variables in single quotes: they are expanded on
-the cluster, not by the local shell.
+set directories are written with the cluster's project variable in single quotes: it is expanded
+on the cluster, not by the local shell. Name the model generation directory (`v2`) literally:
+`$QOR_MODEL_SUBDIR` only exists in the child pipelines and is empty by the time a variable of
+the trigger is forwarded.
 
 ```bash
-MODELS='$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR'
+MODELS='$OTUS_QOR_MODEL_DIR_STORE/v2'
 for seed in 0 1; do
 python3 scripts/gitlab_ci.py trigger --ref feature/nas_oracle --name "nas pilot A seed $seed" \
     --var NAS_CFG=default --var NAS_SEED=$seed \
@@ -140,7 +143,7 @@ limits in `ci/.gitlab-nas.yml`):
 | `NAS_RESOURCE_BUDGET` | (empty) | explicit budget, e.g. `LUT=20000,BRAM_18K=50`; empty: none (or the board's, see `NAS_BOARD`) |
 | `NAS_BOARD` | (empty) | optional board of `finn.util.platforms` for a board-derived budget (capacity x utilization) |
 | `NAS_THROUGHPUT_SWEEP` | (empty) | further throughput targets recorded for every candidate, e.g. `100,10000` |
-| `NAS_QOR_SETS` | (empty) | empirical QoR model sets estimated and recorded for every candidate, `NAME=DIR ...`, e.g. `emp=$OTUS_QOR_MODEL_DIR_STORE/$QOR_MODEL_SUBDIR`; empty: analytical only |
+| `NAS_QOR_SETS` | (empty) | empirical QoR model sets estimated and recorded for every candidate, `NAME=DIR ...`, e.g. `emp=$OTUS_QOR_MODEL_DIR_STORE/v2`; empty: analytical only |
 | `NAS_RESCORE_SETS` | (empty) | model sets of the offline re-scoring on a GPU node, same format (transformer, symbolic, tabpfn sets); empty: no re-scoring |
 | `NAS_GT_COUNT`, `NAS_GT_EPOCHS` | 50, 10 | feasible random samples trained for the proxy ground truth, epochs each |
 | `NAS_LONG_TRAIN_EPOCHS`, `NAS_LONG_TRAIN_COUNT` | (empty), 50 | long-training study: that many candidates at 3, 10 and `NAS_LONG_TRAIN_EPOCHS` epochs; empty: off |
@@ -181,14 +184,31 @@ compute (`cost`: oracle CPU seconds, training seconds, wall time, pool utilizati
 `NAS Export` writes one `bench_config.yml` per exported set whose `model_path` entries point into
 the result store, so the synthesis of a Pareto front (estimate-versus-synthesis fidelity of the
 oracle) is a manual bench run of that file with `dut: nas_candidate`
-(`src/finn/benchmarking/dut/nas_candidate.yml`: the oracle's flow, StreamlinePlus included,
-through to the bitfile). `MANUAL_CFG_PATH` is joined onto `LOCAL_CFG_DIR`, so an absolute path
-works; set `PARALLEL_JOBS` to the number of candidates in the file:
+(`src/finn/benchmarking/dut/nas_candidate.yml`: the oracle's flow, StreamlinePlus included; the
+exports stop after out-of-context synthesis and the performance simulation by default).
+`MANUAL_CFG_PATH` is joined onto `LOCAL_CFG_DIR`, so an absolute path works; set `PARALLEL_JOBS`
+to the number of candidates in the file. The designs are small, so a quarter of the regression
+allocation is enough:
 
 ```bash
 python3 scripts/gitlab_ci.py trigger --ref feature/nas_oracle --name "nas front synthesis" \
     --var MANUAL_CFG_PATH=<OTUS_NAS_RESULT_DIR_STORE>/<result dir>/export/graded_synflow/bench_config.yml \
-    --var PARALLEL_JOBS=<number of candidates> --var TEST_SUITE=none
+    --var PARALLEL_JOBS=<number of candidates> --var TEST_SUITE=none \
+    --var BENCH_CPU_CORES=16 --var BENCH_FINN_WORKERS=16 --var MEM_BENCH=64G
+```
+
+The candidates are built without DVC experiments (the collection job recognizes the path
+`*/export/*/bench_config.yml`); their reports stay in the exchange directory of the bench child
+pipeline for `EXCHANGE_RETENTION_DAYS` (14). Within that time, compare them with the oracle's
+estimates: a pipeline with `NAS_FIDELITY` runs `finn nas fidelity` for every listed pair of an
+export directory (below the result store) and the id of the bench *child* pipeline that built
+it, writes `<result dir>/fidelity/<set>/` into the store and keeps the tables and figures as
+job artifacts. Estimates of re-scored model sets (`<result dir>/rescore/`) are included.
+
+```bash
+python3 scripts/gitlab_ci.py trigger --ref feature/nas_oracle --name "nas fidelity" \
+    --var "NAS_FIDELITY=<result dir>/export/sampling=<bench child id> <result dir>/export/graded_synflow=<bench child id>" \
+    --var TEST_SUITE=none
 ```
 
 ## Adding a search space config

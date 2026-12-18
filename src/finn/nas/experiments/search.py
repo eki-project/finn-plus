@@ -151,6 +151,8 @@ def _tell(
             "feasible": result.feasible,
         }
     )
+    if "seed_architecture" in trial.user_attrs:
+        evaluation.meta["seed_architecture"] = trial.user_attrs["seed_architecture"]
 
 
 def _duplicate_of(original: CandidateEvaluation) -> CandidateEvaluation:

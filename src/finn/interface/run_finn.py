@@ -1847,6 +1847,12 @@ def nas_sample(
     help="Forward passes that initialize the activation quantizer scales before export "
     "(on the proxy minibatch, or random inputs without --data-root); 0 disables calibration.",
 )
+@click.option(
+    "--seeded",
+    is_flag=True,
+    help="Start NSGA-II from the seed architectures of the space's task: the first trials of "
+    "generation 0 are the seeds instead of random samples.",
+)
 @click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
 def nas_search(
     finn_deps: Path | None,
@@ -1889,6 +1895,7 @@ def nas_search(
     proxy_batch: int,
     eval_timeout: float,
     calibration_steps: int,
+    seeded: bool,
     output_dir: Path,
 ) -> None:
     """Multi-objective search experiment over the NAS search space."""
@@ -1957,6 +1964,7 @@ def nas_search(
             mutation_prob=mutation_prob,
             crossover_prob=crossover_prob,
             seed=seed,
+            seeded=seeded,
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc

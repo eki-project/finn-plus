@@ -137,6 +137,11 @@ class SearchConfig:
     mutation_prob: float = 0.3
     crossover_prob: float = 0.9
     seed: int = 0
+    #: Start from the seed architectures of the space's task (``finn.nas.space.seed_genotypes``):
+    #: the first trials of generation 0 are the seeds that are members of the space, the rest
+    #: are the random samples an unseeded run with the same ``seed`` draws at those positions.
+    #: NSGA-II only.
+    seeded: bool = False
 
     def __post_init__(self) -> None:
         """Reject settings the search loop could not act on."""
@@ -156,6 +161,8 @@ class SearchConfig:
             raise ValueError(f"unknown violation kind {self.violation!r}")
         if self.population_size < 2:
             raise ValueError("population_size must be at least 2")
+        if self.seeded and self.algorithm != "nsga2":
+            raise ValueError("seeded needs the nsga2 algorithm (random search has no population)")
         kind, _, arg = self.quality_spec.partition(":")
         if kind not in QUALITY_KINDS or (kind == "proxy" and not arg):
             raise ValueError(f"unknown quality signal {self.quality_spec!r}")
@@ -421,6 +428,21 @@ class GenotypeNSGAIISampler(NSGAIISampler):
         self.space = space
         self.config = config
         self.rng = random.Random(config.seed)
+        #: ``(name, genotype)`` of the seed architectures injected into generation 0.
+        self.seeds: list[tuple[str, Genotype]] = self._seeds() if config.seeded else []
+
+    def _seeds(self) -> list[tuple[str, Genotype]]:
+        """Return the seed architectures of the space's task that are members of the space."""
+        from finn.nas.space import InvalidGenotypeError, seed_genotypes
+
+        seeds = []
+        for name, genotype in seed_genotypes(self.space.config.task).items():
+            try:
+                self.space.validate(genotype)
+            except InvalidGenotypeError:
+                continue
+            seeds.append((name, genotype))
+        return seeds[: self.population_size]
 
     def generation_of(self, study: Study, trial: Trial) -> int:
         """Return the generation of ``trial`` (assigned on first call, as Optuna does).
@@ -445,11 +467,21 @@ class GenotypeNSGAIISampler(NSGAIISampler):
         return max(1, self.population_size - len(self.get_population(study, generation)))
 
     def propose(self, study: Study, trial: Trial) -> Genotype:
-        """Return the genotype for ``trial``: a random sample in generation 0, else a child."""
+        """Return the genotype for ``trial``: a random sample in generation 0, else a child.
+
+        With ``seeded`` the first trials of the study take the seed architectures instead;
+        the sample is still drawn, so the remaining trials of generation 0 are the ones an
+        unseeded run with the same seed proposes.
+        """
         generation = self.generation_of(study, trial)
         parents = self.get_parent_population(study, generation)
         if not parents:
-            return self.space.sample(self.rng)
+            sample = self.space.sample(self.rng)
+            if generation == 0 and trial.number < len(self.seeds):
+                name, genotype = self.seeds[trial.number]
+                trial.set_user_attr("seed_architecture", name)
+                return copy.deepcopy(genotype)
+            return sample
         return self.breed(parents, study.directions)
 
     def tournament(

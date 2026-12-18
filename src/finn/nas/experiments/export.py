@@ -207,6 +207,11 @@ def bench_entry(
         "minimize_bit_width": oracle.minimize_bit_width,
         "standalone_thresholds": oracle.standalone_thresholds,
         "max_multithreshold_bit_width": oracle.max_multithreshold_bit_width,
+        # The builds are read by `finn nas fidelity` from the exchange directory: no DVC
+        # experiment (and no reference comparison) per candidate, debug artifacts only of
+        # failed builds.
+        "store_results_in_dvc_experiment": False,
+        "save_local_artifacts": "on_failure",
     }
     if instance_report and STITCHED_IP_OUTPUTS & set(generate_outputs):
         # hierarchical utilization report of the stitched IP (post_synth_resources_dcp.json):

@@ -61,6 +61,8 @@ def search_args(arm):
     if "proxy" in arm:
         args += ["--proxy", arm["proxy"]]
     args.append("--proxies" if arm.get("proxies", True) else "--no-proxies")
+    if arm.get("seeded", False):
+        args.append("--seeded")
     return args
 
 
