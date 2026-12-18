@@ -176,8 +176,11 @@ Result Collection:
       # stay out of the database (store_results_in_dvc_data: false) and keep their results as
       # DVC experiments. No microbenchmark has a known-good reference to be held against, so
       # their comparison is informational only.
+      # The FIFO sizing comparisons build every DUT with several sizing methods, whose FIFOs
+      # differ from the known-good reference by design: compared, but not enforced.
       case "$BENCH_CFG:$MANUAL_CFG_PATH" in
         *microbenchmark_da*) DVC_EXPERIMENTS=1; COLLECT_ARGS="--no-enforce-comparison" ;;
+        *live_fifosizing_compare*|*live_fifosizing_deepdive*) DVC_EXPERIMENTS=1; COLLECT_ARGS="--no-enforce-comparison" ;;
         *microbenchmark*) DVC_EXPERIMENTS=0; COLLECT_ARGS="--no-dvc-experiments" ;;
         *) DVC_EXPERIMENTS=1; COLLECT_ARGS="" ;;
       esac

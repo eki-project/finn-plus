@@ -36,6 +36,7 @@ import numpy as np
 import os
 import re
 import shutil
+import time
 from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
@@ -133,6 +134,7 @@ from finn.transformation.fpgadataflow.convert_to_hw.vector_vector_activation imp
 from finn.transformation.fpgadataflow.convert_to_hw.where import InferWhereLayer
 from finn.transformation.fpgadataflow.create_dataflow_partition import CreateDataflowPartition
 from finn.transformation.fpgadataflow.create_stitched_ip import CreateStitchedIP
+from finn.transformation.fpgadataflow.fifo_depth_search import FIFOLadder, ladder_options
 from finn.transformation.fpgadataflow.floorplan import Floorplan
 from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
 from finn.transformation.fpgadataflow.insert_dwc import InsertDWC
@@ -167,6 +169,10 @@ from finn.transformation.fpgadataflow.set_exec_mode import SetExecMode
 from finn.transformation.fpgadataflow.set_fifo_depths import (
     ApplyFIFODepthsFromFile,
     ApplySimulatedFIFOSizes,
+)
+from finn.transformation.fpgadataflow.set_fifo_depths_teg import (
+    RunAbstractSimFIFOSizing,
+    RunMILPFIFOSizing,
 )
 from finn.transformation.fpgadataflow.set_folding import SetFolding
 from finn.transformation.fpgadataflow.set_loop_boundary import SetLoopBoundary
@@ -221,6 +227,7 @@ from finn.util.exception import (
     FINNUserError,
 )
 from finn.util.execution import execute_parent
+from finn.util.fifo_cost import FIFOCost
 from finn.util.fifo_cost import geometry as fifo_geometry
 from finn.util.fpgadataflow import is_mlo, warn_hls_rtl_dsp_conflict
 from finn.util.logging import log
@@ -711,6 +718,25 @@ def step_hw_ipgen(
     return model
 
 
+#: Report of the timed parts of step_generate_hardware (seconds, accumulated over submodels):
+#: ``hw_codegen`` / ``hw_ipgen`` (code generation and HLS synthesis before FIFO sizing),
+#: ``fifo_sizing`` (the auto_fifo_strategy, up to the depths being applied; for distributed_sim
+#: including ``fifo_sizing.build_simulation``, the compilation of the node simulations),
+#: ``fifo_config`` (applying a fifo_config_file instead), ``post_sizing`` (FIFO report and code
+#: generation / IP generation of the inserted FIFOs and width converters) and ``mlo_stitch``.
+#: A dotted key is part of its prefix, so the top-level keys add up without double counting.
+SUBSTEP_REPORT = "time_per_substep.json"
+
+
+def add_substep_time(cfg: DataflowBuildConfig, name: str, seconds: float) -> None:
+    """Add ``seconds`` to substep ``name`` of the build's ``time_per_substep.json``."""
+    path = cfg.get_report_directory() / SUBSTEP_REPORT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    times = json.loads(path.read_text()) if path.is_file() else {}
+    times[name] = round(times.get(name, 0.0) + seconds, 1)
+    path.write_text(json.dumps(times, indent=2))
+
+
 @register_build_dataflow_step()
 def step_set_fifo_depths(
     model: ModelWrapper, cfg: DataflowBuildConfig, parent_node: str | None = None
@@ -725,6 +751,7 @@ def step_set_fifo_depths(
     `GiveUniqueNodeNamesRecursive`.
     """
     live_fifo_sizing = False
+    t_sizing = time.time()
     if cfg.auto_fifo_depths:
         if cfg.fifosim_save_waveform:
             report_dir = cfg.get_report_directory()
@@ -779,6 +806,7 @@ def step_set_fifo_depths(
                 )
                 model.set_metadata_prop("rtlsim_trace", str(report_dir.absolute() / tracefile))
 
+            t_build = time.time()
             model = model.transform(
                 BuildSimulation(
                     cfg._resolve_fpga_part(),
@@ -788,6 +816,7 @@ def step_set_fifo_depths(
                     node_name_prefix=parent_node,
                 )
             )
+            add_substep_time(cfg, "fifo_sizing.build_simulation", time.time() - t_build)
             model = model.transform(
                 RunLayerParallelSimulation(
                     cfg._resolve_fpga_part(), cfg._resolve_hls_clk_period(), cfg
@@ -873,6 +902,21 @@ def step_set_fifo_depths(
                 node_inst.set_nodeattr("impl_style", "virtual")
                 node_inst.set_nodeattr("fifo_id", idf)
 
+        elif cfg.auto_fifo_strategy in (
+            AutoFIFOSizingMethod.ABSTRACT_SIM,
+            AutoFIFOSizingMethod.MILP,
+        ):
+            # Same graph preparation as BuildSimulation._prepare_model: DWCs, specialised
+            # layers and stable names, so that fifo_data matches the node order.
+            model = model.transform(InsertDWC())
+            model = model.transform(SpecializeLayers(cfg._resolve_fpga_part()))
+            model = model.transform(GiveUniqueNodeNamesRecursive(prefix=parent_node))
+            model = model.transform(GiveReadableTensorNames())
+            if cfg.auto_fifo_strategy == AutoFIFOSizingMethod.ABSTRACT_SIM:
+                model = model.transform(RunAbstractSimFIFOSizing(cfg))
+            else:
+                model = model.transform(RunMILPFIFOSizing(cfg))
+            model = model.transform(ApplySimulatedFIFOSizes(cfg))
         elif cfg.auto_fifo_strategy == AutoFIFOSizingMethod.FORCE_MINIMAL_FIFOS:
             # Insert all FIFOs (and DWCs) but keep them at their minimal default depth,
             # i.e. no sizing simulation is run at all.
@@ -904,6 +948,10 @@ def step_set_fifo_depths(
         model = model.transform(GiveUniqueNodeNamesRecursive(prefix=parent_node))
         model = model.transform(GiveReadableTensorNames())
         model = model.transform(ApplyFIFODepthsFromFile(cfg.fifo_config_file))
+    add_substep_time(
+        cfg, "fifo_sizing" if cfg.auto_fifo_depths else "fifo_config", time.time() - t_sizing
+    )
+    t_post = time.time()
 
     # Pin the memory style of the large FIFOs now that all depths are final. Only FIFOs the
     # RTL would back with BRAM/URAM at their depth are touched, and only if they were left
@@ -917,12 +965,21 @@ def step_set_fifo_depths(
                 node_inst.set_nodeattr("ram_style", cfg.large_fifo_mem_style.value)
 
     # Generate a dedicated report about final FIFO sizes: the storage of the requested depths
-    # and the "effective" storage, the capacity fifo.sv really builds for a depth (its
-    # DEPTH_ACTUAL: at least five slots for a shift register, whole address spaces plus the
-    # read pipeline for BRAM/URAM) times the data width.
+    # and the "effective" storage, the capacity fifo.sv really builds for a depth (the items
+    # it holds: at least five for a shift register, whole address spaces plus the read
+    # pipeline for block RAM or the output queue for URAM) times the data width. The FPGA
+    # primitives of every FIFO and their scalar cost (LUT equivalents of the target device,
+    # finn.util.fifo_cost) are reported for every sizing strategy, whichever cost its search
+    # minimised, so that the strategies can be compared on the FIFOs that are built.
+    ladder_opts = ladder_options(cfg)
+    ladder_opts.update(cost_model="primitives", large_style="auto")
+    total_primitives = FIFOCost()
+    total_fifo_cost = 0.0
     fifo_info: dict[str, Any] = {
         "fifo_depths": {},
         "fifo_capacities": {},
+        "fifo_primitives": {},
+        "fifo_costs": {},
         "fifo_sizes": {},
         "fifo_sizes_effective": {},
         "impl_style": {},
@@ -946,10 +1003,23 @@ def step_set_fifo_depths(
         fifo_info["fifo_sizes_effective"][node.name] = fifo_size_effective
         fifo_info["impl_style"][node.name] = node_inst.get_nodeattr("impl_style")
         fifo_info["ram_style"][node.name] = node_inst.get_nodeattr("ram_style")
+        ladder = FIFOLadder(
+            node_inst.get_instream_width(),
+            **{**ladder_opts, "style": cast("str", node_inst.get_nodeattr("ram_style"))},
+        )
+        primitives = ladder.primitives(depth)
+        fifo_info["fifo_primitives"][node.name] = primitives.as_dict()
+        fifo_info["fifo_costs"][node.name] = ladder.cost(depth)
+        total_primitives = total_primitives + primitives
+        total_fifo_cost += ladder.cost(depth)
         total_fifo_size += fifo_size
         total_fifo_size_effective += fifo_size_effective
     fifo_info["total_fifo_size_kiB"] = total_fifo_size / 8.0 / 1024.0
     fifo_info["total_fifo_size_effective_kiB"] = total_fifo_size_effective / 8.0 / 1024.0
+    fifo_info["total_fifo_primitives"] = total_primitives.as_dict()
+    fifo_info["total_fifo_cost"] = total_fifo_cost
+    fifo_info["fifo_cost_weights"] = dict(cast("dict", ladder_opts["weights"]))
+    fifo_info["fifo_cost_model_of_search"] = cfg.fifo_cost_model.value
 
     report_dir = Path(cfg.output_dir) / "report"
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -957,6 +1027,7 @@ def step_set_fifo_depths(
         json.dump(fifo_info, f, indent=2)
 
     if live_fifo_sizing:
+        add_substep_time(cfg, "post_sizing", time.time() - t_post)
         return model
 
     model = model.transform(GiveUniqueNodeNamesRecursive(prefix=parent_node))
@@ -969,6 +1040,7 @@ def step_set_fifo_depths(
     # IP Gen for the inserted FIFOs and any remaining
     # IPs that needed to be re-gen after FIFO insertion
     model = step_hw_ipgen(model, cfg, parent_node=parent_node)
+    add_substep_time(cfg, "post_sizing", time.time() - t_post)
     return model
 
 
@@ -977,7 +1049,13 @@ def step_generate_hardware(
     model: ModelWrapper, cfg: DataflowBuildConfig, parent_node: str | None = None
 ) -> ModelWrapper:
     """Generate the hardware IP of the model. This includes generating the code, IPs and sizing the
-    fifos for the model and all submodels."""
+    fifos for the model and all submodels.
+
+    The parts are timed in ``time_per_substep.json`` (see :data:`SUBSTEP_REPORT`).
+    """
+    if parent_node is None:
+        # a fresh report per build; the submodels add to it below
+        (cfg.get_report_directory() / SUBSTEP_REPORT).unlink(missing_ok=True)
     model = model.transform(GiveUniqueNodeNamesRecursive(prefix=parent_node))
     # Recursively call this step for all subgraphs
     for node in model.get_nodes_by_op_type("FINNLoop"):
@@ -990,11 +1068,15 @@ def step_generate_hardware(
 
         node_inst.set_nodeattr("body", loop_model.graph)
     # Codegen for the current model
+    t0 = time.time()
     model = step_hw_codegen(model, cfg, parent_node=parent_node)
+    add_substep_time(cfg, "hw_codegen", time.time() - t0)
     log.info("Codegen for the current model done, starting IP generation...")
 
     # Stitch submodels
-    for node in model.get_nodes_by_op_type("FINNLoop"):
+    t0 = time.time()
+    loops = model.get_nodes_by_op_type("FINNLoop")
+    for node in loops:
         node_inst = cast("FINNLoop", getCustomOp(node))
         loop_model = cast("ModelWrapper", node_inst.get_nodeattr("body"))
         # Pack subgraph with IPs and FIFOs into stitched IP
@@ -1006,8 +1088,12 @@ def step_generate_hardware(
             )
         )
         node_inst.set_nodeattr("body", loop_model.graph)
+    if loops:
+        add_substep_time(cfg, "mlo_stitch", time.time() - t0)
     # IP Gen for the current model
+    t0 = time.time()
     model = step_hw_ipgen(model, cfg, parent_node=parent_node)
+    add_substep_time(cfg, "hw_ipgen", time.time() - t0)
     log.info("IP generation for the current model done, starting FIFO sizing...")
 
     # FIFO sizing for the current model
@@ -1909,7 +1995,6 @@ def step_measure_rtlsim_performance(model: ModelWrapper, cfg: DataflowBuildConfi
         cfg._resolve_fpga_part(),
         cfg._resolve_hls_clk_period(),
         cfg.functional_simulation,
-        max_qsrl_depth=256,
         performance_sim=True,
         shm_prefix=None,
         mpi_config=MpiSimConfig.from_build_config(cfg),
@@ -1937,6 +2022,16 @@ def step_measure_rtlsim_performance(model: ModelWrapper, cfg: DataflowBuildConfi
             )
         fifo_depth[i] = fifos
 
+    # The software FIFOs of the simulation get the capacities fifo.sv builds for the depths
+    options = ladder_options(cfg)
+    ladders = [
+        [
+            FIFOLadder(getHWCustomOp(node).get_outstream_width(j), **options)
+            for j in range(len(node.output))
+        ]
+        for node in nodes
+    ]
+    sim.fifo_capacity = lambda n, f, d: ladders[n][f].capacity(d)
     results = sim.simulate(fifo_depth, max_cycles=max_iters)
     outputs: list[dict] = []
     for res in results[0]:

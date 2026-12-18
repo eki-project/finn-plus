@@ -1,0 +1,114 @@
+{
+  "global": {
+    "bitfile_name": "bitfile/finn-accel.bit",
+    "report_path": "report",
+    "PAF": {
+      "rails": [
+        "0V85",
+        "1V2_PL"
+      ],
+      "sensors": []
+    }
+  },
+  "experiments": [
+    {
+      "name": "experiment_fifosizing",
+      "warmup": 1,
+      "num_runs": 1,
+      "functions": [
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "binary_largest_first",
+            "stop_condition": "interval",
+            "relaxation_sweep": false,
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        },
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "bottom_up_exact",
+            "stop_condition": "interval",
+            "max_runtime_s": 3600,
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        },
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "top_down_bnb",
+            "seed_strategy": "binary_largest_first",
+            "node_order": "dfs",
+            "stop_condition": "interval",
+            "max_runtime_s": 3600,
+            "report_name": "top_down_bnb_dfs",
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        },
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "top_down_bnb",
+            "seed_strategy": "binary_largest_first",
+            "node_order": "best_bound",
+            "stop_condition": "interval",
+            "max_runtime_s": 3600,
+            "report_name": "top_down_bnb_best_bound",
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        },
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "binary_largest_first",
+            "stop_condition": "both",
+            "relaxation_sweep": false,
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        },
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "bottom_up_exact",
+            "stop_condition": "both",
+            "max_runtime_s": 3600,
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        },
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "top_down_bnb",
+            "seed_strategy": "binary_largest_first",
+            "node_order": "dfs",
+            "stop_condition": "both",
+            "max_runtime_s": 3600,
+            "report_name": "top_down_bnb_dfs",
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        },
+        {
+          "function_name": "experiment_fifosizing",
+          "kwargs": {
+            "search_strategy": "top_down_bnb",
+            "seed_strategy": "binary_largest_first",
+            "node_order": "best_bound",
+            "stop_condition": "both",
+            "max_runtime_s": 3600,
+            "report_name": "top_down_bnb_best_bound",
+            "relaxation": 0.0,
+            "cost_model": "primitives"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -123,6 +123,11 @@ class Simulation {
     }
 };
 
+// Pass-through latency of the software FIFOs between the node simulations: the two cycles of
+// the consolidated fifo.sv in its shift-register and LUTRAM styles, as the virtual FIFOs of the
+// live FIFO sizing use them. The block RAM (3 cycles) and URAM (about 6) styles are not modelled.
+inline constexpr unsigned FIFO_PASS_THROUGH_LATENCY = 2;
+
 // Small struct used for exange. Will be changed later to more complex data structure.
 struct CommData {
     bool data;
@@ -283,7 +288,7 @@ class SingleNodeSimulation : public Simulation<IStreamsSize, OStreamsSize, Loggi
         if constexpr (!LastNode) {
             // Create FIFO buffer
             for (std::size_t i = 0; i < OStreamsSize; ++i) {
-                fifo[i] = FIFO(initialFIFODepth);
+                fifo[i] = FIFO(initialFIFODepth, FIFO_PASS_THROUGH_LATENCY);
             }
         }
 

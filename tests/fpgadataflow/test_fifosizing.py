@@ -178,33 +178,38 @@ def test_fifosizing_linear(topology: Literal["tfc", "cnv"]) -> None:
     build.build_dataflow_cfg(str(tmp_output_dir / "model.onnx"), cfg)
 
     if topology == "tfc":
+        # Depths of the search over the cost steps of fifo.sv (primitive cost): a FIFO whose
+        # observed peak fits the five slots of the smallest shift register stays at depth 3
+        # (the largest depth with the smallest occupancy counter), deeper ones end on a step
+        # of the counter width (15), on the shift-register floor of the search (33) or on a
+        # LUTRAM step (127).
         expected_fifos = {
             "fifo_depths": {
                 "StreamingFIFO_rtl_0": 2,
-                "StreamingFIFO_rtl_1": 32,
-                "StreamingFIFO_rtl_2": 32,
+                "StreamingFIFO_rtl_1": 3,
+                "StreamingFIFO_rtl_2": 3,
                 # DWC -> MVAU_hls_0 (SIMD=7): the MVAU reads its whole 112-word input vector
                 # in the first 112 cycles of a 7168-cycle frame, so it needs the next vector
                 # buffered up front to run at full rate.
-                "StreamingFIFO_rtl_3": 160,
-                "StreamingFIFO_rtl_4": 32,
-                "StreamingFIFO_rtl_5": 32,
-                "StreamingFIFO_rtl_6": 32,
-                "StreamingFIFO_rtl_7": 32,
-                "StreamingFIFO_rtl_8": 32,
-                "StreamingFIFO_rtl_9": 32,
+                "StreamingFIFO_rtl_3": 127,
+                "StreamingFIFO_rtl_4": 33,
+                "StreamingFIFO_rtl_5": 15,
+                "StreamingFIFO_rtl_6": 3,
+                "StreamingFIFO_rtl_7": 3,
+                "StreamingFIFO_rtl_8": 3,
+                "StreamingFIFO_rtl_9": 3,
             },
             "fifo_sizes": {
-                "StreamingFIFO_rtl_0": 1024,
-                "StreamingFIFO_rtl_1": 1024,
-                "StreamingFIFO_rtl_2": 64,
-                "StreamingFIFO_rtl_3": 2240,
-                "StreamingFIFO_rtl_4": 64,
-                "StreamingFIFO_rtl_5": 64,
-                "StreamingFIFO_rtl_6": 64,
-                "StreamingFIFO_rtl_7": 256,
-                "StreamingFIFO_rtl_8": 1024,
-                "StreamingFIFO_rtl_9": 1024,
+                "StreamingFIFO_rtl_0": 64,
+                "StreamingFIFO_rtl_1": 96,
+                "StreamingFIFO_rtl_2": 6,
+                "StreamingFIFO_rtl_3": 1778,
+                "StreamingFIFO_rtl_4": 66,
+                "StreamingFIFO_rtl_5": 30,
+                "StreamingFIFO_rtl_6": 6,
+                "StreamingFIFO_rtl_7": 24,
+                "StreamingFIFO_rtl_8": 96,
+                "StreamingFIFO_rtl_9": 96,
             },
             "ram_style": {
                 "StreamingFIFO_rtl_0": "auto",
@@ -218,7 +223,7 @@ def test_fifosizing_linear(topology: Literal["tfc", "cnv"]) -> None:
                 "StreamingFIFO_rtl_8": "auto",
                 "StreamingFIFO_rtl_9": "auto",
             },
-            "total_fifo_size_kiB": 0.8359375,
+            "total_fifo_size_kiB": 0.276123046875,
         }
     else:
         expected_fifos = {
@@ -343,6 +348,14 @@ def test_fifosizing_linear(topology: Literal["tfc", "cnv"]) -> None:
         fifo_sizing_report = json.load(f)
     assert fifo_sizing_report["fifo_depths"] == expected_fifos["fifo_depths"]
     assert fifo_sizing_report["ram_style"] == expected_fifos["ram_style"]
+    if topology == "tfc":
+        assert fifo_sizing_report["fifo_sizes"] == expected_fifos["fifo_sizes"]
+        assert fifo_sizing_report["total_fifo_size_kiB"] == expected_fifos["total_fifo_size_kiB"]
+        # primitives and scalar cost of the built FIFOs are reported for every strategy
+        assert fifo_sizing_report["total_fifo_primitives"]["bram18"] == 0
+        assert fifo_sizing_report["total_fifo_cost"] == pytest.approx(
+            sum(fifo_sizing_report["fifo_costs"].values())
+        )
     # the effective storage is the capacity fifo.sv builds for the depth times the data width:
     # at least five slots for a shift register, whole address spaces for block RAM
     assert (

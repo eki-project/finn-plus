@@ -671,23 +671,19 @@ def test_experiment_fifosizing_with_capacity_model(tmp_path):
         fifo_config = json.load(f)
 
     # every register value written is a capacity of fifo.sv minus the offset: never below the
-    # 5-slot shift-register floor, 515 slots for a block RAM request between 258 and 513
+    # 5-slot shift-register floor, 514 slots for a block RAM request between 258 and 513
     assert written and all(all(r >= 4 for r in regs) for regs in written)
-    assert all(
-        regs[1] in (514, 516, 1026) or regs[1] >= 1026 or regs[1] == 514
-        for regs in written
-        if regs[1] > 256
-    )
+    assert all(regs[1] in (513, 515) or regs[1] >= 1025 for regs in written if regs[1] > 256)
     # the search starts at the floor-lifted peaks and ends on plateau tops
     search = sizing["search"]
     requested = search["fifo_depths"]
     realized = search["realized_fifo_depths"]
     assert realized == [4, 512, 4, 4] and requested[1] <= 512 and requested[1] >= 257
     assert sizing["fifo_depths"] == {str(i): d + 1 for i, d in enumerate(realized)}
-    assert sizing["fifo_capacities"] == {"0": 5, "1": 515, "2": 5, "3": 5}
-    assert search["fifo_capacities"] == [5, 515, 5, 5]
-    assert sizing["fifo_sizes"] == {"0": 40, "1": 515 * 64, "2": 80, "3": 160}
-    assert sizing["fifo_size_total_kB"] == pytest.approx((40 + 515 * 64 + 80 + 160) / 8000)
+    assert sizing["fifo_capacities"] == {"0": 5, "1": 514, "2": 5, "3": 5}
+    assert search["fifo_capacities"] == [5, 514, 5, 5]
+    assert sizing["fifo_sizes"] == {"0": 40, "1": 514 * 64, "2": 80, "3": 160}
+    assert sizing["fifo_size_total_kB"] == pytest.approx((40 + 514 * 64 + 80 + 160) / 8000)
     assert sizing["fifo_size_requested_kB"] == pytest.approx(
         sum((d + 1) * w for d, w in zip(requested, widths)) / 8000
     )

@@ -193,6 +193,18 @@ def start_bench_run(config_name: str, config: list | None = None) -> int | None:
         # between their starts: the first task publishes it, the others follow
         config_expanded = publish_expanded(artifacts_dir, config_expanded)
 
+    # Optional parameter overrides for every run of this job (JSON object in the environment,
+    # e.g. the BENCH_PARAM_OVERRIDES pipeline variable): run an existing config such as the
+    # regression suite with a different FIFO sizing method without editing the config file
+    overrides = os.environ.get("BENCH_PARAM_OVERRIDES", "").strip()
+    if overrides:
+        overrides_dict = json.loads(overrides)
+        if not isinstance(overrides_dict, dict):
+            raise ValueError("BENCH_PARAM_OVERRIDES must be a JSON object")
+        print(f"Applying parameter overrides to every run: {overrides_dict}")
+        for run_params in config_expanded:
+            run_params.update(overrides_dict)
+
     # Save config (only first job of array) for logging purposes
     if task_id == 0:
         with (Path(summary_dir) / "bench_config.json").open("w") as f:

@@ -175,6 +175,42 @@ def run_test(variant: str, num_workers: str, tests_dir: Path, args: str = "") ->
                     posix=IS_POSIX,
                 )
             )
+        case "fifo_model_ci":
+            # Only the TEG-based FIFO sizing tests (marker fifo_model): model core, per-operator
+            # differential tests against XSI and the end-to-end comparisons against recorded
+            # baselines. Used by the dedicated CI test suite to iterate on the operator
+            # templates without running the rest of the suite.
+            fifo_model_rc = subprocess.run(
+                shlex.split(
+                    f"{sys.executable} -m pytest -q -rf --tb=short -m 'fifo_model' "
+                    f"--junitxml={ci_project_dir}/reports/fifo_model.xml "
+                    f"--html={ci_project_dir}/reports/fifo_model.html "
+                    f"--reruns 1 --dist worksteal -n {num_workers}",
+                    posix=IS_POSIX,
+                )
+            ).returncode
+            # pytest exit code 5 means "no tests collected", not a failure
+            if fifo_model_rc not in (0, 5):
+                sys.exit(1)
+        case "milp_scaling":
+            # The MILP solver scaling experiments (marker milp_scaling): one long-running
+            # process (the solvers are multi-threaded themselves), configured through the
+            # MILP_SCALING_* environment variables, results under reports/milp_scaling. In a
+            # Slurm job array every task runs this and takes its share of the plan, so the
+            # reports get one name per task.
+            task = os.environ.get("SLURM_ARRAY_TASK_ID")
+            suffix = f"_task{int(task):03d}" if task is not None else ""
+            scaling_rc = subprocess.run(
+                shlex.split(
+                    f"{sys.executable} -m pytest -q -rf --tb=short -m 'milp_scaling' "
+                    f"--junitxml={ci_project_dir}/reports/milp_scaling{suffix}.xml "
+                    f"--html={ci_project_dir}/reports/milp_scaling{suffix}.html "
+                    f"-p no:xdist -s",
+                    posix=IS_POSIX,
+                )
+            ).returncode
+            if scaling_rc not in (0, 5):
+                sys.exit(1)
         case "full_ci":
             main_xml = f"{ci_project_dir}/reports/main.xml"
             main_html = f"{ci_project_dir}/reports/main.html"

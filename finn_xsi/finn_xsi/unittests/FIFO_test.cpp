@@ -847,6 +847,59 @@ TEST_F(FIFOTest, TestTimeout){
     EXPECT_TRUE(fifo.toggleClock());  // Still should return true
 }
 
+// ===== Pass-through latency of two cycles (fifo.sv) =====
+
+// One simulation cycle as SingleNodeSimulation::runSingleCycle drives the FIFO; returns the
+// valid the consumer sees in the next cycle
+static bool cycle(FIFO& fifo, bool valid, bool ready) {
+    fifo.setInputValid(valid);
+    fifo.setOutputReady(ready);
+    fifo.toggleClock();
+    return fifo.getOutputValid();
+}
+
+TEST_F(FIFOTest, DefaultLatencyIsOneCycle) {
+    FIFO fifo(4);
+    EXPECT_EQ(fifo.getLatency(), 1u);
+    EXPECT_TRUE(cycle(fifo, true, true));  // pushed in cycle 0, offered in cycle 1
+}
+
+TEST_F(FIFOTest, LatencyTwoDelaysTheFirstItem) {
+    FIFO fifo(4, 2);
+    EXPECT_EQ(fifo.getLatency(), 2u);
+    EXPECT_FALSE(cycle(fifo, true, true));  // pushed in cycle 0, not offered in cycle 1
+    EXPECT_EQ(fifo.size(), 1u);             // but it occupies the FIFO
+    EXPECT_TRUE(cycle(fifo, false, true));  // offered in cycle 2 (ready in cycle 1 pops nothing)
+    EXPECT_EQ(fifo.size(), 1u);
+    EXPECT_FALSE(cycle(fifo, false, true));  // popped in cycle 2
+    EXPECT_TRUE(fifo.isEmpty());
+}
+
+TEST_F(FIFOTest, LatencyTwoSustainsOneItemPerCycle) {
+    FIFO fifo(8, 2);
+    int popped = 0;
+    bool valid = false;
+    for (int c = 0; c < 100; ++c) {
+        popped += valid;  // the consumer is always ready: it takes what it was offered
+        valid = cycle(fifo, true, true);
+    }
+    EXPECT_EQ(popped, 98);            // two cycles of latency, then one item per cycle
+    EXPECT_EQ(fifo.getMaxUtil(), 2u);  // two items in flight
+}
+
+TEST_F(FIFOTest, LatencyTwoKeepsTheCapacity) {
+    FIFO fifo(3, 2);
+    for (int c = 0; c < 10; ++c) {
+        cycle(fifo, true, false);
+    }
+    EXPECT_EQ(fifo.size(), 3u);
+    EXPECT_FALSE(fifo.getInputReady());
+    EXPECT_TRUE(fifo.getOutputValid());
+    fifo.reset(3);
+    EXPECT_EQ(fifo.getLatency(), 2u);  // a reset keeps the latency
+    EXPECT_FALSE(cycle(fifo, true, true));
+}
+
 // Main function to run all tests
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

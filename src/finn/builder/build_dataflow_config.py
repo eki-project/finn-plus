@@ -98,10 +98,26 @@ class AutoFIFOSizingMethod(str, Enum):
 
     LIVE_FIFO = "live_fifo"
     DISTRIBUTED_SIMULATION = "distributed_sim"
+    #: SimFIFO's per-FIFO minimisation with the RTL simulators replaced by an abstract
+    #: (timed-event-graph) simulation of the operator control paths: no synthesis, no XSI.
+    ABSTRACT_SIM = "abstract_sim"
+    #: Exact minimum-cost sizing as a mixed-integer linear program on the same model. Always
+    #: reports the instance size; solves only small instances (see teg_milp_max_constraints).
+    MILP = "milp"
     #: Skip any sizing simulation and keep all inserted FIFOs at their minimal
     #: (default) depth. Useful for designs that are known to work without deeper
     #: FIFOs and avoids having to maintain a fifo_config_file.
     FORCE_MINIMAL_FIFOS = "force_minimal_fifos"
+
+
+class FIFOCostModel(str, Enum):
+    """Cost that the simulation- and model-based FIFO sizing strategies minimise."""
+
+    #: FPGA primitives of fifo.sv (LUTs, flip-flops, RAMB18, URAM288) weighted by the
+    #: capacity of the target device (finn.util.fifo_cost)
+    PRIMITIVES = "primitives"
+    #: Realized storage: the capacity fifo.sv builds for a depth times the stream width
+    BITS = "bits"
 
 
 class LargeFIFOMemStyle(str, Enum):
@@ -734,6 +750,13 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     #: recorded in the fifo_sizing.json report / fifo_config_file per FIFO.
     large_fifo_mem_style: LargeFIFOMemStyle = LargeFIFOMemStyle.AUTO
 
+    #: (Only relevant when auto_fifo_strategy is distributed_sim, abstract_sim or milp)
+    #: Cost the FIFO sizing minimises and the candidate depths it considers, both derived
+    #: from what fifo.sv builds for a depth, width and memory style: PRIMITIVES (default)
+    #: or BITS. The live sizing on the board has the same choice in its experiment config
+    #: (cost_model), so that all strategies can be compared under one cost.
+    fifo_cost_model: FIFOCostModel = FIFOCostModel.PRIMITIVES
+
     #: Enable saving waveforms from simulation-based FIFO sizing.
     fifosim_save_waveform: bool = False
 
@@ -770,6 +793,88 @@ class DataflowBuildConfig(DataClassJSONMixin, DataClassYAMLMixin):
     #: this explicitly to override auto-detection, e.g. outside SLURM or to use only a
     #: subset of the allocation.
     fifosim_mpi_hosts: Optional[str] = None
+
+    #: (Only relevant when auto_fifo_strategy == abstract_sim or milp)
+    #: Search orders of the per-FIFO minimisation (names of
+    #: finn.transformation.fpgadataflow.fifo_depth_search.MinimizationOrder); the cheapest
+    #: result (total FIFO bits) is used.
+    teg_minimization_orders: list[str] = field(default_factory=lambda: ["NODE_ORDER"])
+
+    #: (Only relevant when auto_fifo_strategy == abstract_sim or milp)
+    #: Maximum number of frames per abstract simulation before the interval is estimated
+    #: from the mean of the second half (the simulation normally stops earlier, as soon
+    #: as the execution is detected to be periodic).
+    teg_max_frames: int = 64
+
+    #: (Only relevant when auto_fifo_strategy == abstract_sim or milp)
+    #: Target frame interval in cycles; defaults to the bottleneck interval measured with
+    #: unbounded FIFOs.
+    teg_target_interval: Optional[int] = None
+
+    #: (Only relevant when auto_fifo_strategy == abstract_sim or milp)
+    #: Write the timed-event-graph model as JSON into the report directory.
+    teg_dump_model: bool = False
+
+    #: (Only relevant when auto_fifo_strategy == abstract_sim or milp)
+    #: Simulator backend: "native" (C++ core compiled on first use with the system
+    #: compiler, 30-50x faster), "python", or "auto" (native when available). The
+    #: environment variable FINN_TEG_SIM_BACKEND applies when this is None.
+    teg_sim_backend: Optional[str] = None
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: Largest MILP (number of constraint rows) that is actually solved; larger instances
+    #: only produce the size report.
+    teg_milp_max_constraints: int = 200000
+
+    #: (Only relevant when auto_fifo_strategy == milp) Solver time limit in seconds.
+    teg_milp_time_limit: float = 600.0
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: MILP solver: "highs" (bundled with SciPy, single-threaded) or "gurobi" (needs the
+    #: gurobipy package, extra "gurobi", and a Gurobi license; multi-threaded, writes every
+    #: improved solution to fifo_sizing_milp_incumbent.json and a progress heartbeat to
+    #: fifo_sizing_milp_progress.json while it runs).
+    teg_milp_solver: str = "highs"
+
+    #: (Only relevant when auto_fifo_strategy == milp) Solver threads (0: solver default).
+    teg_milp_threads: int = 0
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: Relative optimality gap at which the solver stops (None: solver default, 1e-4).
+    teg_milp_mip_gap: Optional[float] = None
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: Seconds between progress reports (log and heartbeat file) during the solve.
+    teg_milp_progress_interval_s: float = 60.0
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: Soft memory limit in GB after which Gurobi stops with its best solution (None: none).
+    teg_milp_mem_limit_gb: Optional[float] = None
+
+    #: (Only relevant when auto_fifo_strategy == milp and teg_milp_solver == gurobi)
+    #: Further Gurobi parameters by name, applied last (e.g. {"Method": -1, "NodefileStart":
+    #: 100}); the root LP uses dual simplex by default because the barrier method's
+    #: factorisation needs memory far beyond the size of these instances.
+    teg_milp_solver_params: dict[str, Any] = field(default_factory=dict)
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: Also offer the cost steps below the 33-entry shift-register floor of the simulation
+    #: searches as candidates, so that the MILP reports the true minimum.
+    teg_milp_fine_candidates: bool = True
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: How far the candidate depths of every FIFO reach. "cost" (default): up to the largest
+    #: depth that a configuration no more expensive than a known feasible one (the result of
+    #: the abstract_sim search) can afford, with per-FIFO lower bounds from the simulator. A
+    #: solve to optimality is then optimal over all depths. "occupancy": up to the peak
+    #: occupancies of the unbounded run, the smaller instance of earlier versions, which is
+    #: optimal only among the configurations below those occupancies (an optimum may move
+    #: capacity from a wide FIFO to a narrow one and exceed its occupancy there).
+    teg_milp_candidate_box: str = "cost"
+
+    #: (Only relevant when auto_fifo_strategy == milp)
+    #: Fall back to abstract_sim instead of failing when the MILP is too large.
+    teg_milp_fallback_to_abstract_sim: bool = False
 
     #: (Optional) Target clock frequency (in nanoseconds) for Vitis HLS synthesis.
     #: e.g. `hls_clk_period_ns=5.0` will target a 200 MHz clock.
