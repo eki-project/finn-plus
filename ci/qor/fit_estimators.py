@@ -250,6 +250,32 @@ def _float_or_none(value):
     return None if value != value else value  # NaN -> None (JSON)
 
 
+#: Provenance columns of a database row (file metadata, see finn.qor.database)
+OOF_ID_COLS = ("pipeline_id", "pipeline_name", "commit", "date")
+
+
+def out_of_fold_table(
+    estimator: QoREstimator, df: pd.DataFrame, sample_errors: dict[str, pd.DataFrame]
+) -> pd.DataFrame:
+    """One row per training sample: its provenance (pipeline, commit, date), run parameters,
+    dut_info and derived features, the target value and the out-of-fold prediction of every
+    regressor. The provenance lets inconsistent rows be traced back to the pipeline (and
+    code) that produced them, e.g. when a new batch shifts the CV score of an operator."""
+    rows = estimator.rows_with_target(df).reset_index(drop=True)
+    context = list(
+        dict.fromkeys(
+            [c for c in OOF_ID_COLS if c in rows.columns]
+            + sorted(c for c in rows.columns if c.startswith(("params.", "dut_info.")))
+            + [c for c in estimator.feature_cols if c in rows.columns]
+        )
+    )
+    oof = rows[context].copy()
+    oof["y_true"] = rows[estimator.target].values
+    for reg, errors in sample_errors.items():
+        oof[reg] = errors["y_pred"].values
+    return oof
+
+
 def main() -> int:
     args = parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -344,9 +370,7 @@ def main() -> int:
                 pd.concat(result.cv_results.values(), ignore_index=True).to_csv(
                     f"{base}_cv_results.csv", index=False
                 )
-            oof = pd.DataFrame({"y_true": estimator.rows_with_target(df)[target].values})
-            for reg, errors in result.sample_errors.items():
-                oof[reg] = errors["y_pred"].values
+            oof = out_of_fold_table(estimator, df, result.sample_errors)
             oof.to_csv(f"{base}_oof_predictions.csv", index=False)
             equation = estimator.metadata.get("equation")
             if equation is not None:
