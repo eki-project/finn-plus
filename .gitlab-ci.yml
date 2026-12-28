@@ -156,6 +156,9 @@ variables:
   NAS_EVAL_TIMEOUT:
     description: "NAS: time limit per candidate evaluation in seconds"
     value: "300"
+  NAS_TRAIN_MAX_SECONDS:
+    description: "NAS: wall-clock limit of one in-loop training of a train:<epochs> search arm in seconds (0 = none); an aborted training counts with the epochs it finished"
+    value: "1800"
   NAS_WORKERS:
     description: "NAS: parallel oracle worker processes per sampling/CPU search job (about 2 GB each)"
     value: "48"

@@ -11,6 +11,9 @@ import importlib.util
 import json
 import random
 import re
+import shutil
+import subprocess
+import sys
 import yaml
 from pathlib import Path
 from typing import Any
@@ -361,10 +364,22 @@ class TestNasPipeline:
             if "$NAS_GPU_PARTITION" in job["variables"]["SCHEDULER_PARAMETERS"]:
                 gpu_jobs.append(name)
                 assert "--gres $NAS_GPU_GRES" in job["variables"]["SCHEDULER_PARAMETERS"], name
-                assert job.get("timeout") == "24h", name
+                # the timer includes the wait in the GPU queue
+                assert job.get("timeout") == "72h", name
         assert {"NAS Ground Truth", "NAS Train Fronts", "NAS Rescore", "NAS Long Training"} <= set(
             gpu_jobs
         )
+
+    def test_cpu_node_jobs_have_an_explicit_timeout(self, pipeline: _Pipeline) -> None:
+        cpu_jobs = [name for name in pipeline.jobs if ".nas_node_cpu" in pipeline.chain(name)]
+        assert "NAS Sample" in cpu_jobs and ARM_JOB_PREFIX + "graded_synflow" in cpu_jobs
+        for name in cpu_jobs:
+            on_gpu = ".nas_node_gpu" in pipeline.chain(name)
+            assert pipeline.jobs[name].get("timeout") == ("72h" if on_gpu else "48h"), name
+        # every job that runs the oracle for hours has a timeout of its own
+        for name, job in pipeline.jobs.items():
+            if name == "NAS Sample" or name.startswith(ARM_JOB_PREFIX):
+                assert job.get("timeout") in ("48h", "72h"), name
 
     def test_variables_are_declared(self, pipeline: _Pipeline) -> None:
         """Every NAS_* variable a job uses is declared, forwarded or set by the scripts."""
@@ -396,6 +411,122 @@ class TestNasPipeline:
         assert "finn nas search $NAS_COMMON $NAS_ORACLE $NAS_QOR $NAS_DATA $NAS_SPACE" in search
         assert "--cost-model" not in search.split("finn nas search")[1]  # comes from the arm
         assert '"$NAS_RUN/search_$NAS_ARM"' in search
+        assert "--train-max-seconds $NAS_TRAIN_MAX_SECONDS" in search.split("finn nas search")[1]
+        assert pipeline.parent["variables"]["NAS_TRAIN_MAX_SECONDS"]["value"] == "1800"
+
+    def test_runs_are_checkpointed_and_partial_results_collected(self, pipeline: _Pipeline) -> None:
+        """Sampling and every search resume from the store on a retry (same script)."""
+        from finn.interface.run_finn import nas_sample, nas_search
+
+        env = "\n".join(str(line) for line in pipeline.raw[".nas_env"]["script"])
+        assert 'NAS_PARTIAL="$NAS_STORE/partial"' in env
+        assert 'NAS_CMD_RESTORE="finn nas restore-checkpoint"' in env
+        # the directory is the same for every job of a (pipeline, run): nothing job-specific
+        name = re.search(r'NAS_RESULT_NAME="([^"]*)"', env)
+        assert name is not None and "CI_JOB" not in name.group(1)
+        runs = {"NAS Sample": ("finn nas sample", "sampling", nas_sample)}
+        for arm in pipeline.arm_jobs():
+            runs[ARM_JOB_PREFIX + arm] = ("finn nas search", "search_$NAS_ARM", nas_search)
+        for job, (command, run, click_command) in runs.items():
+            script = pipeline.script_text(job)
+            body = script.split(command)[1]
+            assert f'--checkpoint-dir "$NAS_PARTIAL/{run}"' in body, job
+            assert f'"$NAS_RUN/{run}" || status=$?' in body, job
+            # collected whatever the command returned, the checkpoint dropped on success only
+            finish = (
+                f"nas_finish {run} $status" if run == "sampling" else f'nas_finish "{run}" $status'
+            )
+            assert finish in body and body.index(finish) < body.index("exit $status"), job
+            assert pipeline.jobs[job]["artifacts"]["when"] == "always", job
+            # the options exist on the command
+            options = re.findall(r"(--[a-z-]+)", body.split("|| status")[0])
+            known = {opt for param in click_command.params for opt in param.opts}
+            assert {"--checkpoint-dir"} <= set(options) <= known, (job, set(options) - known)
+        # the jobs that work on the results of others pick up the checkpoints of killed runs
+        for job in pipeline.jobs:
+            if job in runs or job == "NAS Snapshot":
+                continue
+            script = pipeline.jobs[job]["script"]
+            assert script[1] == "nas_adopt_partials", job
+
+    def test_collection_of_partial_results(self, pipeline: _Pipeline, tmp_path: Path) -> None:
+        """The shell helpers of the preamble, run for real on a run directory and a checkpoint."""
+        from finn.nas.experiments.checkpoint import count_records, read_checkpoint, save_checkpoint
+
+        if shutil.which("bash") is None:
+            pytest.skip("needs bash")
+        env = "\n".join(str(line) for line in pipeline.raw[".nas_env"]["script"])
+        names = ("nas_adopt_partial", "nas_adopt_partials", "nas_collect", "nas_finish")
+        functions = []
+        for name in names:
+            match = re.search(rf"^{name}\(\) \{{\n(?:.*\n)*?\}}$", env, re.M)
+            assert match is not None, name
+            functions.append(match.group(0))
+        restore = tmp_path / "restore.py"
+        restore.write_text(
+            "import sys\n"
+            "from finn.nas.experiments.checkpoint import restore_checkpoint\n"
+            "restore_checkpoint(sys.argv[1], sys.argv[2])\n"
+        )
+        out, run, partial = (
+            tmp_path / "artifacts",
+            tmp_path / "runs",
+            tmp_path / "store" / "partial",
+        )
+        script = tmp_path / "helpers.sh"
+        script.write_text(
+            "set -eo pipefail\n"
+            f'NAS_OUT="{out}"\nNAS_RUN="{run}"\nNAS_PARTIAL="{partial}"\n'
+            f'NAS_CMD_RESTORE="{sys.executable} {restore}"\n' + "\n".join(functions) + '\n"$@"\n'
+        )
+
+        def call(*args: str) -> None:
+            subprocess.run(["bash", str(script), *args], check=True)  # noqa: S603, S607
+
+        def run_dir(path: Path, records: int) -> list[Path]:
+            path.mkdir(parents=True, exist_ok=True)
+            (path / "records.jsonl").write_text("".join(f'{{"n": {i}}}\n' for i in range(records)))
+            (path / "work").mkdir(exist_ok=True)
+            return [path / "records.jsonl"]
+
+        def checkpoint(name: str, records: int) -> None:
+            state = {"kind": "search", "records_file": "records.jsonl", "records": records}
+            save_checkpoint(partial / name, run_dir(tmp_path / "source" / name, records), state)
+
+        for directory in (out, run, partial):
+            directory.mkdir(parents=True)
+        # a search that failed before it restored anything: the checkpoint reaches the artifacts
+        checkpoint("search_a", 12)
+        call("nas_finish", "search_a", "1")
+        assert count_records(out / "search_a" / "records.jsonl") == 12
+        assert read_checkpoint(partial / "search_a") is not None
+        # one that failed later: its directory is ahead of the checkpoint and is what counts
+        checkpoint("search_b", 12)
+        run_dir(run / "search_b", 15)
+        call("nas_finish", "search_b", "3")
+        assert count_records(out / "search_b" / "records.jsonl") == 15
+        assert not (out / "search_b" / "work").exists()
+        assert read_checkpoint(partial / "search_b") is not None
+        # one that succeeded: collected, and the checkpoint is gone
+        checkpoint("search_c", 12)
+        run_dir(run / "search_c", 20)
+        call("nas_finish", "search_c", "0")
+        assert count_records(out / "search_c" / "records.jsonl") == 20
+        assert not (partial / "search_c").exists() and (partial / "search_b").exists()
+        # a run without checkpoint (ground truth, ...) is collected as before
+        run_dir(run / "groundtruth", 4)
+        call("nas_collect", "groundtruth")
+        assert count_records(out / "groundtruth" / "records.jsonl") == 4
+        call("nas_collect", "nothing_there")
+        assert not (out / "nothing_there").exists()
+        # a later job: the artifacts of a killed job are missing, its checkpoint stands in;
+        # what the artifacts already hold is not overwritten
+        shutil.rmtree(out / "search_a")
+        checkpoint("sampling", 30)
+        call("nas_adopt_partials")
+        assert count_records(out / "search_a" / "records.jsonl") == 12
+        assert count_records(out / "sampling" / "records.jsonl") == 30
+        assert count_records(out / "search_b" / "records.jsonl") == 15
         for name, command in (
             ("NAS Snapshot", "$NAS_CMD_SNAPSHOT"),
             ("NAS Train Fronts", "$NAS_CMD_TRAIN_FRONTS"),

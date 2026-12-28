@@ -27,7 +27,10 @@ verdict reaches the algorithm.
 All runs share the oracle options of `finn nas eval` (`--fpga-part`/`--board`,
 `--target-fps`, `--clk-period-ns`, ...) and write into `OUTPUT_DIR`; re-running with a larger
 `--count`/`--budget` extends resp. resumes a run. `--workers` evaluation processes run in
-parallel, each candidate has `--eval-timeout` seconds.
+parallel, each candidate has `--eval-timeout` seconds (and `--eval-grace` more before its
+worker is killed, see [below](#time-limits-and-lost-workers)). With `--checkpoint-dir DIR` a
+run can be continued by another job that starts with an empty `OUTPUT_DIR`
+([Checkpoints](#checkpoints)).
 
 ```bash
 DATA=../datasets/cifar10
@@ -83,6 +86,14 @@ raises an error or diverges leaves the candidate feasible: the error is recorded
 quality takes the sentinel of a missing value (see below). The zero-cost proxies are
 independent of the quality signal: add `--proxies` to record them as well.
 
+One training may take `--train-max-seconds` (default 1800, 0: no limit) of wall-clock time,
+checked before every batch. A training over the limit is aborted and recorded with
+`timed_out` and the error `time limit of N s exceeded after E of <epochs> epochs`; the
+candidate stays feasible and its quality is the best validation accuracy of the epochs that
+finished (the sentinel of a missing value if none did). Such a result is never taken over by
+`finn nas train-fronts`, and whether a candidate near the limit is aborted depends on the
+load of the machine, so choose the limit far above the usual training time.
+
 ### The loop
 
 One round of the loop covers the rest of the current generation: all its trials are asked,
@@ -91,6 +102,47 @@ once, results taken as they finish, so no worker waits for the slowest candidate
 every trial is told in trial order. A run is therefore reproducible for its seed regardless of
 the order in which the workers finish; the oracle and training seeds of a trial are
 `seed * 100003 + trial number`.
+
+While a generation is evaluated the log gets a status line every five minutes, so that a
+stall can be attributed from the log alone:
+
+```
+generation 14 in progress: 37/50 oracle results, 21 trained; workers: 3 running (longest for
+412 s), 10 queued, 1 killed at the deadline, 0 died so far; main process: training trial 687
+(4f0c2a9e51b3d7aa) for 95 s
+```
+
+`main process: waiting for oracle results` means the search waits for the workers, whose
+longest-running candidate is bounded by the deadline below. A training that is five minutes
+over its time limit hangs inside one batch (the limit is checked between batches): the line
+says so and the Python tracebacks of all threads are written to stderr once. Should the status
+lines themselves stop for more than two intervals (the main process hangs in native code
+without releasing the interpreter lock), `faulthandler` dumps the tracebacks from its own
+watchdog thread (`finn nas search` only, `run_search(watchdog=True)`).
+
+### Time limits and lost workers
+
+`GenotypeEvaluator` (`finn.nas.evaluate`, on the worker pool of `finn.nas.pool`) never waits
+indefinitely for a candidate:
+
+- Inside the worker an alarm ends the evaluation after `--eval-timeout` seconds
+  (`EvaluatorConfig.timeout_s`): `failure_category = timeout`, message `Evaluation exceeded N s.`
+  A Python signal handler only runs between bytecodes, so a candidate that hangs inside native
+  code (onnxruntime, torch, a C extension) never gets there.
+- The parent therefore knows which candidate runs in which worker since when (it hands the
+  tasks out itself, over one pipe per worker) and kills the worker process, with the process
+  group it leads, `--eval-grace` seconds (`EvaluatorConfig.grace_s`, default 60) after the
+  limit. The candidate is recorded as `timeout` at stage `worker` with the message `Worker
+  killed by the parent after N s: ...`; a fresh worker takes the next candidate. No deadline
+  with `--eval-timeout 0`.
+- A candidate whose worker process dies on its own (out of memory, segmentation fault) is
+  evaluated once more in a fresh worker and recorded as `internal_error` (`worker process died
+  (exit code C) in 2 attempts`) when that one dies too.
+
+Neither case touches the candidates in the other workers, and the order and indices of the
+results are those of an undisturbed run. Timeouts and worker deaths are transient failures:
+violation 1.0 under `graded`, like every failure of level 0. A worker whose initializer raises,
+or three workers in a row that do not come up, end the run with an error.
 
 ### Arms of the CI
 
@@ -268,10 +320,49 @@ in the population like any other trial.
 
 The Optuna study is stored in `study.journal` (`JournalStorage` with a file backend); a run
 with a larger `--budget` in the same directory continues the study and the generation it
-stopped in. Trials left running by an interrupted run are closed as failed and are not
-counted: the records of a generation are written when all of its trials are told, so an
-interruption loses the evaluations (and trainings) of the generation in progress. The wall
-time of the run is kept in the journal and adds up over its sessions.
+stopped in. The state of the sampler's random generator is stored in the journal after every
+told batch (study attribute `sampler_rng_state`), so the continuation proposes exactly the
+trials an uninterrupted run would have (journals written before this was stored resume with a
+re-seeded generator, as they did). Trials left running by an interrupted run are closed as
+failed and are not counted: the records of a generation are written when all of its trials are
+told, so an interruption loses the evaluations (and trainings) of the generation in progress.
+The wall time of the run is kept in the journal and adds up over its sessions.
+
+### Checkpoints
+
+A run directory on a node-local disk is lost with its job. With `--checkpoint-dir DIR` (a
+directory on a persistent file system; `run_search(checkpoint_dir=...)`,
+`run_sampling(checkpoint_dir=..., checkpoint_every=...)`) the run copies its files there
+whenever they are consistent with each other:
+
+- a search after every told batch (the rest of a generation), when the records and the
+  journal describe the same trials: `records.jsonl`, `study.journal`, `config.json`, and
+  `summary.json` once the run finished;
+- a sampling run every `--checkpoint-every` (default 200) new records and at the end:
+  `samples.jsonl`, `config.json`, `summary.json`.
+
+```
+DIR/checkpoint.json     the pointer: current state, its files and sizes, and for the reader
+                        kind (search/sampling), records, trials, budget or count, generation,
+                        timestamp (UTC), run (what identifies the run)
+DIR/state-000012/       the files of that state
+```
+
+A state is written to a temporary directory, renamed into place and made current by replacing
+`checkpoint.json` atomically; the state before it is removed afterwards. A crash at any point
+leaves the pointer on a complete state, and a reader never sees a records file that is ahead
+of or behind the journal next to it. A checkpoint that cannot be written (full or unreachable
+file system) is logged as a warning and skipped; the run goes on.
+
+At its start a run restores `OUTPUT_DIR` from the checkpoint when the checkpoint holds more
+records than `OUTPUT_DIR` (for a search also when it holds as many: the local journal may
+contain the trials of the interrupted generation, the one of the checkpoint does not) and
+then resumes as above. A search that was killed and resumed through its checkpoint therefore
+produces the records of an uninterrupted run with the same seed, trial by trial; a sampling
+run evaluates no genotype twice. A checkpoint of a different run (another search space, seed
+or search configuration apart from the budget) is refused with an error instead of being mixed
+in. `finn nas restore-checkpoint DIR OUTPUT_DIR` does the restore on its own (only when the
+checkpoint is ahead), e.g. to analyse the partial results of a killed run.
 
 ## Files and formats
 
@@ -283,7 +374,8 @@ One `finn.nas.evaluate.CandidateEvaluation.to_dict()` per line: `genotype`, `has
 ...), `proxies` (`{"scores": {measure: value}, "errors": {measure: message}}` or null),
 `training` (`finn.nas.train.TrainResult.to_dict()` of the in-loop training of a
 `train:<epochs>` search: `val_acc` and `train_loss` per epoch, `best_val_acc`, `epochs_run`,
-`seconds`, `diverged`, `error`; null if the candidate was not trained), `params`, `nodes`,
+`seconds`, `diverged`, `error`, `timed_out` (aborted at the time limit; absent in older
+records); null if the candidate was not trained), `params`, `nodes`,
 `seconds` (of the oracle evaluation including the proxies, in a single-threaded worker),
 `meta`.
 
@@ -310,7 +402,8 @@ violation as the trial constraint
 Sampling: `space`, `evaluator`, `count`, `seed`, `n_workers`. Search: `space`, `evaluator`,
 `search` (`finn.nas.search.SearchConfig.to_dict()`), `n_workers`, `train` (the
 `finn.nas.train.TrainConfig` of the in-loop training, null without one; the seed is replaced
-per trial) and `train_device`.
+per trial, `max_seconds` is the time limit) and `train_device`. `evaluator.grace_s` is the
+grace period of the parent-enforced deadline.
 
 ### `summary.json`
 
@@ -326,7 +419,7 @@ Search (`finn.nas.experiments.search.summarize_search`, computed from the record
 | `generations` | per generation: `trials`, `feasible`, `feasibility_rate`, `mean_violation`, `new_feasible_hashes` (feasible genotypes first seen in this generation), `duplicates` |
 | `pareto_front`, `pareto_front_size` | non-dominated feasible trials (one entry per genotype): `trial`, `hash`, `values`, `resources`, `est_fps`, `proxy` (score of `SearchConfig.proxy`), `quality` (the configured quality signal), `val_acc` (in-loop training, else null), `params`, `nodes` |
 | `hypervolume` | `objectives_2d` (proxy vs. LUT when both are objectives, else the first two), `reference_point` per objective, `per_generation_2d` and `per_generation_full`: hypervolume of the feasible trials up to and including each generation |
-| `cost` | compute spent: `trials`, `evaluated` (non-duplicate), `trained`, `train_failed`, `oracle_cpu_seconds` (sum of the evaluation times, each in a single-threaded worker), `train_seconds` (sum of the in-loop trainings), `wall_seconds` (of the run, over all its sessions), `n_workers`, `pool_utilization` (`oracle_cpu_seconds / (wall_seconds * n_workers)`), `train_device`, `train_device_name` (e.g. the GPU model). Wall time, workers and device are only known to the run itself (null when a summary is recomputed from the records) |
+| `cost` | compute spent: `trials`, `evaluated` (non-duplicate), `trained`, `train_failed` (error or diverged), `train_timed_out` (those of them aborted at the time limit), `oracle_cpu_seconds` (sum of the evaluation times, each in a single-threaded worker), `train_seconds` (sum of the in-loop trainings), `wall_seconds` (of the run, over all its sessions), `n_workers`, `pool_utilization` (`oracle_cpu_seconds / (wall_seconds * n_workers)`), `train_device`, `train_device_name` (e.g. the GPU model). Wall time, workers and device are only known to the run itself (null when a summary is recomputed from the records) |
 | `evaluations` | `summarize` of the non-duplicate records (failure histograms etc.) |
 
 The reference point is `max(0, 1.1 * max loss)` per objective over all feasible trials of
@@ -428,7 +521,17 @@ and one tiny real run on CPU through a task of the registry.
 `tests/nas/test_search.py`: configuration, violation ordering, the non-dominated filter and
 hypervolumes on hand-made points, the whole loop on a real Optuna study with a stub oracle,
 the training-guided loop with a stub and a tiny real training (accuracy reaches Optuna,
-infeasible candidates untrained, failed trainings, independence of the completion order,
-resume, duplicates; all `util`), and small real runs of the three feedback variants and of a
-`train:1` search through the oracle (`fpgadataflow`, `slow`). `tests/nas/test_ci_config.py`
-checks the arms and the structure of the CI pipeline.
+infeasible candidates untrained, failed trainings, trainings aborted at the time limit, the
+heartbeat, independence of the completion order, resume, duplicates; all `util`), and small
+real runs of the three feedback variants and of a `train:1` search through the oracle
+(`fpgadataflow`, `slow`). `tests/nas/test_ci_config.py` checks the arms and the structure of
+the CI pipeline and runs its shell helpers for partial results.
+
+`tests/nas/test_pool.py` (`util`, task functions in `tests/nas/pool_tasks.py`): the worker
+pool and the evaluator on it with stand-in tasks that hang with the alarm ignored, end their
+process or raise: the hung one is killed and reported while the rest of the batch completes
+with the right indices, a dying worker's task is retried once, the pool stays usable and no
+process is left after `close()`. `tests/nas/test_checkpoint.py` (`util`): the checkpoint files
+(crashes at every step of a save), searches of all three kinds killed and resumed through the
+checkpoint against an uninterrupted run, the consistency of every checkpoint taken during a
+run, and sampling resumed without re-evaluating.

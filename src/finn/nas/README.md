@@ -39,7 +39,11 @@ finn nas eval model.onnx --fpga-part xc7z020clg400-1 --folding-config folding.js
 `finn nas sample OUTPUT_DIR -n 1000 --board Pynq-Z1 --target-fps 100 --data-root ../datasets/cifar10`
 draws random networks from the search space and evaluates them in parallel worker processes
 (oracle verdict, estimates and zero-cost proxies per network, written as JSON lines; re-running
-with a larger count extends the run).
+with a larger count extends the run). A candidate has `--eval-timeout` seconds inside its
+worker; one that does not react to that limit (it hangs in native code) has its worker killed
+by the parent `--eval-grace` seconds later and is recorded as a `TIMEOUT`, and one whose worker
+dies is evaluated once more (see the
+[experiments README](experiments/README.md#time-limits-and-lost-workers)).
 
 `finn nas eval` prints a summary (compatibility, failure reason, resource table, throughput and
 latency estimates) and optionally writes the complete `EvalResult` as JSON (`-o`). Exactly one of
@@ -290,6 +294,8 @@ add whose branches both have scale 1, and the untrained-BatchNorm case above.
 - `classify.py` – exception/warning -> `FailureCategory`, node and op type extraction.
 - `folding.py` – `TargetFpsFolding` (FINN `SetFolding`) and `FixedFolding` (folding JSON).
 - `worker.py` – spawn-isolated execution with timeout and stage heartbeat.
+- `evaluate.py` / `pool.py` – `GenotypeEvaluator`: genotypes through the oracle (and the
+  proxies) in a pool of worker processes whose per-candidate deadline the parent enforces.
 - `hashing.py` / `cache.py` – structural hash of the exported QONNX graph; SQLite or
   JSON-directory cache.
 - `export.py` – Brevitas `export_qonnx`; the only module importing torch (lazily).

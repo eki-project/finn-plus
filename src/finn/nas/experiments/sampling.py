@@ -3,7 +3,9 @@
 The feasibility rate and the failure histogram of uniform random samples are the baseline
 that every search has to beat, and the records (genotype, verdict, estimates, proxies) are
 the raw material of the proxy ground-truth study. Results are appended to a JSON-lines file,
-so a run can be resumed or extended.
+so a run can be resumed or extended; with a checkpoint directory
+(:mod:`finn.nas.experiments.checkpoint`) also by another job that starts with an empty output
+directory.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from finn.nas.cost import cost_model_provenance
 from finn.nas.evaluate import CandidateEvaluation, GenotypeEvaluator
+from finn.nas.experiments.checkpoint import restore_checkpoint, save_checkpoint
 from finn.nas.space import SearchSpace, genotype_hash
 
 if TYPE_CHECKING:
@@ -117,15 +120,30 @@ def run_sampling(
     proxy_batch: tuple[torch.Tensor, torch.Tensor] | None = None,
     chunk_size: int | None = None,
     progress: Callable[[str], None] | None = None,
+    checkpoint_dir: str | Path | None = None,
+    checkpoint_every: int = 200,
 ) -> dict[str, Any]:
     """Draw ``count`` random genotypes, evaluate them and write records and summary.
 
     Genotypes already present in the records file (same hash) are not evaluated again, so
-    re-running with a larger ``count`` extends an earlier run.
+    re-running with a larger ``count`` extends an earlier run. With ``checkpoint_dir`` the
+    records are copied there every ``checkpoint_every`` new records and at the end, and a run
+    whose output directory holds fewer records than the checkpoint starts from the
+    checkpoint: a job that was killed is continued by the next one without evaluating a
+    genotype twice.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     records_path = out_dir / RECORDS_FILE
+    say = progress or (lambda _msg: None)
+    identity = {"space": space_config.to_dict(), "seed": seed}
+    if checkpoint_dir is not None:
+        restored = restore_checkpoint(checkpoint_dir, out_dir, RECORDS_FILE, identity)
+        if restored is not None:
+            say(
+                f"restored {restored['records']} records from the checkpoint of "
+                f"{restored['timestamp']} in {checkpoint_dir}"
+            )
     (out_dir / CONFIG_FILE).write_text(
         json.dumps(
             {
@@ -143,7 +161,6 @@ def run_sampling(
     existing = read_records(records_path)
     space = SearchSpace(space_config)
     pending, skipped = draw_genotypes(space, count, random.Random(seed), {e.hash for e in existing})
-    say = progress or (lambda _msg: None)
     say(
         f"{len(existing)} records exist, {len(pending)} of {count} genotypes to evaluate "
         f"({skipped} draws skipped: already evaluated or drawn twice)"
@@ -154,6 +171,27 @@ def run_sampling(
     t_start = time.perf_counter()
     evaluated = 0
     feasible = 0
+
+    def checkpoint() -> None:
+        """Copy the records written so far to the checkpoint directory.
+
+        A checkpoint that cannot be written is reported and skipped; the run goes on.
+        """
+        if checkpoint_dir is None:
+            return
+        state = {
+            "kind": "sampling",
+            "records_file": RECORDS_FILE,
+            "records": len(existing) + evaluated,
+            "count": count,
+            "run": identity,
+        }
+        files = [records_path, out_dir / CONFIG_FILE, out_dir / SUMMARY_FILE]
+        try:
+            save_checkpoint(checkpoint_dir, files, state)
+        except OSError as exc:
+            say(f"WARNING: no checkpoint after {state['records']} records: {exc}")
+
     with GenotypeEvaluator(
         evaluator_config, out_dir / "work", n_workers=n_workers, proxy_batch=proxy_batch
     ) as evaluator:
@@ -165,6 +203,8 @@ def run_sampling(
             append_records(records_path, [evaluation])
             evaluated += 1
             feasible += evaluation.result.feasible
+            if checkpoint_every > 0 and evaluated % checkpoint_every == 0:
+                checkpoint()
             if evaluated % chunk == 0 or evaluated == len(pending):
                 elapsed = time.perf_counter() - t_start
                 say(
@@ -174,4 +214,5 @@ def run_sampling(
     summary = summarize(read_records(records_path))
     summary["skipped_draws"] = skipped
     (out_dir / SUMMARY_FILE).write_text(json.dumps(summary, indent=2))
+    checkpoint()
     return summary

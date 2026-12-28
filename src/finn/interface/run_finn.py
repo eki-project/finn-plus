@@ -1623,6 +1623,30 @@ def nas_eval(
     help="Time limit per candidate inside a worker, in seconds.",
 )
 @click.option(
+    "--eval-grace",
+    type=float,
+    default=60.0,
+    show_default=True,
+    help="Seconds after --eval-timeout at which the worker of a candidate that is still "
+    "running is killed (a candidate that hangs in native code ignores the limit inside the "
+    "worker); the candidate is recorded as a timeout.",
+)
+@click.option(
+    "--checkpoint-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Directory on a persistent file system that receives consistent copies of the run's "
+    "files while it runs; a run that finds a checkpoint there that is ahead of OUTPUT_DIR "
+    "resumes from it (e.g. the retry of a job that was killed).",
+)
+@click.option(
+    "--checkpoint-every",
+    type=int,
+    default=200,
+    show_default=True,
+    help="Records between two checkpoints (with --checkpoint-dir).",
+)
+@click.option(
     "--calibration-steps",
     type=int,
     default=20,
@@ -1661,11 +1685,16 @@ def nas_sample(
     data_root: Path | None,
     proxy_batch: int,
     eval_timeout: float,
+    eval_grace: float,
+    checkpoint_dir: Path | None,
+    checkpoint_every: int,
     calibration_steps: int,
     output_dir: Path,
 ) -> None:
     """Random-sampling experiment over the NAS search space."""
     output_dir = output_dir.expanduser().absolute()
+    if checkpoint_dir is not None:
+        checkpoint_dir = checkpoint_dir.expanduser().absolute()
     if proxies and data_root is None:
         raise click.UsageError("--proxies needs --data-root (or pass --no-proxies).")
     if finn_build_dir is not None:
@@ -1723,6 +1752,7 @@ def nas_sample(
         oracle=oracle,
         compute_proxies=proxies,
         timeout_s=eval_timeout,
+        grace_s=eval_grace,
         calibration_steps=calibration_steps,
     )
     summary = run_sampling(
@@ -1734,6 +1764,8 @@ def nas_sample(
         n_workers=workers,
         proxy_batch=batch_tensors,
         progress=status,
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_every=checkpoint_every,
     )
     rich.print(summary)
     sys.exit(0)
@@ -1840,6 +1872,32 @@ def nas_sample(
     help="Time limit per candidate inside a worker, in seconds.",
 )
 @click.option(
+    "--eval-grace",
+    type=float,
+    default=60.0,
+    show_default=True,
+    help="Seconds after --eval-timeout at which the worker of a candidate that is still "
+    "running is killed (a candidate that hangs in native code ignores the limit inside the "
+    "worker); the candidate is recorded as a timeout.",
+)
+@click.option(
+    "--checkpoint-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Directory on a persistent file system that receives consistent copies of the run's "
+    "files while it runs; a run that finds a checkpoint there that is ahead of OUTPUT_DIR "
+    "resumes from it (e.g. the retry of a job that was killed).",
+)
+@click.option(
+    "--train-max-seconds",
+    type=float,
+    default=1800.0,
+    show_default=True,
+    help="Wall-clock limit of one in-loop training of a train:<epochs> quality signal, in "
+    "seconds (0: none). A training that exceeds it is aborted: the candidate stays feasible "
+    "with the best accuracy of the epochs it finished.",
+)
+@click.option(
     "--calibration-steps",
     type=int,
     default=20,
@@ -1894,12 +1952,17 @@ def nas_search(
     train_device: str | None,
     proxy_batch: int,
     eval_timeout: float,
+    eval_grace: float,
+    checkpoint_dir: Path | None,
+    train_max_seconds: float,
     calibration_steps: int,
     seeded: bool,
     output_dir: Path,
 ) -> None:
     """Multi-objective search experiment over the NAS search space."""
     output_dir = output_dir.expanduser().absolute()
+    if checkpoint_dir is not None:
+        checkpoint_dir = checkpoint_dir.expanduser().absolute()
     objective_names = [o.strip() for o in objectives.split(",") if o.strip()]
     quality_objective = bool({"quality", "proxy"} & set(objective_names))
     trains = quality_objective and quality is not None and quality.startswith("train:")
@@ -1980,7 +2043,11 @@ def nas_search(
 
         if train_device is None:
             train_device = "cuda" if torch.cuda.is_available() else "cpu"
-        status(f"In-loop training: {search.train_epochs} epochs per candidate on {train_device}")
+        limit = f"at most {train_max_seconds:.0f} s" if train_max_seconds > 0 else "no time limit"
+        status(
+            f"In-loop training: {search.train_epochs} epochs per candidate on {train_device}, "
+            f"{limit}"
+        )
     if proxies or search.train_epochs > 0:
         from finn.nas.data import proxy_batch as draw_proxy_batch
         from finn.nas.tasks import get_task
@@ -1996,6 +2063,7 @@ def nas_search(
         oracle=oracle,
         compute_proxies=proxies,
         timeout_s=eval_timeout,
+        grace_s=eval_grace,
         calibration_steps=calibration_steps,
     )
     summary = run_search(
@@ -2008,6 +2076,9 @@ def nas_search(
         progress=status,
         train_dataset=dataset if search.train_epochs > 0 else None,
         train_device=train_device if search.train_epochs > 0 else None,
+        train_max_seconds=train_max_seconds,
+        checkpoint_dir=checkpoint_dir,
+        watchdog=True,
     )
     # The front and the per-generation tables are long; the files hold the details.
     rich.print(
@@ -2421,6 +2492,36 @@ def _name_value_pairs(items: tuple[str, ...], option: str) -> dict[str, str]:
             raise click.UsageError(f"{option} expects NAME=VALUE, got {item!r}")
         pairs[name] = value
     return pairs
+
+
+@click.command(
+    name="restore-checkpoint",
+    help="Copy the files of the checkpoint in CHECKPOINT_DIR (written by finn nas sample / "
+    "search --checkpoint-dir) into OUTPUT_DIR if the checkpoint holds more records than "
+    "OUTPUT_DIR; a run directory that is level with or ahead of the checkpoint is left alone. "
+    "For collecting the partial results of a run whose own directory was lost.",
+)
+@click.argument("checkpoint_dir", type=click.Path(file_okay=False, path_type=Path))
+@click.argument("output_dir", type=click.Path(file_okay=False, path_type=Path))
+def nas_restore_checkpoint(checkpoint_dir: Path, output_dir: Path) -> None:
+    """Restore a run directory from a checkpoint."""
+    from finn.nas.experiments.checkpoint import read_checkpoint, restore_checkpoint
+
+    checkpoint_dir = checkpoint_dir.expanduser().absolute()
+    output_dir = output_dir.expanduser().absolute()
+    pointer = read_checkpoint(checkpoint_dir)
+    if pointer is None:
+        status(f"No usable checkpoint in {checkpoint_dir}")
+        sys.exit(0)
+    summary = (
+        f"{pointer.get('records')} records of a {pointer.get('kind')} run, "
+        f"taken {pointer.get('timestamp')}"
+    )
+    if restore_checkpoint(checkpoint_dir, output_dir) is None:
+        status(f"{output_dir} is not behind the checkpoint ({summary}), nothing restored")
+    else:
+        status(f"Restored {output_dir} from the checkpoint in {checkpoint_dir} ({summary})")
+    sys.exit(0)
 
 
 @click.command(
@@ -2936,6 +3037,7 @@ def main() -> None:
     nas.add_command(nas_groundtruth)
     nas.add_command(nas_export)
     nas.add_command(nas_report)
+    nas.add_command(nas_restore_checkpoint)
     nas.add_command(nas_snapshot_models)
     nas.add_command(nas_rescore)
     nas.add_command(nas_fidelity)

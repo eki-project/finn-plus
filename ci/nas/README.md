@@ -24,8 +24,11 @@ nodes (nothing here is tracked with DVC):
 The jobs install the `nas` extra of the wheel (optuna, torchvision) on top of the regular CI
 venv (`.setup_nas_2024_2` in `ci/.gitlab-setup.yml`). Training and re-scoring need a GPU node of
 the Otus cluster (`NAS_GPU_PARTITION`, default `gpu_a40`, and `NAS_GPU_GRES`, default
-`gpu:a40:1`; the plain `gpu` partition is deprecated). GPU jobs wait 1-2.5 h in the A40 queue,
-so their GitLab timeout is 24 h.
+`gpu:a40:1`; the plain `gpu` partition is deprecated). The GitLab timer of a job includes its
+wait in the Slurm queue (1-2.5 h for an A40 so far, more when the partition is busy), so the
+GPU jobs have a GitLab timeout of 72 h and the sampling and CPU search jobs one of 48 h; the
+run itself is bounded by the Slurm wall time `SLURM_TIMEOUT` (one day by default, a pipeline
+variable).
 
 ## Arms
 
@@ -148,7 +151,8 @@ limits in `ci/.gitlab-nas.yml`):
 | `NAS_GT_COUNT`, `NAS_GT_EPOCHS` | 50, 10 | feasible random samples trained for the proxy ground truth, epochs each |
 | `NAS_LONG_TRAIN_EPOCHS`, `NAS_LONG_TRAIN_COUNT` | (empty), 50 | long-training study: that many candidates at 3, 10 and `NAS_LONG_TRAIN_EPOCHS` epochs; empty: off |
 | `NAS_FRONT_TRAIN_EPOCHS_ALL`, `NAS_FRONT_TRAIN_EPOCHS_TOP`, `NAS_FRONT_TRAIN_TOP` | 3, 30, 100 | post-search training: epochs for every front member, epochs for the best members, how many per arm get the longer training |
-| `NAS_EVAL_TIMEOUT` | 300 | seconds per candidate evaluation |
+| `NAS_EVAL_TIMEOUT` | 300 | seconds per candidate evaluation; a worker that does not react is killed 60 s later and the candidate recorded as a timeout |
+| `NAS_TRAIN_MAX_SECONDS` | 1800 | wall-clock limit of one in-loop training of a `train:<epochs>` arm (0: none); an aborted training counts with the epochs it finished |
 | `NAS_WORKERS`, `NAS_CPU_CORES`, `NAS_MEM` | 48, 64, 160G | oracle worker processes of the sampling and CPU search jobs and their node (about 2 GB per worker) |
 | `NAS_GPU_WORKERS`, `NAS_GPU_CPU_CORES`, `NAS_GPU_MEM` | 12, 16, 64G | oracle workers of a GPU search arm (the training runs in the main process) and the GPU node |
 | `NAS_EXPORT_SAMPLES`, `NAS_EXPORT_FRONT_LIMIT` | 60, 40 | feasible random samples and front members per arm exported for full builds, spread over the estimated-LUT range (0: the whole front) |
@@ -164,8 +168,8 @@ has to point to the same directory.
 | Job | Node | Command | Output (under `nas_artifacts/`) |
 |---|---|---|---|
 | `NAS Snapshot` (only with model sets) | CPU, small | `finn nas snapshot-models` | `qor_models/<NAME>/` in the result store only |
-| `NAS Sample` | CPU, `NAS_CPU_CORES` cores | `finn nas sample` (analytical cost model, all sets of `NAS_QOR_SETS` recorded) | `sampling/` (`samples.jsonl`, `summary.json`, `config.json`) |
-| `NAS Search: <arm>` | CPU, or GPU for `train:<epochs>` arms; one job per arm of `NAS_ARMS` | `finn nas search` with the options of the arm | `search_<arm>/` (`records.jsonl`, `study.journal`, `summary.json` with the cost block) |
+| `NAS Sample` | CPU, `NAS_CPU_CORES` cores | `finn nas sample` (analytical cost model, all sets of `NAS_QOR_SETS` recorded), checkpointed to `partial/sampling/` in the result store | `sampling/` (`samples.jsonl`, `summary.json`, `config.json`) |
+| `NAS Search: <arm>` | CPU, or GPU for `train:<epochs>` arms; one job per arm of `NAS_ARMS` | `finn nas search` with the options of the arm, checkpointed to `partial/search_<arm>/` | `search_<arm>/` (`records.jsonl`, `study.journal`, `summary.json` with the cost block) |
 | `NAS Export` | CPU, small | `finn nas export` | `export/<arm>/` (Pareto front) and `export/sampling/` (feasible samples): `samples.jsonl`, `bench_config.yml`, `export_summary.json`; the models `<hash>.onnx` (+ `.onnx.data`) go to the result store only (hundreds of MB per front) |
 | `NAS Ground Truth` | GPU | `finn nas groundtruth` on the sampling run | `groundtruth/` |
 | `NAS Long Training` (only with `NAS_LONG_TRAIN_EPOCHS`) | GPU | `finn nas groundtruth` three times on the same candidates | `long_train/epochs_3/`, `epochs_10/`, `epochs_<N>/` |
@@ -174,10 +178,46 @@ has to point to the same directory.
 | `NAS Report` | CPU, small | `finn nas report` on whatever finished, then copies `nas_artifacts/` to the result store | `report/` (figures, `summary.md`) and the result store directory |
 
 Export, the GPU jobs and the report run even when earlier jobs failed (partial results are
-still reported and kept) and work on the search runs that exist, whatever subset of the arms
-ran. The per-candidate build directories (`work/`) of a run are not kept. Sampling and the
+still reported and kept, see [below](#long-runs-checkpoints-retries-partial-results)) and
+work on the search runs that exist, whatever subset of the arms ran. The per-candidate build directories (`work/`) of a run are not kept. Sampling and the
 searches are independent, so they run in parallel; `summary.json` of a search reports its
 compute (`cost`: oracle CPU seconds, training seconds, wall time, pool utilization, device).
+
+## Long runs: checkpoints, retries, partial results
+
+A sampling or search run writes to the node-local work directory, which is lost with the job.
+Both therefore checkpoint to the result store, `<result dir>/partial/<run name>/` (`sampling`,
+`search_<arm>`; `--checkpoint-dir`, see the
+[experiments README](../../src/finn/nas/experiments/README.md#checkpoints)): a search after
+every generation, sampling every 200 records. `checkpoint.json` in that directory shows how far
+a run is (records, generation, time).
+
+- **Retrying a job resumes it.** GitLab's "retry" creates a new job of the same pipeline that
+  runs the same script; the result directory name does not depend on the job, so the new job
+  finds the checkpoint, restores its (empty) run directory from it and continues with the next
+  generation resp. the genotypes that are still missing. A resumed search proposes exactly the
+  trials the killed one would have. Only the generation in progress (a search) or the records
+  since the last checkpoint (sampling) are evaluated again. Use it for a job that hit the Slurm
+  wall time or the GitLab timeout, lost its node or failed for a transient reason; a search
+  that needs more than one Slurm wall time is finished by retrying it (or raise
+  `SLURM_TIMEOUT` when triggering). A *new pipeline* has a new result directory and starts
+  from scratch.
+- **Partial results reach the report.** When the command of a job ends, successfully or not,
+  the job copies its run directory to the artifacts and, if the checkpoint holds more records
+  than that (the command failed before it restored anything, or the run directory is
+  missing), the files of the checkpoint (`finn nas restore-checkpoint`). A job that was killed
+  at a time limit cannot do that; the later jobs (export, the GPU jobs, the report) therefore
+  pick up every checkpoint under `partial/` whose run is missing from, or behind, the
+  artifacts they received, so the report covers the trials that were finished. Such a run has
+  no `summary.json`: it is reported and its front trained, but not exported. After retrying a
+  search job to completion, retry the later jobs as well.
+- **A job that succeeds removes its checkpoint.** `partial/` only holds the runs that are not
+  finished, and a retry of a job that had succeeded starts from scratch as before.
+
+What a stalled job would look like in the log is described in the
+[experiments README](../../src/finn/nas/experiments/README.md#the-loop): a status line every
+five minutes while a generation is evaluated, hung oracle workers killed at
+`NAS_EVAL_TIMEOUT` + 60 s, in-loop trainings aborted at `NAS_TRAIN_MAX_SECONDS`.
 
 ## Full builds of exported candidates
 

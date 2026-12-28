@@ -21,6 +21,12 @@
 #   in rules, so every arm of ci/nas/arms.json has its own short job below (same names).
 # - Jobs run in the node-local work directory ($PATH_WORKDIR, where the setup moved the
 #   checkout); GitLab collects artifacts from $CI_PROJECT_DIR/nas_artifacts only.
+# - The node-local directory is lost with the job, so sampling and every search checkpoint
+#   their run to $NAS_STORE/partial/<run name> (--checkpoint-dir). A retried job (same pipeline,
+#   same script) resumes from there instead of starting over, a job that ends copies what the
+#   checkpoint holds beyond its run directory to its artifacts, and the later jobs pick up the
+#   checkpoints of runs whose job was killed before it could do that. A job that succeeds
+#   removes its checkpoint.
 include: ci/.gitlab-setup.yml
 
 stages:
@@ -83,6 +89,8 @@ workflow:
 
 # Slurm allocations: a full CPU node for the oracle workers, a small one, and a GPU node.
 .nas_node_cpu:
+  # Queue wait plus the Slurm wall time (SLURM_TIMEOUT, one day by default) of a long run
+  timeout: 48h
   variables:
     SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $BENCH_SLURM_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --exclude $SLURM_EXCLUDE_NODES --cpus-per-task $NAS_CPU_CORES --mem $NAS_MEM"
 
@@ -92,8 +100,10 @@ workflow:
 
 .nas_node_gpu:
   # The GitLab timer also runs while the job waits in the GPU queue (1-2.5 h for an A40, 3 h
-  # seen), so it is far above the default; the Slurm wall time alone bounds the run itself.
-  timeout: 24h
+  # seen, more when the partition is busy), so it is far above the Slurm wall time
+  # (SLURM_TIMEOUT), which alone bounds the run itself. A search or sampling run that is killed
+  # by either limit is resumed by retrying its job.
+  timeout: 72h
   variables:
     SCHEDULER_PARAMETERS: "-A $PROJECT_ACCOUNT -p $NAS_GPU_PARTITION -t $SLURM_TIMEOUT $SLURM_QOS --nodes 1 --ntasks 1 --gres $NAS_GPU_GRES --cpus-per-task $NAS_GPU_CPU_CORES --mem $NAS_GPU_MEM"
 
@@ -124,6 +134,8 @@ workflow:
       NAS_RUN="$PATH_WORKDIR/nas_runs"
       NAS_RESULT_NAME="${CI_PIPELINE_CREATED_AT:0:10}_${CI_COMMIT_SHORT_SHA}_${PARENT_PIPELINE_ID}_${NAS_CFG}_s${NAS_SEED}"
       NAS_STORE="$OTUS_NAS_RESULT_DIR_STORE/$NAS_RESULT_NAME"
+      # Checkpoints of the sampling and search runs in progress (one directory per run name)
+      NAS_PARTIAL="$NAS_STORE/partial"
       # Snapshot of the QoR model sets of this pipeline (written by "NAS Snapshot")
       NAS_MODELS="$NAS_STORE/qor_models"
       # Derived dataset tensors (e.g. the RadioML subset) are cached on the node
@@ -174,16 +186,40 @@ workflow:
       NAS_CMD_SNAPSHOT="finn nas snapshot-models" # OUT_DIR --set NAME=DIR ...
       NAS_CMD_RESCORE="finn nas rescore" # OUT_DIR --run RUN_DIR ... --set NAME=DIR ... --device cuda
       NAS_CMD_TRAIN_FRONTS="finn nas train-fronts $NAS_COMMON" # OUT_DIR --run RUN_DIR ... --data-root DIR --device cuda ...
+      NAS_CMD_RESTORE="finn nas restore-checkpoint" # CHECKPOINT_DIR OUT_DIR
       mkdir -p "$NAS_OUT" "$NAS_RUN" "$FINN_NAS_DATA_CACHE"
-      # nas_collect <run name>: copy a finished run to the artifacts without its work directory
-      nas_collect() {
-        if [ ! -d "$NAS_RUN/${1:?}" ]; then
-          echo "No output directory $NAS_RUN/$1, nothing to collect"
-          return 0
+      # nas_adopt_partial <run name>: copy the checkpoint of a run to the artifacts if it holds
+      # more records than the artifacts do (no run directory, or one that is behind)
+      nas_adopt_partial() {
+        if [ -f "$NAS_PARTIAL/${1:?}/checkpoint.json" ]; then
+          $NAS_CMD_RESTORE "$NAS_PARTIAL/$1" "$NAS_OUT/$1" || echo "WARNING: could not restore the checkpoint $NAS_PARTIAL/$1"
         fi
-        rm -rf "${NAS_RUN:?}/$1/work"
-        mkdir -p "$NAS_OUT/$1"
-        cp -r "$NAS_RUN/$1/." "$NAS_OUT/$1/"
+      }
+      # nas_adopt_partials: the same for every checkpoint that exists, i.e. for the runs whose
+      # job did not succeed (yet); a job that was killed at a time limit left no artifacts
+      nas_adopt_partials() {
+        local dir
+        for dir in "$NAS_PARTIAL"/*/; do
+          if [ -d "$dir" ]; then nas_adopt_partial "$(basename "$dir")"; fi
+        done
+      }
+      # nas_collect <run name>: copy a run to the artifacts without its work directory, then
+      # what its checkpoint (if it has one) holds beyond that
+      nas_collect() {
+        if [ -d "$NAS_RUN/${1:?}" ]; then
+          rm -rf "${NAS_RUN:?}/$1/work"
+          mkdir -p "$NAS_OUT/$1"
+          cp -r "$NAS_RUN/$1/." "$NAS_OUT/$1/"
+        else
+          echo "No output directory $NAS_RUN/$1"
+        fi
+        nas_adopt_partial "$1"
+      }
+      # nas_finish <run name> <exit status of the run>: collect the run; a run that succeeded
+      # no longer needs its checkpoint
+      nas_finish() {
+        nas_collect "${1:?}"
+        if [ "${2:?}" -eq 0 ]; then rm -rf "${NAS_PARTIAL:?}/$1"; fi
       }
       # nas_search_runs: "--run <directory>" for every search run in the artifacts
       nas_search_runs() {
@@ -231,8 +267,9 @@ NAS Sample:
       status=0
       finn nas sample $NAS_COMMON $NAS_ORACLE $NAS_QOR --cost-model analytical $NAS_DATA $NAS_SPACE \
         --count $NAS_SAMPLE_COUNT --seed $NAS_SEED --workers $NAS_WORKERS \
+        --checkpoint-dir "$NAS_PARTIAL/sampling" \
         "$NAS_RUN/sampling" || status=$?
-      nas_collect sampling
+      nas_finish sampling $status
       exit $status
   artifacts:
     name: "nas_sampling"
@@ -280,8 +317,9 @@ NAS Sample:
       status=0
       finn nas search $NAS_COMMON $NAS_ORACLE $NAS_QOR $NAS_DATA $NAS_SPACE $arm_args $node_args \
         --budget $NAS_BUDGET --population $NAS_POPULATION --seed $NAS_SEED \
+        --train-max-seconds $NAS_TRAIN_MAX_SECONDS --checkpoint-dir "$NAS_PARTIAL/search_$NAS_ARM" \
         "$NAS_RUN/search_$NAS_ARM" || status=$?
-      nas_collect "search_$NAS_ARM"
+      nas_finish "search_$NAS_ARM" $status
       exit $status
   artifacts:
     name: "nas_search_$NAS_ARM"
@@ -393,6 +431,7 @@ NAS Export:
     - when: always
   script:
     - !reference [.nas_env, script]
+    - nas_adopt_partials
     - |
       # nas_collect_export <set name>: everything but the models to the artifacts
       nas_collect_export() {
@@ -448,6 +487,7 @@ NAS Ground Truth:
     - when: always
   script:
     - !reference [.nas_env, script]
+    - nas_adopt_partials
     - |
       if [ ! -f "$NAS_OUT/sampling/samples.jsonl" ]; then
         echo "No sampling records, skipping"
@@ -480,6 +520,7 @@ NAS Long Training:
       when: always
   script:
     - !reference [.nas_env, script]
+    - nas_adopt_partials
     - |
       if [ ! -f "$NAS_OUT/sampling/samples.jsonl" ]; then
         echo "No sampling records, skipping"
@@ -532,6 +573,7 @@ NAS Train Fronts:
     - when: always
   script:
     - !reference [.nas_env, script]
+    - nas_adopt_partials
     - |
       runs=$(nas_search_runs)
       if [ -z "$runs" ]; then
@@ -587,6 +629,7 @@ NAS Rescore:
       when: always
   script:
     - !reference [.nas_env, script]
+    - nas_adopt_partials
     - 'nvidia-smi || echo "WARNING - nvidia-smi not found, the model sets will predict on the CPU"'
     - |
       nas_require_sets "$NAS_RESCORE_SETS"
@@ -654,6 +697,7 @@ NAS Report:
     - when: always
   script:
     - !reference [.nas_env, script]
+    - nas_adopt_partials
     - |
       args=""
       if [ -f "$NAS_OUT/sampling/samples.jsonl" ]; then args="$args --sampling $NAS_OUT/sampling"; fi
