@@ -5,6 +5,10 @@ calibrates the activation quantizer scales with a few forward passes (see
 :mod:`finn.nas.calibrate`), exports it, runs the oracle pipeline in the worker itself and
 optionally scores the network with the zero-cost proxies. Workers are spawned once and reused,
 which amortizes the several seconds it takes to import the compiler.
+
+Every evaluation has two time limits: an alarm inside the worker (precise and cheap, but a
+Python signal handler only runs between bytecodes) and a deadline that the parent enforces by
+killing the worker (:mod:`finn.nas.pool`), for the candidates that hang inside native code.
 """
 
 from __future__ import annotations
@@ -14,14 +18,13 @@ import signal
 import tempfile
 import time
 import torch
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
-from multiprocessing import get_context
 from pathlib import Path
 from torch import nn
 from typing import TYPE_CHECKING, Any, Self
 
 from finn.nas.config import OracleConfig
+from finn.nas.pool import TaskOutcome, WorkerPool
 from finn.nas.result import EvalResult, FailureCategory
 from finn.nas.threads import single_threaded_environment
 
@@ -96,8 +99,11 @@ class EvaluatorConfig:
     #: (0 disables calibration: every activation then exports the degenerate initial scale).
     calibration_steps: int = 20
     calibration_batch_size: int = 128
-    #: Hard limit per candidate, enforced inside the worker.
+    #: Time limit per candidate, enforced inside the worker (0 or less: none).
     timeout_s: float = 300.0
+    #: A worker whose candidate is still running this long after ``timeout_s`` is killed by
+    #: the parent: the limit inside the worker cannot interrupt native code.
+    grace_s: float = 60.0
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dictionary."""
@@ -109,6 +115,7 @@ class EvaluatorConfig:
             "calibration_steps": self.calibration_steps,
             "calibration_batch_size": self.calibration_batch_size,
             "timeout_s": self.timeout_s,
+            "grace_s": self.grace_s,
         }
 
     @classmethod
@@ -266,11 +273,37 @@ def _worker_task(
     return evaluation.to_dict()
 
 
+def failed_evaluation(
+    genotype: Genotype, category: FailureCategory, message: str, seconds: float = 0.0
+) -> CandidateEvaluation:
+    """Return the record of a genotype whose evaluation did not come back from its worker."""
+    from finn.nas.space import count_params, genotype_hash, infer_shapes
+
+    evaluation = CandidateEvaluation(
+        genotype=genotype,
+        hash=genotype_hash(genotype),
+        result=EvalResult.failed("worker", category, message[:500]),
+        seconds=seconds,
+    )
+    try:
+        evaluation.params = count_params(genotype)
+        evaluation.nodes = len(infer_shapes(genotype).nodes)
+    except Exception:  # the sizes are a courtesy, the verdict is what counts
+        pass
+    return evaluation
+
+
 class GenotypeEvaluator:
     """Evaluate many genotypes with a pool of worker processes.
 
     Use as a context manager; ``n_workers=0`` evaluates in the calling process (useful for
     tests and debugging, no timeout then unless running on a platform with ``SIGALRM``).
+
+    With workers no evaluation is waited for indefinitely: a candidate that is still running
+    ``config.grace_s`` seconds after its ``config.timeout_s`` has its worker killed and is
+    recorded as a ``TIMEOUT`` (stage ``worker``), and a candidate whose worker process dies
+    (out of memory, segmentation fault) is evaluated once more and recorded as an
+    ``INTERNAL_ERROR`` if that worker dies as well. The other candidates are not affected.
     """
 
     def __init__(
@@ -298,22 +331,23 @@ class GenotypeEvaluator:
         if calibration_inputs is not None:
             self.calibration_inputs = calibration_inputs.detach().cpu()
         self.max_tasks_per_worker = max_tasks_per_worker
-        self._pool: ProcessPoolExecutor | None = None
+        self._pool: WorkerPool | None = None
 
     def __enter__(self) -> Self:
-        """Start the worker pool (its processes are single-threaded, see ``finn.nas.threads``)."""
+        """Create the worker pool (its processes are single-threaded, see ``finn.nas.threads``)."""
         if self.n_workers > 0:
             single_threaded_environment()
-            self._pool = ProcessPoolExecutor(
-                max_workers=self.n_workers,
-                mp_context=get_context("spawn"),
+            timeout = self.config.timeout_s
+            self._pool = WorkerPool(
+                self.n_workers,
                 initializer=_worker_init,
                 initargs=(
                     str(self.work_dir / "finn_tmp"),
                     self.proxy_batch,
                     self.calibration_inputs,
                 ),
-                max_tasks_per_child=self.max_tasks_per_worker,
+                max_tasks_per_worker=self.max_tasks_per_worker,
+                deadline_s=timeout + max(0.0, self.config.grace_s) if timeout > 0 else None,
             )
         return self
 
@@ -322,31 +356,53 @@ class GenotypeEvaluator:
         self.close()
 
     def close(self) -> None:
-        """Shut the worker pool down (idempotent)."""
+        """Shut the worker pool down (idempotent); evaluations still running are killed."""
         if self._pool is not None:
-            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool.close()
             self._pool = None
+
+    def status(self) -> dict[str, Any]:
+        """Return what the workers are doing right now (see ``WorkerPool.status``).
+
+        ``running`` and ``queued`` count candidates, ``longest_running_s`` is the time the
+        longest-running one has been in its worker, ``timeouts`` and ``deaths`` count the
+        workers killed at the deadline resp. lost so far. All zero without a pool.
+        """
+        if self._pool is None:
+            return {
+                "workers": 0,
+                "running": 0,
+                "queued": 0,
+                "longest_running_s": 0.0,
+                "longest_running_key": None,
+                "timeouts": 0,
+                "deaths": 0,
+            }
+        return self._pool.status()
+
+    def _evaluation(self, genotype: Genotype, outcome: TaskOutcome) -> CandidateEvaluation:
+        """Turn the outcome of a worker task into the evaluation of ``genotype``."""
+        if outcome.status == "ok":
+            return CandidateEvaluation.from_dict(outcome.value)
+        if outcome.status == "timeout":
+            message = (
+                f"Worker {outcome.message}: the evaluation did not stop at its time limit of "
+                f"{self.config.timeout_s:.0f} s (+ {self.config.grace_s:.0f} s grace)."
+            )
+            return failed_evaluation(genotype, FailureCategory.TIMEOUT, message, outcome.seconds)
+        if outcome.status == "died":
+            return failed_evaluation(
+                genotype, FailureCategory.INTERNAL_ERROR, outcome.message, outcome.seconds
+            )
+        raise RuntimeError(f"The evaluation task failed in its worker:\n{outcome.message}")
 
     def evaluate(
         self, genotypes: Iterable[Genotype], seeds: Sequence[int] | None = None
     ) -> list[CandidateEvaluation]:
         """Evaluate ``genotypes`` (in order) and return one evaluation per genotype."""
         genotypes = list(genotypes)
-        if seeds is None:
-            seeds = list(range(len(genotypes)))
-        if self._pool is None:
-            return [
-                evaluate_genotype(
-                    g, self.config, self.work_dir, s, self.proxy_batch, self.calibration_inputs
-                )
-                for g, s in zip(genotypes, seeds, strict=True)
-            ]
-        config_dict = self.config.to_dict()
-        futures = [
-            self._pool.submit(_worker_task, g, config_dict, str(self.work_dir), s)
-            for g, s in zip(genotypes, seeds, strict=True)
-        ]
-        return [CandidateEvaluation.from_dict(f.result()) for f in futures]
+        results: dict[int, CandidateEvaluation] = dict(self.evaluate_stream(genotypes, seeds))
+        return [results[index] for index in range(len(genotypes))]
 
     def evaluate_stream(
         self,
@@ -356,11 +412,12 @@ class GenotypeEvaluator:
     ) -> Iterator[tuple[int, CandidateEvaluation]]:
         """Evaluate ``genotypes`` and yield ``(index, evaluation)`` as each one finishes.
 
-        Unlike :meth:`evaluate` no worker waits for the slowest candidate of a batch: at most
-        ``max_in_flight`` (default: twice the workers) tasks are submitted at a time and a new
-        one follows every finished one, so the pool stays busy when evaluation times differ
-        by orders of magnitude. Results arrive out of order; ``index`` is the position of the
-        genotype in the input.
+        Unlike :meth:`evaluate` no caller waits for the slowest candidate of a batch: every
+        worker takes the next genotype as soon as it is done with one, also while the caller
+        is busy between two results, so the pool stays busy when evaluation times differ by
+        orders of magnitude. Results arrive out of order; ``index`` is the position of the
+        genotype in the input. At most ``max_in_flight`` (default: the number of workers)
+        candidates are in the workers at a time.
         """
         genotypes = list(genotypes)
         if seeds is None:
@@ -377,29 +434,11 @@ class GenotypeEvaluator:
                 )
             return
         config_dict = self.config.to_dict()
-        limit = max_in_flight or max(1, 2 * self.n_workers)
-        tasks = iter(enumerate(zip(genotypes, seeds, strict=True)))
-        pending: dict[Any, int] = {}
-
-        def submit_next() -> bool:
-            """Submit the next genotype, if any is left."""
-            item = next(tasks, None)
-            if item is None:
-                return False
-            index, (genotype, seed) = item
-            assert self._pool is not None
-            future = self._pool.submit(
-                _worker_task, genotype, config_dict, str(self.work_dir), seed
-            )
-            pending[future] = index
-            return True
-
-        while len(pending) < limit and submit_next():
-            pass
-        while pending:
-            done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
-            for future in done:
-                index = pending.pop(future)
-                yield index, CandidateEvaluation.from_dict(future.result())
-            while len(pending) < limit and submit_next():
-                pass
+        work_dir = str(self.work_dir)
+        # ``_worker_task`` is looked up here, per call, and pickled by reference.
+        tasks = [
+            (index, _worker_task, (genotype, config_dict, work_dir, seed))
+            for index, (genotype, seed) in enumerate(zip(genotypes, seeds, strict=True))
+        ]
+        for index, outcome in self._pool.run(tasks, max_running=max_in_flight):
+            yield index, self._evaluation(genotypes[index], outcome)

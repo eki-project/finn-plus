@@ -42,7 +42,9 @@ class TrainConfig:
     logit_scale: bool = False
     augment: bool = True
     seed: int = 0
-    #: Stop early once this wall-clock budget is exceeded (checked after each epoch).
+    #: Wall-clock limit of the training in seconds (``None`` or 0: none), checked before every
+    #: batch. A training that exceeds it is aborted and recorded as an error (``timed_out``),
+    #: keeping the epochs that finished.
     max_seconds: float | None = None
     eval_batch_size: int = 1000
 
@@ -65,6 +67,9 @@ class TrainResult:
     #: The loss became non-finite; training was stopped.
     diverged: bool = False
     error: str | None = None
+    #: The training was aborted at ``TrainConfig.max_seconds`` (``error`` says after how many
+    #: epochs); the accuracies are those of the epochs that finished.
+    timed_out: bool = False
     #: Dataset-specific metrics of the final network. For a dataset with sample groups
     #: (``ImageDataset.val_group``, key ``k``): ``val_acc_by_<k>`` maps every group name to its
     #: validation accuracy and ``val_acc_<k>_<name>`` repeats the one of the last group, e.g.
@@ -190,7 +195,9 @@ def train(
     """Train ``model`` in place on ``dataset.train_*`` and evaluate on the validation split.
 
     The test split is only touched if ``eval_test`` is set (for final, already selected
-    networks). Failures of the network itself (non-finite loss, runtime errors such as out
+    networks). A training that exceeds ``cfg.max_seconds`` stops before its next batch: the
+    result keeps the epochs that finished and carries the abort as its error. Failures of the
+    network itself (non-finite loss, runtime errors such as out
     of memory) are reported in the result instead of raised, since a search must survive
     individual bad candidates.
     """
@@ -199,6 +206,7 @@ def train(
         device = dataset.train_x.device
     device = torch.device(device)
     result = TrainResult()
+    limit = cfg.max_seconds if cfg.max_seconds is not None and cfg.max_seconds > 0 else None
     t_start = time.perf_counter()
     try:
         model.to(device)
@@ -224,6 +232,9 @@ def train(
             perm = torch.randperm(n, generator=generator, device=dataset.train_x.device)
             running, batches = 0.0, 0
             for start in range(0, n, cfg.batch_size):
+                if limit is not None and time.perf_counter() - t_start > limit:
+                    result.timed_out = True
+                    break
                 idx = perm[start : start + cfg.batch_size]
                 if idx.shape[0] < 2:
                     continue  # batch norm cannot handle a single sample
@@ -247,20 +258,23 @@ def train(
                 step += 1
                 running += float(loss.item())
                 batches += 1
-            if result.diverged:
+            if result.diverged or result.timed_out:
                 break
             result.train_loss.append(running / max(1, batches))
             result.val_acc.append(
                 accuracy(model, dataset.val_x, dataset.val_y, cfg.eval_batch_size, dataset.to_input)
             )
             result.epochs_run += 1
-            if cfg.max_seconds is not None and time.perf_counter() - t_start > cfg.max_seconds:
-                break
+        if result.timed_out:
+            result.error = (
+                f"time limit of {limit:.0f} s exceeded after {result.epochs_run} "
+                f"of {cfg.epochs} epochs"
+            )
         if result.val_acc:
             result.final_val_acc = result.val_acc[-1]
             result.best_val_acc = max(result.val_acc)
             result.extra.update(_group_metrics(model, dataset, "val", cfg.eval_batch_size))
-        if eval_test and not result.diverged:
+        if eval_test and not result.diverged and not result.timed_out:
             result.test_acc = accuracy(
                 model, dataset.test_x, dataset.test_y, cfg.eval_batch_size, dataset.to_input
             )

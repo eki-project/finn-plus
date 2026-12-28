@@ -7,6 +7,7 @@ import pytest
 import json
 import optuna
 import random
+import time
 import torch
 from click.testing import CliRunner
 from pathlib import Path
@@ -200,6 +201,14 @@ class TestViolation:
         for failure in ({"error": "RuntimeError: boom"}, {"diverged": True}):
             evaluation.training = {"best_val_acc": 0.42, **failure}
             assert objective_values(train, evaluation) == [MISSING_PROXY_VALUE, 10.0]
+        # one that was aborted at its time limit counts with the epochs it finished, if any
+        aborted = {"error": "time limit of 5 s exceeded after 1 of 3 epochs", "timed_out": True}
+        evaluation.training = {"best_val_acc": 0.42, **aborted}
+        assert objective_values(train, evaluation) == [0.42, 10.0]
+        evaluation.training = {"best_val_acc": float("nan"), **aborted}
+        assert objective_values(train, evaluation) == [MISSING_PROXY_VALUE, 10.0]
+        evaluation.training = {"best_val_acc": 0.42, "diverged": True, **aborted}
+        assert objective_values(train, evaluation) == [MISSING_PROXY_VALUE, 10.0]
         evaluation.training = {"best_val_acc": 0.42}
         again = CandidateEvaluation.from_dict(json.loads(json.dumps(evaluation.to_dict())))
         assert again.training == {"best_val_acc": 0.42}
@@ -550,6 +559,64 @@ class TestSearchLoopWithStub:
         assert driver.cost_summary(records)["wall_seconds"] is None
 
 
+@pytest.mark.util
+class TestHeartbeat:
+    """The status line of a generation in progress."""
+
+    def test_lines(self) -> None:
+        said: list[str] = []
+        workers = {
+            "running": 3,
+            "queued": 10,
+            "longest_running_s": 412.4,
+            "timeouts": 1,
+            "deaths": 0,
+        }
+        beat = driver.Heartbeat(said.append, lambda: workers, interval_s=0, train_limit_s=10)
+        assert beat.line() is None
+        beat.begin(14, 50)
+        beat.oracle_result()
+        assert beat.line() == (
+            "generation 14 in progress: 1/50 oracle results, 0 trained; workers: 3 running "
+            "(longest for 412 s), 10 queued, 1 killed at the deadline, 0 died so far; "
+            "main process: waiting for oracle results"
+        )
+        beat.training_started(687, "ab" * 32)
+        line = beat.line()
+        assert line is not None and "over its limit" not in line
+        assert line.endswith("main process: training trial 687 (abababababababab) for 0 s")
+        assert not beat._overdue()  # noqa: SLF001
+        # a training that does not stop at its limit is reported, its traceback dumped once
+        beat._training = (687, "ab" * 32, time.monotonic() - 400.0)  # noqa: SLF001
+        line = beat.line()
+        assert line is not None and line.endswith("for 400 s, over its limit of 10 s")
+        assert beat._overdue() and not beat._overdue()  # noqa: SLF001
+        beat.training_finished()
+        line = beat.line()
+        assert line is not None and "1 trained" in line and "waiting for oracle results" in line
+        beat.end()
+        assert beat.line() is None and said == []
+        beat.close()
+
+    def test_thread_reports_until_closed(self) -> None:
+        said: list[str] = []
+        beat = driver.Heartbeat(said.append, None, interval_s=0.01)
+        beat.begin(0, 4)
+        time.sleep(0.3)
+        beat.end()
+        count = len(said)
+        assert count >= 2 and all(m.startswith("generation 0 in progress: 0/4") for m in said)
+        time.sleep(0.1)
+        assert len(said) <= count + 1  # nothing between two generations
+        beat.begin(1, 2)
+        time.sleep(0.2)
+        beat.close()
+        assert any(m.startswith("generation 1 in progress: 0/2") for m in said)
+        count = len(said)
+        time.sleep(0.1)
+        assert len(said) == count
+
+
 TINY_SPACE = SpaceConfig(task="synthetic", input_shape=(3, 8, 8), num_classes=2, max_nodes=6)
 
 
@@ -581,6 +648,8 @@ class TestTrainingGuidedSearch:
         self.trained: list[tuple[str, int, TrainConfig]] = []
         self.failing: set[str] = set()
         self.diverging: set[str] = set()
+        self.timing_out: set[str] = set()
+        self.train_seconds = 0.0
 
         def fake_train(
             genotype: Genotype, dataset: Any, config: TrainConfig, device: Any, seed: int
@@ -590,6 +659,17 @@ class TestTrainingGuidedSearch:
             if ghash in self.failing:
                 raise RuntimeError("out of memory")
             accuracy = _fake_accuracy(genotype)
+            time.sleep(self.train_seconds)
+            if ghash in self.timing_out:
+                return TrainResult(
+                    val_acc=[accuracy / 2],
+                    best_val_acc=accuracy / 2,
+                    final_val_acc=accuracy / 2,
+                    epochs_run=1,
+                    seconds=0.25,
+                    error=f"time limit of {config.max_seconds:.0f} s exceeded after 1 of 2 epochs",
+                    timed_out=True,
+                )
             return TrainResult(
                 val_acc=[accuracy / 2, accuracy],
                 best_val_acc=accuracy,
@@ -602,7 +682,11 @@ class TestTrainingGuidedSearch:
         self.fake_train = fake_train
         monkeypatch.setattr(ground_truth, "train_genotype", fake_train)
 
+    #: Arguments of ``_run`` that go to ``run_search`` instead of the ``SearchConfig``.
+    RUN_OPTIONS = ("train_max_seconds", "heartbeat_s", "progress", "checkpoint_dir")
+
     def _run(self, tmp_path: Path, name: str = "run", **kwargs: Any) -> dict[str, Any]:
+        run_kwargs = {key: kwargs.pop(key) for key in list(kwargs) if key in self.RUN_OPTIONS}
         config = SearchConfig(
             population_size=6,
             budget=kwargs.pop("budget", 24),
@@ -620,6 +704,7 @@ class TestTrainingGuidedSearch:
             n_workers=3,
             train_dataset=_synthetic_dataset((3, 32, 32)),
             train_device="cpu",
+            **run_kwargs,
         )
 
     def _records(self, tmp_path: Path, name: str = "run") -> list[CandidateEvaluation]:
@@ -653,7 +738,7 @@ class TestTrainingGuidedSearch:
         assert sorted(h for h, _, _ in self.trained) == sorted(first)
         for ghash, seed, config in self.trained:
             assert seed == 1 * 100003 + first[ghash] == config.seed
-            assert config.epochs == 2
+            assert config.epochs == 2 and config.max_seconds == 1800.0
         assert all(entry["val_acc"] == entry["values"][0] for entry in summary["pareto_front"])
         cost = summary["cost"]
         assert cost["trained"] == len(self.trained) and cost["train_failed"] == 0
@@ -661,6 +746,8 @@ class TestTrainingGuidedSearch:
         assert cost["train_device"] == cost["train_device_name"] == "cpu"
         config = json.loads((tmp_path / "run" / driver.CONFIG_FILE).read_text())
         assert config["train"]["epochs"] == 2 and config["train_device"] == "cpu"
+        assert config["train"]["max_seconds"] == 1800.0
+        assert cost["train_timed_out"] == 0
 
     def test_failed_training_keeps_feasibility(self, tmp_path: Path) -> None:
         self._run(tmp_path, name="probe", budget=12)
@@ -720,6 +807,43 @@ class TestTrainingGuidedSearch:
         assert len(hashes) == len(set(hashes)) == second["cost"]["trained"]
         assert set(hashes) == {r.hash for r in records if r.result.feasible}
         assert second["cost"]["train_seconds"] == pytest.approx(0.25 * len(hashes))
+
+    def test_training_aborted_at_the_time_limit(self, tmp_path: Path) -> None:
+        self._run(tmp_path, name="probe", budget=12)
+        feasible = [r.hash for r in self._records(tmp_path, "probe") if r.result.feasible]
+        distinct = list(dict.fromkeys(feasible))
+        self.timing_out = {distinct[0]}
+        self.trained.clear()
+        summary = self._run(tmp_path, budget=12, train_max_seconds=40)
+        assert all(config.max_seconds == 40 for _, _, config in self.trained)
+        records = [r for r in self._records(tmp_path) if r.hash == distinct[0]]
+        assert records
+        for record in records:
+            # feasible, with the accuracy of the epoch that finished as its quality
+            assert record.result.feasible and record.meta["violation"] == 0.0
+            assert record.training is not None and record.training["timed_out"] is True
+            assert record.training["error"] == "time limit of 40 s exceeded after 1 of 2 epochs"
+            assert record.meta["values"][0] == _fake_accuracy(record.genotype) / 2
+        assert summary["cost"]["train_failed"] == 1 == summary["cost"]["train_timed_out"]
+        assert summary["feasible"] == len(feasible)
+        # no limit: the recipe carries none
+        self.trained.clear()
+        self._run(tmp_path, name="unlimited", budget=6, train_max_seconds=0)
+        assert self.trained and all(config.max_seconds is None for _, _, config in self.trained)
+
+    def test_heartbeat_reports_the_generation_in_progress(self, tmp_path: Path) -> None:
+        self.train_seconds = 0.05
+        messages: list[str] = []
+        self._run(tmp_path, budget=12, heartbeat_s=0.02, progress=messages.append)
+        beats = [m for m in messages if "in progress" in m]
+        assert beats and all(m.startswith(("generation 0 in", "generation 1 in")) for m in beats)
+        assert all("oracle results" in m and "trained" in m for m in beats)
+        training = [m for m in beats if "main process: training trial" in m]
+        assert training and all(" for " in m for m in training)
+        # the summary lines of the generations are still there, after the beats of each
+        done = [i for i, m in enumerate(messages) if "trials," in m and "in progress" not in m]
+        assert len(done) == 2
+        assert all("generation 1 in" not in m for m in messages[: done[0]])
 
     def test_dataset_is_required(self, tmp_path: Path) -> None:
         config = SearchConfig(objectives=["quality", "LUT"], quality="train:1")

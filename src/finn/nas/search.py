@@ -270,7 +270,8 @@ def quality_score(evaluation: CandidateEvaluation, spec: str) -> float | None:
     """Return the quality signal ``spec`` of an evaluation, ``None`` if it is not available.
 
     The accuracy of a training that raised an error or diverged is not available, whatever
-    the epochs before the failure reached.
+    the epochs before the failure reached. A training that was aborted at its time limit
+    (``timed_out``) counts with the best accuracy of the epochs it finished, if any.
     """
     kind, _, arg = spec.partition(":")
     if kind == "proxy":
@@ -279,7 +280,8 @@ def quality_score(evaluation: CandidateEvaluation, spec: str) -> float | None:
         return float(evaluation.params)
     if kind == "train":
         training = evaluation.training or {}
-        if training.get("error") or training.get("diverged"):
+        failed = training.get("error") and not training.get("timed_out")
+        if failed or training.get("diverged"):
             return None
         accuracy = training.get("best_val_acc")
         if accuracy is None or not math.isfinite(accuracy):

@@ -132,6 +132,39 @@ class TestTrain:
 
         result = train(Broken(), dataset, TrainConfig(epochs=1, batch_size=32))
         assert result.error is not None and "RuntimeError" in result.error
+        assert not result.timed_out
+
+    def test_time_limit_aborts_between_batches(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from types import SimpleNamespace
+
+        import finn.nas.train as train_module
+
+        dataset = _synthetic_dataset()  # 256 samples: 4 batches of 64 per epoch
+        ticks = iter(range(10_000))
+        # a clock (of the training module only) that advances one second per reading: one
+        # reading at the start, one before every batch, one at the end
+        clock = SimpleNamespace(perf_counter=lambda: float(next(ticks)))
+        monkeypatch.setattr(train_module, "time", clock)
+        cfg = TrainConfig(epochs=3, batch_size=64, lr=1e-2, max_seconds=5.4)
+        result = train(_small_net(), dataset, cfg, eval_test=True)
+        # the limit passes before the second batch of the second epoch
+        assert result.timed_out and result.error == "time limit of 5 s exceeded after 1 of 3 epochs"
+        assert result.epochs_run == 1 and len(result.val_acc) == 1 == len(result.train_loss)
+        assert result.best_val_acc == result.final_val_acc == result.val_acc[0]
+        assert not result.diverged and result.test_acc is None
+        assert result.to_dict()["timed_out"] is True
+        # before the first epoch finished there is no accuracy
+        ticks = iter(range(10_000))
+        cfg = TrainConfig(epochs=3, batch_size=64, max_seconds=2.5)
+        result = train(_small_net(), dataset, cfg)
+        assert result.timed_out and "after 0 of 3 epochs" in (result.error or "")
+        assert result.val_acc == [] and result.best_val_acc != result.best_val_acc  # NaN
+        # no limit (None or 0), or one that is not reached: the training is complete
+        for limit in (None, 0, 1e6):
+            ticks = iter(range(10_000))
+            cfg = TrainConfig(epochs=2, batch_size=64, max_seconds=limit)
+            result = train(_small_net(), dataset, cfg)
+            assert result.error is None and not result.timed_out and result.epochs_run == 2
 
 
 @pytest.mark.util

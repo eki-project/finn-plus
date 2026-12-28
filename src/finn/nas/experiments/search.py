@@ -9,14 +9,24 @@ arrives, and then every trial is told its objective values plus its feasibility,
 selected by :class:`~finn.nas.search.SearchConfig`. The study lives in a journal file so a
 run can be resumed; every evaluation is additionally appended to a JSON-lines file that the
 summary and the later analysis read (the records are self-contained, the journal is not).
+
+A long run protects itself against the ways it can be lost: every in-loop training has a
+wall-clock limit, a heartbeat reports what the workers and the calling process are doing
+while a generation is evaluated, and after every generation the records and the journal are
+copied to an optional checkpoint directory that a later job resumes from
+(:mod:`finn.nas.experiments.checkpoint`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import faulthandler
 import functools
 import json
 import optuna
+import sys
+import threading
 import time
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
@@ -26,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 
 from finn.nas.cost import cost_model_provenance
 from finn.nas.evaluate import CandidateEvaluation, GenotypeEvaluator
+from finn.nas.experiments.checkpoint import restore_checkpoint, save_checkpoint
 from finn.nas.experiments.sampling import append_records, read_records, summarize
 from finn.nas.search import (
     SearchConfig,
@@ -63,6 +74,11 @@ STUDY_NAME = "nas_search"
 #: Study user attributes that describe the run rather than a trial (kept in the journal so
 #: that they survive a resume); they end up in the ``cost`` block of the summary.
 RUN_INFO_KEYS = ("wall_seconds", "n_workers", "train_device", "train_device_name")
+#: Study user attribute with the state of the sampler's random generator after the last
+#: told batch: a resumed run continues the sequence of an uninterrupted one.
+SAMPLER_STATE_KEY = "sampler_rng_state"
+#: Seconds a training may exceed its time limit before the heartbeat dumps the tracebacks.
+TRAIN_OVERDUE_S = 300.0
 
 
 def create_study(
@@ -175,17 +191,25 @@ def trial_seed(search_config: SearchConfig, trial_number: int) -> int:
     return search_config.seed * 100003 + trial_number
 
 
-def search_train_config(space_config: SpaceConfig, search_config: SearchConfig) -> TrainConfig:
+def search_train_config(
+    space_config: SpaceConfig, search_config: SearchConfig, max_seconds: float | None = None
+) -> TrainConfig:
     """Recipe of the in-loop training: the defaults of the task with the epochs of the search.
 
     The seed is a placeholder; every candidate is trained with the seed of its trial.
+    ``max_seconds`` is the wall-clock limit of one training (``None`` or 0: none).
     """
     from finn.nas.tasks import get_task
     from finn.nas.train import TrainConfig
 
     defaults = get_task(space_config.task).train_defaults
     return TrainConfig(
-        **{**defaults, "epochs": search_config.train_epochs, "seed": search_config.seed}
+        **{
+            **defaults,
+            "epochs": search_config.train_epochs,
+            "seed": search_config.seed,
+            "max_seconds": max_seconds if max_seconds and max_seconds > 0 else None,
+        }
     )
 
 
@@ -234,18 +258,157 @@ def _device_name(device: str) -> str:
     return device
 
 
+class Heartbeat:
+    """Status lines while a generation is evaluated, so that a stall shows in the log.
+
+    A background thread calls ``say`` every ``interval_s`` seconds between :meth:`begin` and
+    :meth:`end` with: the oracle results that arrived, the candidates trained, what the
+    workers are doing (``status()``, e.g. ``GenotypeEvaluator.status``) and whether the
+    calling process is training (which trial, since when). A training that is
+    ``TRAIN_OVERDUE_S`` over its limit of ``train_limit_s`` cannot be stopped from here (it is
+    not between two batches), so the tracebacks of all threads are written to stderr once.
+
+    With ``watchdog`` the C-level ``faulthandler`` timer is re-armed at every beat: should the
+    beats themselves stop for more than two intervals (the calling process hangs in native
+    code without releasing the interpreter lock), the tracebacks are dumped from there.
+    """
+
+    def __init__(
+        self,
+        say: Callable[[str], None],
+        status: Callable[[], dict[str, Any]] | None = None,
+        interval_s: float = 300.0,
+        train_limit_s: float | None = None,
+        watchdog: bool = False,
+    ) -> None:
+        """Create the heartbeat; its thread starts with the first generation."""
+        self.say = say
+        self.status = status
+        self.interval_s = interval_s
+        self.train_limit_s = train_limit_s
+        self.watchdog = watchdog
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._generation: int | None = None
+        self._total = 0
+        self._results = 0
+        self._trained = 0
+        self._training: tuple[int, str, float] | None = None
+        self._dumped = False
+
+    def begin(self, generation: int, total: int) -> None:
+        """Start reporting on a generation with ``total`` candidates to evaluate."""
+        with self._lock:
+            self._generation, self._total = generation, total
+            self._results = self._trained = 0
+            self._training = None
+        if self._thread is None and self.interval_s > 0:
+            self._arm_watchdog()
+            self._thread = threading.Thread(target=self._run, name="nas-heartbeat", daemon=True)
+            self._thread.start()
+
+    def oracle_result(self) -> None:
+        """Count one oracle result that arrived."""
+        with self._lock:
+            self._results += 1
+
+    def training_started(self, trial: int, ghash: str) -> None:
+        """Note that the calling process starts to train the candidate of ``trial``."""
+        with self._lock:
+            self._training = (trial, ghash, time.monotonic())
+            self._dumped = False
+
+    def training_finished(self) -> None:
+        """Note that the training of the calling process ended."""
+        with self._lock:
+            self._training = None
+            self._trained += 1
+
+    def end(self) -> None:
+        """Stop reporting until the next generation begins."""
+        with self._lock:
+            self._generation = None
+
+    def close(self) -> None:
+        """Stop the thread (and the watchdog timer)."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
+            self._thread = None
+        if self.watchdog:
+            with contextlib.suppress(Exception):
+                faulthandler.cancel_dump_traceback_later()
+
+    def line(self) -> str | None:
+        """Return the status line of the generation in progress, ``None`` between two."""
+        now = time.monotonic()
+        with self._lock:
+            if self._generation is None:
+                return None
+            text = (
+                f"generation {self._generation} in progress: {self._results}/{self._total} "
+                f"oracle results, {self._trained} trained"
+            )
+            training = self._training
+        if self.status is not None:
+            with contextlib.suppress(Exception):
+                workers = self.status()
+                text += (
+                    f"; workers: {workers['running']} running "
+                    f"(longest for {workers['longest_running_s']:.0f} s), "
+                    f"{workers['queued']} queued, {workers['timeouts']} killed at the deadline, "
+                    f"{workers['deaths']} died so far"
+                )
+        if training is None:
+            return text + "; main process: waiting for oracle results"
+        trial, ghash, since = training
+        text += f"; main process: training trial {trial} ({ghash[:16]}) for {now - since:.0f} s"
+        if self.train_limit_s is not None and now - since > self.train_limit_s:
+            text += f", over its limit of {self.train_limit_s:.0f} s"
+        return text
+
+    def _overdue(self) -> bool:
+        """Tell (once per training) whether the training is far over its time limit."""
+        with self._lock:
+            if self._training is None or self.train_limit_s is None or self._dumped:
+                return False
+            overdue = time.monotonic() - self._training[2] > self.train_limit_s + TRAIN_OVERDUE_S
+            self._dumped = overdue
+            return overdue
+
+    def _arm_watchdog(self) -> None:
+        """(Re-)arm the timer that dumps the tracebacks if the beats stop."""
+        if self.watchdog:
+            with contextlib.suppress(Exception):
+                faulthandler.dump_traceback_later(2 * self.interval_s + 60.0, file=sys.stderr)
+
+    def _run(self) -> None:
+        """Body of the heartbeat thread."""
+        while not self._stop.wait(self.interval_s):
+            self._arm_watchdog()
+            with contextlib.suppress(Exception):
+                text = self.line()
+                if text is not None:
+                    self.say(text)
+                if self._overdue():
+                    self.say("the training does not stop at its time limit; tracebacks on stderr")
+                    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+
+
 def _evaluate_generation(
     evaluator: GenotypeEvaluator,
     search_config: SearchConfig,
     todo: list[tuple[Trial, Genotype]],
     train: Callable[..., dict[str, Any]] | None,
+    heartbeat: Heartbeat | None = None,
 ) -> dict[int, CandidateEvaluation]:
     """Evaluate (and train) the genotypes of ``todo``; return the results by trial number.
 
     All genotypes are submitted at once and taken in the order they finish, so the workers
     stay busy while the calling process trains a feasible candidate with
     ``train(genotype, seed=...)``. The result does not depend on that order: every seed
-    derives from the trial number.
+    derives from the trial number. ``heartbeat`` is told about every result and training.
     """
     seeds = [trial_seed(search_config, trial.number) for trial, _ in todo]
     results: dict[int, CandidateEvaluation] = {}
@@ -253,10 +416,26 @@ def _evaluate_generation(
         [genotype for _, genotype in todo], seeds=seeds, max_in_flight=max(1, len(todo))
     )
     for index, evaluation in stream:
+        trial = todo[index][0]
+        if heartbeat is not None:
+            heartbeat.oracle_result()
         if train is not None and evaluation.result.feasible:
-            evaluation.training = train(evaluation.genotype, seed=seeds[index])
-        results[todo[index][0].number] = evaluation
+            if heartbeat is not None:
+                heartbeat.training_started(trial.number, evaluation.hash)
+            try:
+                evaluation.training = train(evaluation.genotype, seed=seeds[index])
+            finally:
+                if heartbeat is not None:
+                    heartbeat.training_finished()
+        results[trial.number] = evaluation
     return results
+
+
+def run_identity(space_config: SpaceConfig, search_config: SearchConfig) -> dict[str, Any]:
+    """Return what makes two sessions one search run: the space, the search but its budget."""
+    search = search_config.to_dict()
+    search.pop("budget", None)
+    return {"space": space_config.to_dict(), "search": search}
 
 
 def run_search(
@@ -269,6 +448,10 @@ def run_search(
     progress: Callable[[str], None] | None = None,
     train_dataset: ImageDataset | None = None,
     train_device: torch.device | str | None = None,
+    train_max_seconds: float | None = 1800.0,
+    checkpoint_dir: str | Path | None = None,
+    heartbeat_s: float = 300.0,
+    watchdog: bool = False,
 ) -> dict[str, Any]:
     """Run (or resume) a search until ``search_config.budget`` trials exist; return the summary.
 
@@ -280,7 +463,17 @@ def run_search(
     ``train_dataset`` (the dataset of the space's task, ideally already on ``train_device``,
     which defaults to the device the dataset lives on) before its trial is told. The trials
     of a generation are told in trial order once all of them are evaluated, so a run is
-    reproducible for its seed regardless of the order in which the workers finish.
+    reproducible for its seed regardless of the order in which the workers finish. One
+    training is limited to ``train_max_seconds`` of wall-clock time (``None`` or 0: no limit):
+    an aborted training keeps the candidate feasible with the best accuracy of the epochs it
+    finished (the missing-quality sentinel if none did) and is recorded as an error.
+
+    With ``checkpoint_dir`` the records, the journal and the configuration are copied there
+    after every told batch (:mod:`finn.nas.experiments.checkpoint`), and a run whose output
+    directory holds no more records than the checkpoint starts from the checkpoint: a job
+    that was killed is continued by the next one, which then proposes the very trials the
+    killed one would have. While a generation is evaluated ``progress`` gets a status line every
+    ``heartbeat_s`` seconds (0: never), see :class:`Heartbeat` (also for ``watchdog``).
     """
     if search_config.needs_proxies and not evaluator_config.compute_proxies:
         raise ValueError("a proxy quality objective needs compute_proxies=True on the evaluator")
@@ -290,7 +483,7 @@ def run_search(
     if search_config.train_epochs > 0:
         if train_dataset is None:
             raise ValueError("a train quality objective needs the dataset of the task")
-        train_config = search_train_config(space_config, search_config)
+        train_config = search_train_config(space_config, search_config, train_max_seconds)
         device = str(train_device if train_device is not None else train_dataset.train_x.device)
         train = functools.partial(
             train_candidate, dataset=train_dataset, train_config=train_config, device=device
@@ -298,6 +491,19 @@ def run_search(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     records_path = out_dir / RECORDS_FILE
+    say = progress or (lambda _msg: None)
+    identity = run_identity(space_config, search_config)
+    if checkpoint_dir is not None:
+        # Also when the output directory is level with the checkpoint: its journal may hold
+        # the trials of an interrupted generation, the one of the checkpoint does not.
+        restored = restore_checkpoint(
+            checkpoint_dir, out_dir, RECORDS_FILE, identity, when_level=True
+        )
+        if restored is not None:
+            say(
+                f"restored {restored['records']} trials from the checkpoint of "
+                f"{restored['timestamp']} in {checkpoint_dir}"
+            )
     (out_dir / CONFIG_FILE).write_text(
         json.dumps(
             {
@@ -312,9 +518,11 @@ def run_search(
             indent=2,
         )
     )
-    say = progress or (lambda _msg: None)
     sampler = make_sampler(SearchSpace(space_config), search_config)
     study = create_study(search_config, sampler, out_dir)
+    if SAMPLER_STATE_KEY in study.user_attrs:
+        version, internal, gauss_next = study.user_attrs[SAMPLER_STATE_KEY]
+        sampler.rng.setstate((version, tuple(internal), gauss_next))
     existing = read_records(records_path)
     known: dict[str, CandidateEvaluation] = {}
     for evaluation in existing:
@@ -330,9 +538,44 @@ def run_search(
     t_start = time.perf_counter()
     evaluated = 0
     batches = 0
-    with GenotypeEvaluator(
-        evaluator_config, out_dir / "work", n_workers=n_workers, proxy_batch=proxy_batch
-    ) as evaluator:
+
+    def checkpoint(generation: int | None) -> None:
+        """Copy the consistent state of the run to the checkpoint directory.
+
+        A checkpoint that cannot be written (full or unreachable file system) is reported
+        and skipped: the run it protects goes on, and the previous checkpoint stays valid.
+        """
+        if checkpoint_dir is None:
+            return
+        state = {
+            "kind": "search",
+            "records_file": RECORDS_FILE,
+            "records": done,
+            "trials": done,
+            "budget": search_config.budget,
+            "generation": generation,
+            "run": identity,
+        }
+        files = [records_path, out_dir / JOURNAL_FILE, out_dir / CONFIG_FILE]
+        try:
+            save_checkpoint(checkpoint_dir, [*files, out_dir / SUMMARY_FILE], state)
+        except OSError as exc:
+            say(f"WARNING: no checkpoint after {done} trials: {type(exc).__name__}: {exc}")
+
+    with contextlib.ExitStack() as stack:
+        evaluator = stack.enter_context(
+            GenotypeEvaluator(
+                evaluator_config, out_dir / "work", n_workers=n_workers, proxy_batch=proxy_batch
+            )
+        )
+        heartbeat = Heartbeat(
+            say,
+            getattr(evaluator, "status", None),
+            heartbeat_s,
+            train_config.max_seconds if train_config is not None else None,
+            watchdog,
+        )
+        stack.callback(heartbeat.close)
         while done < search_config.budget:
             generation, batch = _ask_batch(study, sampler, search_config.budget - done)
             # A genotype is evaluated once: not again when an earlier trial of the run had it,
@@ -341,7 +584,13 @@ def run_search(
             for trial, genotype in batch:
                 if trial.user_attrs["hash"] not in known:
                     unique.setdefault(trial.user_attrs["hash"], (trial, genotype))
-            fresh = _evaluate_generation(evaluator, search_config, list(unique.values()), train)
+            heartbeat.begin(generation, len(unique))
+            try:
+                fresh = _evaluate_generation(
+                    evaluator, search_config, list(unique.values()), train, heartbeat
+                )
+            finally:
+                heartbeat.end()
             records = []
             for trial, _ in batch:
                 evaluation = fresh.get(trial.number)
@@ -356,6 +605,9 @@ def run_search(
             batches += 1
             elapsed = time.perf_counter() - t_start
             study.set_user_attr("wall_seconds", wall_before + elapsed)
+            version, internal, gauss_next = sampler.rng.getstate()
+            study.set_user_attr(SAMPLER_STATE_KEY, [version, list(internal), gauss_next])
+            checkpoint(generation)
             feasible = sum(e.result.feasible for e in records)
             trained = [e.training for e in fresh.values() if e.training is not None]
             training = ""
@@ -373,6 +625,8 @@ def run_search(
     run_info = {key: study.user_attrs[key] for key in RUN_INFO_KEYS if key in study.user_attrs}
     summary = summarize_search(search_config, read_records(records_path), run_info)
     (out_dir / SUMMARY_FILE).write_text(json.dumps(summary, indent=2))
+    if batches:  # the finished run, summary included
+        checkpoint(summary["generations"][-1]["generation"] if summary["generations"] else None)
     return summary
 
 
@@ -451,7 +705,9 @@ def cost_summary(
 
     ``oracle_cpu_seconds`` adds up the evaluation times of the candidates that were really
     evaluated (each in a single-threaded worker, proxies included), ``train_seconds`` their
-    in-loop trainings; duplicates cost nothing. ``run_info`` holds what the records do not
+    in-loop trainings (``train_failed`` of them ended with an error or diverged,
+    ``train_timed_out`` of those at the time limit); duplicates cost nothing. ``run_info``
+    holds what the records do not
     know (the ``RUN_INFO_KEYS`` kept on the study): the wall time accumulated over all
     sessions of the run, the worker count and the training device. ``pool_utilization`` is
     the share of the worker time (wall time times workers) spent evaluating.
@@ -467,6 +723,7 @@ def cost_summary(
         "evaluated": len(evaluated),
         "trained": len(trainings),
         "train_failed": sum(bool(t.get("error") or t.get("diverged")) for t in trainings),
+        "train_timed_out": sum(bool(t.get("timed_out")) for t in trainings),
         "oracle_cpu_seconds": oracle_seconds,
         "train_seconds": sum(float(t.get("seconds") or 0.0) for t in trainings),
         "wall_seconds": wall,
