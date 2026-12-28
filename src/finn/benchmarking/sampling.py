@@ -149,6 +149,26 @@ def default_seed(entry_index: int = 0) -> int:
     return entry_index
 
 
+def _spec_keep(spec: Any) -> Callable[[list[tuple[dict, dict]]], list[bool]] | None:
+    """Mask function for :func:`existing_param_keys` from an operator spec's
+    ``drop_broken_runs`` (database rows the fitting ignores must not block resampling), or
+    None without a spec or pandas."""
+    if spec is None:
+        return None
+    try:
+        import pandas as pd
+    except ImportError:  # pragma: no cover
+        return None
+
+    def keep(entries: list[tuple[dict, dict]]) -> list[bool]:
+        """Return which ``(metadata, run)`` pairs survive the spec's filter."""
+        df = pd.json_normalize([{**metadata, **run} for metadata, run in entries])
+        kept = set(spec.drop_broken_runs(df).index)
+        return [i in kept for i in range(len(entries))]
+
+    return keep
+
+
 def sample_entry(
     entry: dict,
     space: ParamSpace,
@@ -249,7 +269,12 @@ def expand_config(
             if database_path and Path(database_path).is_dir():
                 statuses = None if skip_existing == "all" else ("ok",)
                 existing, db_stats = existing_param_keys(
-                    database_path, dut_name, key_names, statuses, irrelevant
+                    database_path,
+                    dut_name,
+                    key_names,
+                    statuses,
+                    irrelevant,
+                    keep=_spec_keep(spec),
                 )
             else:
                 print(

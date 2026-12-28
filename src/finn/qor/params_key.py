@@ -7,7 +7,7 @@ database JSON files for the sampler, which runs on the cluster without pandas.
 """
 
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -74,19 +74,28 @@ def existing_param_keys(
     keys: Iterable[str],
     statuses: Iterable[str] | None = ("ok",),
     ignore: Iterable[str] = IRRELEVANT_PARAMS,
+    keep: Callable[[list[tuple[dict, dict]]], list[bool]] | None = None,
 ) -> tuple[set[tuple], dict]:
     """Keys (see :func:`params_key`, projected onto ``keys``) of all database runs of an
-    operator whose status is in ``statuses`` (None = any status). Returns the set and a
-    stats dict (files, runs, keys)."""
+    operator whose status is in ``statuses`` (None = any status). ``keep`` maps the
+    ``(file metadata, run)`` pairs to a mask of the runs that count (e.g. the operator spec's
+    ``drop_broken_runs``, so that obsolete runs do not block resampling their configuration).
+    Returns the set and a stats dict (files, runs, keys, dropped)."""
     keys = list(keys)
     statuses = None if statuses is None else set(statuses)
-    found: set[tuple] = set()
     files: set[str] = set()
     n_runs = 0
+    entries: list[tuple[dict, dict]] = []
     for metadata, run in iter_database_runs(database_path, operator):
         n_runs += 1
         files.add(str(metadata.get("pipeline_id")))
         if statuses is not None and run_status(run) not in statuses:
             continue
-        found.add(params_key(run.get("params", {}), keys, ignore))
-    return found, {"files": len(files), "runs": n_runs, "keys": len(found)}
+        entries.append((metadata, run))
+    n_dropped = 0
+    if keep is not None and entries:
+        mask = keep(entries)
+        n_dropped = len(entries) - sum(bool(m) for m in mask)
+        entries = [e for e, m in zip(entries, mask, strict=True) if m]
+    found = {params_key(run.get("params", {}), keys, ignore) for _, run in entries}
+    return found, {"files": len(files), "runs": n_runs, "keys": len(found), "dropped": n_dropped}

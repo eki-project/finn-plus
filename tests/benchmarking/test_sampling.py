@@ -170,7 +170,7 @@ def test_expand_config_mixed_entries_and_database(tmp_path, monkeypatch):
     assert params_key(sampled[1], names) not in again_keys
     assert params_key(sampled[2], names) in again_keys
     assert stats[0].rejected_existing >= 2 and stats[0].existing_keys == 2
-    assert stats[0].database == {"files": 1, "runs": 3, "keys": 2}
+    assert stats[0].database == {"files": 1, "runs": 3, "keys": 2, "dropped": 0}
 
     strict, stats = expand_config([_entry(skip_existing="all")], REGISTRY, str(db))
     for p in strict:

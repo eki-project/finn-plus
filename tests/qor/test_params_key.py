@@ -98,7 +98,7 @@ def test_iter_and_existing_keys(database):
 
     names = [k for k in _BASE if k != "nhw"]
     keys, stats = existing_param_keys(str(database), "mvau", names)
-    assert stats == {"files": 2, "runs": 4, "keys": 1}
+    assert stats == {"files": 2, "runs": 4, "keys": 1, "dropped": 0}
     assert params_key(_BASE, names) in keys
     assert params_key({**_BASE, "mw": 128}, names) not in keys
     keys_all, _ = existing_param_keys(str(database), "mvau", names, statuses=None)
@@ -118,3 +118,19 @@ def test_loader_dedup_matches_sampler_key(database):
     keys, _ = existing_param_keys(str(database), "mvau", names)
     row = {n: df[f"params.{n}"].iloc[0] for n in names}
     assert params_key(row, names) in keys
+
+
+def test_existing_keys_skip_runs_the_spec_drops(database):
+    """Runs the fitting ignores (spec.drop_broken_runs) must not block resampling."""
+    names = [k for k in _BASE if k != "nhw"]
+    seen = []
+
+    def keep(entries):
+        seen.extend(m["pipeline_id"] for m, _ in entries)
+        return [m["pipeline_id"] != "1" for m, _ in entries]
+
+    keys, stats = existing_param_keys(str(database), "mvau", names, statuses=None, keep=keep)
+    assert sorted(set(seen)) == ["1", "2"]
+    assert stats["dropped"] == sum(1 for p in seen if p == "1") > 0
+    all_keys, _ = existing_param_keys(str(database), "mvau", names, statuses=None)
+    assert keys < all_keys

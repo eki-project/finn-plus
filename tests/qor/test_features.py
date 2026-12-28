@@ -257,3 +257,30 @@ def test_pool_window_feature():
     }
     derived = SPECS["pool"].derive_db_columns(pd.DataFrame([row]))
     assert derived["window"].iloc[0] == 64
+
+
+def test_dwc_drops_rtl_rows_built_before_the_vpc_renormalization():
+    from finn.qor.features import DWC_RTL_RENORMALIZED_PIPELINE_ID as first
+
+    df = pd.DataFrame(
+        {
+            "params.backend": ["rtl", "rtl", "hls", "rtl"],
+            "pipeline_id": [first - 1, first, first - 1, None],
+        }
+    )
+    kept = SPECS["dwc"].drop_broken_runs(df)
+    # old RTL row dropped; new RTL, old HLS and rows without a pipeline id kept
+    assert kept.index.tolist() == [1, 2, 3]
+
+
+def test_sampler_mask_follows_the_dwc_filter():
+    from finn.benchmarking.sampling import _spec_keep
+    from finn.qor.features import DWC_RTL_RENORMALIZED_PIPELINE_ID as first
+
+    keep = _spec_keep(SPECS["dwc"])
+    entries = [
+        ({"pipeline_id": str(first - 1)}, {"params": {"backend": "rtl"}}),
+        ({"pipeline_id": str(first)}, {"params": {"backend": "rtl"}}),
+        ({"pipeline_id": str(first - 1)}, {"params": {"backend": "hls"}}),
+    ]
+    assert keep(entries) == [False, True, True]

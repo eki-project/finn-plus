@@ -446,6 +446,28 @@ FIFO_SPEC = OperatorFeatureSpec(
     dut_info_keys=["width_bits", "ram_style_eff", "capacity_bits"],
 )
 
+# First bench pipeline (child 164353, commit 7b7d5e0eb, 2026-11-23) that built the RTL DWC with
+# the refined vpc.sv problem normalization (3a30ab68c): padding-free vectors are reduced to the
+# LCM of the normalized parallelisms, which FINN's DWC (N = in_bits * out_bits) always is for
+# integer width ratios. Those converters need about half the LUTs of the ones built before, so
+# the older RTL rows describe hardware FINN no longer generates (out-of-fold MAPE of the new
+# rows 84 % when mixed, 8 % without the old ones). The building pipeline id is used, not the
+# collection date, because a re-collection writes the date of the day it runs.
+DWC_RTL_RENORMALIZED_PIPELINE_ID = 164353
+
+
+def _dwc_drop_obsolete_runs(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop RTL DWCs built before :data:`DWC_RTL_RENORMALIZED_PIPELINE_ID`.
+
+    Rows without a (parseable) pipeline id are kept.
+    """
+    if "params.backend" in df.columns and "pipeline_id" in df.columns:
+        built_by = pd.to_numeric(df["pipeline_id"], errors="coerce")
+        obsolete = (df["params.backend"] == "rtl") & (built_by < DWC_RTL_RENORMALIZED_PIPELINE_ID)
+        return cast("pd.DataFrame", df[~obsolete])
+    return df
+
+
 DWC_SPEC = OperatorFeatureSpec(
     name="dwc",
     op_types=("StreamingDataWidthConverter_hls", "StreamingDataWidthConverter_rtl"),
@@ -459,6 +481,7 @@ DWC_SPEC = OperatorFeatureSpec(
         "dut_info.integer_ratio",
     ],
     derive_db_columns=_deriver(datatype_cols={"dtype": "params.dtype"}),
+    drop_broken_runs=_dwc_drop_obsolete_runs,
     irrelevant_param_cols=["params.n"],
     dut_info_keys=["in_width", "out_width", "ratio", "integer_ratio"],
 )
