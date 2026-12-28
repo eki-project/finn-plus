@@ -91,16 +91,26 @@ class TestStrictCodegen:
         assert attr in res.failure_message
         assert "step_hw_codegen" not in res.timings_s
 
-    def test_setfolding_result_rejected_by_codegen(self, tmp_path: Path) -> None:
-        # Not only hand-written foldings: SetFolding itself leaves the 2048-input layer at
-        # SIMD=1, which MVAU_hls refuses (SIMD >= MW / 1024).
+    def test_setfolding_respects_the_hls_simd_minimum(self, tmp_path: Path) -> None:
+        # MVAU_hls needs SIMD >= MW / 1024. SetFolding used to leave the 2048-input layer at
+        # SIMD=1 at a low throughput target: feasible for the oracle, rejected when the code
+        # was generated. It now picks the smallest legal SIMD, so both agree.
         plain = _evaluate(tmp_path, "WideInputMLP")
         assert plain.feasible, (plain.failure_category, plain.failure_message)
+        mvau = next(name for name in plain.folding if name.startswith("MVAU"))
+        assert plain.folding[mvau]["SIMD"] == 2
         strict = _evaluate(tmp_path, "WideInputMLP", strict_codegen=True)
-        assert not strict.feasible
-        assert strict.failure_category == FailureCategory.CODEGEN_ASSERT
-        assert strict.failure_stage == "step_hw_codegen"
-        assert strict.failure_op_type == "MVAU_hls"
-        assert "MW / 1024" in strict.failure_message
-        # The estimates of the (illegal) folding are still reported.
-        assert strict.resources_total["LUT"] > 0
+        assert strict.feasible, (strict.failure_category, strict.failure_message)
+        assert strict.resources_total == plain.resources_total
+
+    def test_simd_below_the_hls_minimum_is_a_folding_violation(self, tmp_path: Path) -> None:
+        # A hand-written folding below the minimum is caught by the legality check right
+        # after folding, without generating code.
+        mvau = _first_mvau(tmp_path, "WideInputMLP")
+        res = _evaluate(
+            tmp_path, "WideInputMLP", folding=_fixed_folding(tmp_path, {mvau: {"SIMD": 1}})
+        )
+        assert res.failure_category == FailureCategory.FOLDING_INFEASIBLE
+        assert res.failure_stage == "folding"
+        assert res.failure_node == mvau and res.failure_op_type == "MVAU_hls"
+        assert "MW / 1024" in res.failure_message

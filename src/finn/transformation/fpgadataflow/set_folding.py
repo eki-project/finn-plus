@@ -109,6 +109,8 @@ class SetFolding(Transformation):
 
     * first increases SIMD while weight stream width per PE is <= mvau_wwidth_max
       (configurable in the SetFolding initializer, defaults to 36)
+    * never sets SIMD of an HLS MVAU below the smallest value HLS synthesis supports
+      (SIMD >= MW / 1024), also if that exceeds mvau_wwidth_max
     * then increases PE until the target is met or max PE reached
 
     When folding depthwise convolutions ("VVAU"/VectorVectorActivation)
@@ -250,10 +252,17 @@ class SetFolding(Transformation):
                     node_inst.set_nodeattr("SIMD", max_simd)
                     node_inst.set_nodeattr("PE", max_pe)
                     continue
+                # The HLS implementation needs SIMD >= MW / 1024: values below that are no
+                # legal folding, whatever the target and the weight stream width
+                min_simd = 1
+                if op_type == "MVAU_hls":
+                    min_simd = cast("Any", node_inst).min_simd(max_simd)
                 # increase SIMD until either we meet
                 # the target or weight stream becomes
                 # too wide
                 for simd_val in divisors(max_simd):
+                    if simd_val < min_simd:
+                        continue
                     prev_simd_val = node_inst.get_nodeattr("SIMD")
                     node_inst.set_nodeattr("SIMD", simd_val)
                     cyc = node_inst.get_exp_cycles()
@@ -265,9 +274,20 @@ class SetFolding(Transformation):
                         * cast("int", node_inst.get_nodeattr("SIMD"))
                         > self.mvau_wwidth_max
                     ):
-                        # revert if we've gone above width threshold
                         self.any_throughput_target_missed = True
                         mvau_internal_decoupled_weightstream_max_width_too_large = True
+                        if simd_val == min_simd and min_simd > 1:
+                            # the smallest legal value stays, also above the width threshold
+                            log.warning(
+                                f"{node.name}: SIMD {simd_val} is the smallest value HLS "
+                                f"synthesis supports for MW {max_simd} (SIMD >= MW / 1024). "
+                                f"Keeping it although the weights per PE are wider than max "
+                                f"width {self.mvau_wwidth_max}. "
+                                f"Estimated: {node_inst.get_exp_cycles()} (cyc/frame), "
+                                f"Target: {self.target_cycles_per_frame} (cyc/frame). "
+                            )
+                            break
+                        # revert if we've gone above width threshold
                         node_inst.set_nodeattr("SIMD", prev_simd_val)
                         log.warning(
                             f"{node.name}: Width of weights per PE grew wider than max "

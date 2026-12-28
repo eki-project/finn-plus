@@ -241,11 +241,14 @@ learned per-tensor scales at a fork or join are only mappable with `"plus"`.
 
 ### Strict code generation
 
-Some folding constraints of the custom ops are only checked when HLS/RTL code is generated,
-e.g. `MW % SIMD == 0` of the HLS matrix-vector unit or its `SIMD >= MW / 1024` requirement,
-which `SetFolding` itself can violate for wide layers. `strict_codegen=True` runs
-`step_hw_codegen` after the estimates to surface those as `CODEGEN_ASSERT` with the offending
-node. Code generation only writes source files: it starts no Vivado/Vitis HLS process, needs
+Some constraints of the custom ops are only checked when HLS/RTL code is generated.
+`strict_codegen=True` runs `step_hw_codegen` after the estimates to surface those as
+`CODEGEN_ASSERT` with the offending node. The folding constraints of the matrix-vector unit are
+not among them any more: `PE`/`SIMD` divisibility and the `SIMD >= MW / 1024` minimum of the HLS
+implementation are part of the folding legality check that runs right after folding
+(`FOLDING_INFEASIBLE`), and `SetFolding` never picks a SIMD below that minimum (it used to for
+wide layers at low throughput targets, which made 11 of 26 "feasible" random candidates fail
+their real build). Code generation only writes source files: it starts no Vivado/Vitis HLS process, needs
 no licence and no external dependencies (the finn-hlslib path is merely written into the
 generated Tcl script). It costs 10-20 ms for tiny networks and grows with the weight memory
 that has to be written (about 0.4 s for a 2048x8 layer, 3 s for a 192-channel CNN). It is

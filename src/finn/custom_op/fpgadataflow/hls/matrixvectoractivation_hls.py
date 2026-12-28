@@ -213,6 +213,24 @@ class MVAU_hls(MVAU, HLSBackend):
             # TODO find a better way of checking for no pregenerated thresholds
             self.code_gen_dict["$GLOBALS$"] += ['#include "thresh.h"']
 
+    @staticmethod
+    def min_simd(mw: int) -> int:
+        """Return the smallest SIMD the HLS implementation supports for an input width ``mw``.
+
+        HLS synthesis requires ``SIMD >= MW / 1024`` (at most 1024 input folds), and SIMD has
+        to divide MW: the smallest such divisor.
+        """
+        return next(simd for simd in range(max(1, math.ceil(mw / 1024)), mw + 1) if mw % simd == 0)
+
+    def check_folding(self) -> None:
+        """Check the folding: PE divides MH, SIMD divides MW and SIMD >= MW / 1024."""
+        super().check_folding()
+        if self.simd < self.min_simd(self.mw):
+            raise self._folding_error(
+                f"HLS synthesis requires SIMD >= MW / 1024, which SIMD ({self.simd}) does not "
+                f"fulfill for MW ({self.mw}); the smallest legal SIMD is {self.min_simd(self.mw)}"
+            )
+
     def defines(self, var: str) -> None:
         """Emit C++ macro definitions for matrix dimensions, folding and datatypes."""
         # Tiling (TH>1) is supported by the RTL backend (mvu_tiled). The HLS
@@ -226,7 +244,7 @@ class MVAU_hls(MVAU, HLSBackend):
         if var == "ipgen":
             simd = self.simd
             mw = self.mw
-            if simd < (mw / 1024):
+            if simd < self.min_simd(mw):
                 raise FINNUserError(
                     f"HLS synthesis of MatrixVectorActivation requires: SIMD >= MW / 1024. "
                     f"This is not fulfilled with: SIMD={simd} and MW={mw} for node: "

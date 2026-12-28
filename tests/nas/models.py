@@ -64,8 +64,8 @@ class TinyCNN(nn.Module):
 class WideInputMLP(nn.Module):
     """MLP whose first layer has 2048 inputs.
 
-    At a low throughput target ``SetFolding`` leaves that layer at SIMD=1, which the HLS
-    matrix-vector unit rejects at code generation time (it requires SIMD >= MW / 1024).
+    The HLS matrix-vector unit requires SIMD >= MW / 1024, so the smallest legal folding of
+    that layer is SIMD=2 (also at a low throughput target).
     """
 
     input_shape = (1, 2048)

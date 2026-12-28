@@ -476,3 +476,96 @@ def test_step_apply_folding_config_accepts_legal_config(build_dir: Path) -> None
     model = step_apply_folding_config(make_mvau(), make_build_config(build_dir))
     inst = getCustomOp(model.graph.node[0])
     assert (inst.get_nodeattr("PE"), inst.get_nodeattr("SIMD")) == (4, 4)
+
+
+# The HLS matrix-vector unit supports at most 1024 input folds: SIMD >= MW / 1024. The
+# automatic folding has to respect that minimum, and a folding below it is a violation
+# (it used to surface only when the HLS code was generated).
+
+
+def make_wide_mvau(
+    variant: str = "hls", mw: int = 4096, wdt: str = "INT2", **attrs: int
+) -> ModelWrapper:
+    """MVAU with a wide input (default MW=4096) and MH=8."""
+    node_attrs = {
+        "MW": mw,
+        "MH": 8,
+        "SIMD": 1,
+        "PE": 1,
+        "inputDataType": "UINT4",
+        "weightDataType": wdt,
+        "outputDataType": "INT16",
+        "ActVal": 0,
+        "binaryXnorMode": 0,
+        "noActivation": 1,
+        "numInputVectors": [1],
+    }
+    node_attrs.update(attrs)
+    weights = {"weights": (np.ones((mw, 8)), wdt)}
+    return make_single_node_model("MVAU_" + variant, node_attrs, [1, mw], [[1, 8]], weights)
+
+
+@pytest.mark.fpgadataflow
+@pytest.mark.parametrize(
+    "mw, expected", [(12, 1), (1024, 1), (1025, 5), (2048, 2), (4096, 4), (4100, 5), (49152, 48)]
+)
+def test_mvau_hls_min_simd(mw: int, expected: int) -> None:
+    """The smallest legal SIMD is the smallest divisor of MW that is at least MW / 1024."""
+    from finn.custom_op.fpgadataflow.hls.matrixvectoractivation_hls import MVAU_hls
+
+    assert MVAU_hls.min_simd(mw) == expected
+    assert mw % expected == 0 and expected * 1024 >= mw
+
+
+@pytest.mark.fpgadataflow
+def test_mvau_hls_simd_below_minimum_is_a_violation() -> None:
+    """SIMD < MW / 1024 is reported by the folding check of the HLS MVAU only."""
+    model = make_wide_mvau(SIMD=2)
+    with pytest.raises(FINNFoldingError, match=r"SIMD >= MW / 1024") as excinfo:
+        getCustomOp(model.graph.node[0]).check_folding()
+    assert "smallest legal SIMD is 4" in str(excinfo.value)
+    assert list(model.analysis(folding_violations)) == ["node"]
+    assert model.analysis(folding_violations)["node"] == str(excinfo.value)
+    assert make_wide_mvau(SIMD=4).analysis(folding_violations) == {}
+    # the RTL implementation has no such limit
+    assert make_wide_mvau("rtl", SIMD=1).analysis(folding_violations) == {}
+
+
+@pytest.mark.fpgadataflow
+@pytest.mark.parametrize(
+    "variant, mw, wdt, expected_simd",
+    [
+        pytest.param("hls", 4096, "INT2", 4, id="hls-4096"),
+        pytest.param("hls", 4100, "INT2", 5, id="hls-4100"),
+        # 8 x 8 bit weights per PE exceed mvau_wwidth_max (36): the legal minimum stays
+        pytest.param("hls", 8192, "INT8", 8, id="hls-8192-wide-weights"),
+        pytest.param("hls", 1024, "INT2", 1, id="hls-1024"),
+        pytest.param("rtl", 4096, "INT2", 1, id="rtl-4096"),
+    ],
+)
+def test_set_folding_respects_the_hls_simd_minimum(
+    variant: str, mw: int, wdt: str, expected_simd: int
+) -> None:
+    """With a target the fully folded unit already meets, SetFolding picks the smallest legal
+    SIMD, which is above 1 for a wide HLS MVAU."""
+    from finn.transformation.fpgadataflow.set_folding import SetFolding
+
+    model = make_wide_mvau(variant, mw=mw, wdt=wdt)
+    model = model.transform(SetFolding(target_cycles_per_frame=10**9))
+    inst = getCustomOp(model.graph.node[0])
+    assert inst.get_nodeattr("SIMD") == expected_simd
+    assert inst.get_nodeattr("PE") == 1
+    assert model.analysis(folding_violations) == {}
+
+
+@pytest.mark.fpgadataflow
+def test_set_folding_above_the_hls_simd_minimum_is_unchanged() -> None:
+    """A target that needs more parallelism than the minimum folds as before."""
+    from finn.transformation.fpgadataflow.set_folding import SetFolding
+
+    model = make_wide_mvau("hls", mw=4096).transform(SetFolding(target_cycles_per_frame=256))
+    inst = getCustomOp(model.graph.node[0])
+    # 4096 / 16 = 256 cycles at PE = 8 need SIMD 16 with 2-bit weights (32 <= 36 bits)
+    assert inst.get_exp_cycles() <= 256
+    assert inst.get_nodeattr("SIMD") >= 4
+    assert model.analysis(folding_violations) == {}
