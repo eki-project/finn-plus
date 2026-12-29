@@ -113,6 +113,10 @@ Measurement:
   rules:
     - if: $COLLECT_PIPELINE_ID != ""
       when: never
+    # Exported NAS candidates (bench_config.yml of a `finn nas export`) stop before the
+    # bitfile: there is nothing to measure, so the board stays free
+    - if: $MANUAL_CFG_PATH =~ /\/export\/[^\/]+\/bench_config\.yml$/
+      when: never
     # Also run on failure of previous tasks to measure partial results
     - when: always
   script:
