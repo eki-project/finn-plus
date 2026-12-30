@@ -13,9 +13,10 @@ from onnx_passes.passes import (
     reorder,
     unbroadcast,
 )
-from onnx_passes.passes.base import RewriteRule, Sequential
-from onnx_passes.passes.config import Config as PassesConfig
-from onnx_passes.passes.config import LoggingConfig, VerifyConfig
+from onnx_passes.base import Sequential
+from onnx_passes.rewrite import RewriteRule
+from onnx_passes.config import Config as PassesConfig
+from onnx_passes.config import LoggingConfig, VerifyConfig
 from pathlib import Path
 from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
@@ -272,15 +273,16 @@ def step_passes_frontend(model: ModelWrapper, cfg: DataflowBuildConfig):
     # proto representation wrapped as QONNX ModelWrapper
     result = FINNPasses_v1(config).call(model)
 
-    if state := result.model.meta["passes"]:
+    if meta := result.model.meta:
         total, modified_by, verified_by = (
-            state.counter,
-            len(state.modified_by),
-            len(state.verified_by),
+            len(meta["passes_list"]),
+            len(meta["modified_by"]),
+            len(meta["verified_by"])
         )
 
         print(
-            f"Applied {total} passes (model modified by {modified_by}," f" verified {verified_by})"
+            f"Applied {total} passes (model modified by {modified_by},"
+            f" verified {verified_by})"
         )
 
     # Fail with a clear error if any operator from the ONNX Passes domain
