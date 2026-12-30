@@ -1582,7 +1582,7 @@ def step_apply_folding_yaml(model: ModelWrapper, cfg: DataflowBuildConfig):
             del config[node.name]
 
     # Create/Open a YAML file to store the configuration for later reuse
-    with open(cfg.output_dir + "/folding_config.yaml", "w") as file:
+    with open(Path(cfg.output_dir) / "folding_config.yaml", "w") as file:
         yaml.safe_dump(config, file)
 
     if VerificationStepType.FOLDED_HLS_CPPSIM in cfg._resolve_verification_steps():
