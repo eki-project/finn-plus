@@ -26,32 +26,65 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-try:
-    import finn_xsi.adapter as finnxsi
-except ModuleNotFoundError:
-    finnxsi = None
+"""Base class for hardware custom operations in FINN dataflow architecture.
+
+This module provides the HWCustomOp base class for custom operations that can be
+implemented using HLS or RTL backends in FPGA dataflow architectures.
+"""
 
 import numpy as np
-import os
+import numpy.typing as npt
 from abc import abstractmethod
+from collections.abc import Sequence
+from onnx import NodeProto
+from pathlib import Path
+from qonnx.core.datatype import BaseDataType
 from qonnx.custom_op.base import CustomOp
-from qonnx.util.basic import roundup_to_integer_multiple
+from qonnx.util.basic import get_by_name, roundup_to_integer_multiple
+from typing import TYPE_CHECKING, Any, cast
 
-from finn.util.basic import get_liveness_threshold_cycles, is_versal
-from finn.util.logging import log
+from finn.util.basic import get_watchdog_timeout_cycles, is_versal
+from finn.util.exception import FINNInternalError
+from finn.util.settings import get_settings
+
+if TYPE_CHECKING:
+    from qonnx.core.modelwrapper import ModelWrapper
+    from finn.transformation.fpgadataflow.loop_rolling import LoopBodyInputType
+    from finn.xsi import SimEngine
+
+import finn.xsi as finnxsi
 
 
 class HWCustomOp(CustomOp):
     """HWCustomOp class all custom ops that can be implemented with either
     HLS or RTL backend are based on. Contains different functions every fpgadataflow
     custom node should have. Some as abstract methods, these have to be filled
-    when writing a new fpgadataflow custom op node."""
+    when writing a new fpgadataflow custom op node.
+    """
 
-    def __init__(self, onnx_node, **kwargs):
+    def __init__(self, onnx_node: NodeProto, **kwargs: int) -> None:
+        """Initialize HWCustomOp with an ONNX node.
+
+        Args:
+            onnx_node: The ONNX node to wrap.
+            **kwargs: Additional keyword arguments passed to parent class.
+        """
         super().__init__(onnx_node, **kwargs)
         self.code_gen_dict = {}
 
-    def get_nodeattr_types(self):
+    def get_nodeattr_types(
+        self,
+    ) -> dict[
+        str,
+        tuple[str, bool, int | float | str | bool | np.ndarray | list]
+        | tuple[str, bool, int | float | str | bool | np.ndarray | list, set | None],
+    ]:
+        """Return node attribute types for HWCustomOp.
+
+        Returns:
+            Dictionary mapping attribute names to their type specifications.
+
+        """
         return {
             "backend": ("s", True, "fpgadataflow"),
             "preferred_impl_style": ("s", False, "", {"", "hls", "rtl"}),
@@ -87,30 +120,38 @@ class HWCustomOp(CustomOp):
             "inFIFODepths": ("ints", False, [2]),
             "outFIFODepths": ("ints", False, [2]),
             "output_hook": ("s", False, ""),
-            # accumulated characteristic function over two periods
-            "io_chrc_in": ("t", False, np.asarray([], dtype=np.int32)),
-            "io_chrc_out": ("t", False, np.asarray([], dtype=np.int32)),
-            # the period for which the characterization was run
-            "io_chrc_period": ("i", False, 0),
-            # amount of zero padding inserted during chrc.
-            "io_chrc_pads_in": ("ints", False, []),
-            "io_chrc_pads_out": ("ints", False, []),
+            "bodies": ("i", False, 0),
+            "mlo_max_iter": ("i", False, 0),
+            # DDR byte offset of this node's (streamed) weights, see AssignMemoryOffset
+            "address_offset": ("i", False, 0),
         }
 
-    def make_shape_compatible_op(self, model):
+    def make_shape_compatible_op(self, model: "ModelWrapper") -> NodeProto:  # noqa: ARG002
+        """Make a shape compatible operation.
+
+        Args:
+            model: The model wrapper containing this node.
+
+        Returns:
+            The ONNX node for the shape compatible operation.
+        """
         oshape = self.get_normal_output_shape()
+        if oshape is None:
+            raise FINNInternalError(
+                f"Cannot make shape compatible op for {self.onnx_node.name} "
+                "since normal output shape is not defined."
+            )
         # implement tensor with correct shape
         return super().make_const_shape_op(oshape)
 
-    def get_verilog_top_module_name(self):
-        "Return the Verilog top module name for this node."
-
+    def get_verilog_top_module_name(self) -> str:
+        """Return the Verilog top module name for this node."""
         node = self.onnx_node
         prefixed_top_name = node.name
 
         return prefixed_top_name
 
-    def get_verilog_top_module_intf_names(self):
+    def get_verilog_top_module_intf_names(self) -> dict[str, list[tuple[str, int]] | list[str]]:
         """Return a dict of names of input and output interfaces.
         The keys reflect the protocols each interface implements:
         'clk', 'rst', 'm_axis', 's_axis', 'aximm', 'axilite'.
@@ -118,7 +159,8 @@ class HWCustomOp(CustomOp):
         'axis' tuples correspond to the list of node inputs in order,
         each tuple is (interface_name, interface_width_bits).
         axilite always assumed to be 32 bits and is not tuple (name only).
-        Each block must have at most one aximm and one axilite."""
+        Each block must have at most one aximm and one axilite.
+        """
         node = self.onnx_node
         intf_names = {}
         intf_names["clk"] = ["ap_clk"]
@@ -129,226 +171,405 @@ class HWCustomOp(CustomOp):
             # filter out inputs that have no stream width associated with them
             width = self.get_instream_width_padded(i)
             if width != 0:
-                intf_names["s_axis"].append(("in%d_V" % (i), self.get_instream_width_padded(i)))
+                intf_names["s_axis"].append((f"in{i}_V", self.get_instream_width_padded(i)))
         intf_names["m_axis"] = []
         for i in range(len(node.output)):
-            intf_names["m_axis"].append(("out%d_V" % (i), self.get_outstream_width_padded(i)))
+            intf_names["m_axis"].append((f"out{i}_V", self.get_outstream_width_padded(i)))
         intf_names["aximm"] = []
         intf_names["axilite"] = []
         intf_names["ap_none"] = []
         return intf_names
 
-    def get_rtlsim(self):
-        """Return a xsi wrapper for the emulation library
-        for this node."""
+    def get_rtlsim(self) -> "SimEngine":
+        """Return a xsi wrapper for the emulation library for this node."""
+        rtlsim_so = Path(cast("str", self.get_nodeattr("rtlsim_so")))
+        if not rtlsim_so.is_file():
+            raise FINNInternalError(
+                f"rtlsim_so attribute points to non-existent file in {self.onnx_node.name}, "
+                "cannot get rtlsim"
+            )
 
-        rtlsim_so = self.get_nodeattr("rtlsim_so")
-        assert os.path.isfile(rtlsim_so), "Cannot find rtlsim library."
-
-        sim_base, sim_rel = rtlsim_so.split("xsim.dir")
-        sim_rel = "xsim.dir" + sim_rel
+        rtlsim_parts = rtlsim_so.parts
+        try:
+            xsim_idx = rtlsim_parts.index("xsim.dir")
+        except ValueError as exc:
+            raise FINNInternalError(
+                f"rtlsim_so path does not contain xsim.dir for {self.onnx_node.name}"
+            ) from exc
+        sim_base = Path(*rtlsim_parts[:xsim_idx])
+        sim_rel = Path(*rtlsim_parts[xsim_idx:])
         # pass in correct tracefile from attribute
-        tracefile = self.get_nodeattr("rtlsim_trace")
+        tracefile = cast("str", self.get_nodeattr("rtlsim_trace"))
         if tracefile == "default":
             tracefile = self.onnx_node.name + ".wdb"
         sim = finnxsi.load_sim_obj(sim_base, sim_rel, tracefile)
 
         return sim
 
-    def close_rtlsim(self, sim):
-        "Close and free up resources for rtlsim."
+    def close_rtlsim(self, sim: "SimEngine") -> None:
+        """Close and free up resources for rtlsim.
+
+        Args:
+            sim: The RTL simulation object to close.
+
+        """
         finnxsi.close_rtlsim(sim)
 
-    def node_res_estimation(self, fpgapart):
-        """Returns summarized resource estimation of BRAMs and LUTs
-        of the node as a dictionary."""
-        ret = dict()
-        ret["BRAM_18K"] = self.bram_estimation()
-        ret["BRAM_efficiency"] = self.bram_efficiency_estimation()
-        ret["LUT"] = self.lut_estimation()
-        ret["URAM"] = self.uram_estimation()
-        ret["URAM_efficiency"] = self.uram_efficiency_estimation()
+    def node_res_estimation(self, fpgapart: str) -> dict[str, int | float]:
+        """Return summarized resource estimation of BRAMs and LUTs of the node as a dictionary."""
+        ret = {}
+        ret["BRAM_18K"] = self.bram_estimation(fpgapart)
+        ret["BRAM_efficiency"] = self.bram_efficiency_estimation(fpgapart)
+        ret["LUT"] = self.lut_estimation(fpgapart)
+        ret["URAM"] = self.uram_estimation(fpgapart)
+        ret["URAM_efficiency"] = self.uram_efficiency_estimation(fpgapart)
         ret["DSP"] = self.dsp_estimation(fpgapart)
         return ret
 
-    def bram_efficiency_estimation(self):
-        """Function for BRAM efficiency estimation: actual parameter storage
-        needed divided by the allocated BRAM storage (from estimation)"""
+    def bram_efficiency_estimation(self, fpgapart: str) -> float:  # noqa: ARG002
+        """Estimate BRAM efficiency.
+
+        Returns actual parameter storage needed divided by the allocated BRAM
+        storage (from estimation).
+
+        """
         return 1
 
-    def uram_efficiency_estimation(self):
-        """Function for URAM efficiency estimation: actual parameter storage
-        needed divided by the allocated URAM storage (from estimation)"""
+    def uram_efficiency_estimation(self, fpgapart: str) -> float:  # noqa: ARG002
+        """Estimate URAM efficiency.
+
+        Returns actual parameter storage needed divided by the allocated URAM
+        storage (from estimation).
+
+        """
         return 1
 
-    def bram_estimation(self):
-        """Function for BRAM resource estimation, is member function of
-        HWCustomOp class but has to be filled by every node"""
+    def bram_estimation(self, fpgapart: str) -> int:  # noqa: ARG002
+        """Estimate BRAM resource usage.
+
+        Member function of HWCustomOp class that must be implemented by every node.
+
+        """
         return 0
 
-    def uram_estimation(self):
-        """Function for UltraRAM resource estimation, is member function of
-        HWCustomOp class but has to be filled by every node"""
+    def uram_estimation(self, fpgapart: str) -> int:  # noqa: ARG002
+        """Estimate UltraRAM resource usage.
+
+        Member function of HWCustomOp class that must be implemented by every node.
+
+        """
         return 0
 
-    def lut_estimation(self):
-        """Function for LUT resource estimation, is member function of
-        HWCustomOp class but has to be filled by every node"""
+    def lut_estimation(self, fpgapart: str) -> int:  # noqa: ARG002
+        """Estimate LUT resource usage.
+
+        Member function of HWCustomOp class that must be implemented by every node.
+
+        """
         return 0
 
-    def dsp_estimation(self, fpgapart):
-        """Function for DSP resource estimation, is member function of
-        HWCustomOp class but has to be filled by every node"""
+    def dsp_estimation(self, fpgapart: str) -> int:  # noqa: ARG002
+        """Estimate DSP resource usage.
+
+        Member function of HWCustomOp class that must be implemented by every node.
+
+        Args:
+            fpgapart: Target FPGA part string.
+
+        """
         return 0
 
-    def get_exp_cycles(self):
-        """Function for estimation of expected cycles for set folding,
-        is member function of HWCustomOp class but has to be filled
-        by every node"""
+    def get_exp_cycles(self) -> int:
+        """Estimate expected cycles for set folding.
+
+        Member function of HWCustomOp class that must be implemented by every node.
+
+        """
         return 0
 
-    def get_op_and_param_counts(self):
-        """Return a dictionary with number of ops needed per inference for
-        this layer as well as parameter count (weights, thresholds, etc.).
-        Entries should be in the format:
-        {op_<optype> : <count>, param_<paramtype>: <count>}."""
+    def get_op_and_param_counts(self) -> dict[str, int]:
+        """Return a dictionary with number of ops needed per inference.
+
+        Returns number of ops needed per inference for this layer as well as
+        parameter count (weights, thresholds, etc.). Entries should be in the
+        format: {op_<optype> : <count>, param_<paramtype>: <count>}.
+
+        """
         return {}
 
-    def reset_rtlsim(self, sim):
-        """Sets reset input in finnxsi to zero, toggles the clock and set it
-        back to one"""
+    def reset_rtlsim(self, sim: "SimEngine") -> None:
+        """Set reset input in finnxsi to zero, toggle the clock and set it back to one."""
         finnxsi.reset_rtlsim(sim)
 
-    def rtlsim_multi_io(self, sim, io_dict, sname="_V"):
-        "Run rtlsim for this node, supports multiple i/o streams."
+    def rtlsim_multi_io(
+        self, sim: "SimEngine", io_dict: dict[str, dict[str, list[int]]], sname: str = "_V"
+    ) -> None:
+        """Run rtlsim for this node, supports multiple i/o streams."""
         num_out_values = self.get_number_output_values()
+        # LIVENESS_THRESHOLD can only increase the expected cycle count.
+        exp_cycles = self.get_exp_cycles()
+        effective_threshold = get_watchdog_timeout_cycles(exp_cycles)
         total_cycle_count = finnxsi.rtlsim_multi_io(
             sim,
             io_dict,
             num_out_values,
             sname=sname,
-            liveness_threshold=get_liveness_threshold_cycles(),
+            liveness_threshold=effective_threshold,
+            liveness_estimate=exp_cycles,
         )
 
         self.set_nodeattr("cycles_rtlsim", total_cycle_count)
 
-    def verify_node(self):
+    def verify_node(self) -> Any:
         """Can be implemented to verify that all attributes the node needs
         are there and that particular attributes are set correctly. Can also
         check if the number of inputs is equal to the expected number."""
-        pass
 
-    def generate_params(self, model, path):
-        """Function to generate parameters (i.e. weights and thresholds),
-        is member function of HWCustomOp class but has to be filled
-        by every node that needs to generate parameters."""
-        pass
+    def generate_params(
+        self, model: "ModelWrapper", path: str | Path, fpgapart: str | None = None
+    ) -> None:
+        """Generate parameters (i.e. weights and thresholds). ``fpgapart`` is only
+        consumed by nodes whose parameter layout depends on the target device (e.g.
+        Requant, which resolves the DSP version from it).
 
-    def get_number_output_values(self):
-        """Function to get the number of expected output values,
-        is member function of HWCustomOp class but has to be filled
-        by every node."""
-        return np.prod(self.get_folded_output_shape()[:-1])
+        Member function of HWCustomOp class that must be implemented by every node
+        that needs to generate parameters.
 
-    @abstractmethod
-    def get_input_datatype(self, ind=0):
-        """Returns FINN DataType of input stream ind."""
+        Args:
+            model: The model wrapper containing this node.
+            path: Path where parameters should be generated.
 
-    @abstractmethod
-    def get_output_datatype(self, ind=0):
-        """Returns FINN DataType of output stream ind."""
+        """
 
-    @abstractmethod
-    def get_normal_input_shape(self, ind=0):
-        """Returns normal input shape if implemented."""
+    def get_number_output_values(self) -> int:
+        """Get the number of expected output values.
 
-    @abstractmethod
-    def get_normal_output_shape(self, ind=0):
-        """Returns folded output shape if implemented."""
+        Member function of HWCustomOp class that must be implemented by every node.
 
-    @abstractmethod
-    def get_folded_input_shape(self, ind=0):
-        """Returns folded input shape (according to synapse folding), if implemented."""
+        """
+        folded_oshape = self.get_folded_output_shape()
+        if folded_oshape is None:
+            raise FINNInternalError(
+                f"Cannot get number of output values for {self.onnx_node.name} "
+                "since folded output shape is not defined."
+            )
+        return int(np.prod(folded_oshape[:-1]))
 
     @abstractmethod
-    def get_folded_output_shape(self, ind=0):
-        """Returns folded output shape (according to neuron folding), if implemented."""
+    def get_input_datatype(self, ind: int = 0) -> BaseDataType:
+        """Return FINN DataType of input stream ind."""
 
     @abstractmethod
-    def get_instream_width(self, ind=0):
-        """Returns input stream width, if implemented."""
+    def get_output_datatype(self, ind: int = 0) -> BaseDataType:
+        """Return FINN DataType of output stream ind."""
 
     @abstractmethod
-    def get_outstream_width(self, ind=0):
-        """Returns output stream width, if implemented."""
+    def get_normal_input_shape(self, ind: int = 0) -> Sequence[int] | npt.NDArray[np.int_]:
+        """Return normal input shape if implemented."""
 
-    def get_instream_width_padded(self, ind=0):
-        """Returns input stream width padded to a multiple of 8. This is required
-        by the AXI Stream spec."""
+    @abstractmethod
+    def get_normal_output_shape(self, ind: int = 0) -> Sequence[int] | npt.NDArray[np.int_]:
+        """Return folded output shape if implemented."""
+
+    @abstractmethod
+    def get_folded_input_shape(self, ind: int = 0) -> Sequence[int] | npt.NDArray[np.int_]:
+        """Return folded input shape (according to synapse folding), if implemented."""
+
+    @abstractmethod
+    def get_folded_output_shape(self, ind: int = 0) -> Sequence[int] | npt.NDArray[np.int_]:
+        """Return folded output shape (according to neuron folding), if implemented."""
+
+    @abstractmethod
+    def get_instream_width(self, ind: int = 0) -> int:
+        """Return input stream width, if implemented."""
+
+    @abstractmethod
+    def get_outstream_width(self, ind: int = 0) -> int:
+        """Return output stream width, if implemented."""
+
+    def get_instream_width_padded(self, ind: int = 0) -> int:
+        """Return input stream width padded to a multiple of 8.
+
+        This is required by the AXI Stream spec.
+
+        Args:
+            ind: Input index (default: 0).
+
+        """
         in_width = self.get_instream_width(ind=ind)
         if in_width != 0:
             return roundup_to_integer_multiple(in_width, 8)
-        else:
-            return 0
+        return 0
 
-    def get_outstream_width_padded(self, ind=0):
-        """Returns output stream width padded to a multiple of 8. This is required
-        by the AXI Stream spec."""
+    def get_outstream_width_padded(self, ind: int = 0) -> int:
+        """Return output stream width padded to a multiple of 8.
+
+        This is required by the AXI Stream spec.
+
+        Args:
+            ind: Output index (default: 0).
+
+        """
         out_width = self.get_outstream_width(ind=ind)
         return roundup_to_integer_multiple(out_width, 8)
 
-    def generate_hdl_memstream(self, fpgapart, pumped_memory=0):
-        """Helper function to generate verilog code for memstream component.
-        Currently utilized by MVAU, VVAU and HLS Thresholding layer."""
-        ops = ["MVAU_hls", "MVAU_rtl", "VVAU_hls", "VVAU_rtl", "Thresholding_hls"]
-        if self.onnx_node.op_type in ops or self.onnx_node.op_type.startswith("Elementwise"):
-            template_path = os.path.join(
-                os.environ["FINN_RTLLIB"] + "/memstream/hdl/memstream_wrapper_template.v"
-            )
-            mname = self.onnx_node.name
-            if self.onnx_node.op_type.startswith("Thresholding"):
-                depth = self.calc_tmem()
-            else:
-                depth = self.calc_wmem()
-            padded_width = self.get_instream_width_padded(1)
-            code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
+    def calc_tmem(self) -> int:
+        """Calculate and returns the TMEM."""
+        raise NotImplementedError()
 
-            ram_style = self.get_nodeattr("ram_style")
-            init_file = code_gen_dir + "/memblock.dat"
+    def calc_wmem(self) -> int:
+        """Calculate and returns the WMEM."""
+        raise NotImplementedError()
+
+    def generate_hdl_memstream(
+        self,
+        fpgapart: str,
+        pumped_memory: int = 0,
+        name: str | None = None,
+        depth: int | None = None,
+        width: int | None = None,
+        init_file: str | None = None,
+        ram_style: str | None = None,
+    ) -> None:
+        """Helper function to generate verilog code for memstream component.
+        Currently utilized by MVAU, VVAU, HLS Thresholding and RTL Requant layer.
+
+        By default a single memstream wrapper named after the node is emitted,
+        with depth/width/init_file/ram_style derived from the node. Callers that
+        need more than one memstreamer (e.g. RTL Requant streams scale and bias
+        separately) can pass explicit ``name``, ``depth``, ``width``,
+        ``init_file`` and ``ram_style`` to emit a named streamer without relying
+        on the op-specific defaults."""
+        ops = ["MVAU_hls", "MVAU_rtl", "VVAU_hls", "VVAU_rtl", "Thresholding_hls", "Requant_rtl"]
+        if self.onnx_node.op_type in ops or self.onnx_node.op_type.startswith("Elementwise"):
+            template_path = (
+                Path(get_settings().finn_rtllib)
+                / "memstream"
+                / "hdl"
+                / "memstream_wrapper_template.v"
+            )
+            mname = name if name is not None else self.onnx_node.name
+            sets = 1
+            mlo_max_iter = self.get_nodeattr("mlo_max_iter")
+            bodies = self.get_nodeattr("bodies")
+            if mlo_max_iter:
+                sets = mlo_max_iter
+            elif bodies:
+                sets = bodies
+            code_gen_dir = cast("str", self.get_nodeattr("code_gen_dir_ipgen"))
+            if depth is None:
+                if self.onnx_node.op_type.startswith("Thresholding"):
+                    depth = self.calc_tmem()
+                elif self.onnx_node.op_type.startswith("MVAU"):
+                    depth = self.calc_wmem() * cast("int", self.get_nodeattr("TH"))
+                else:
+                    depth = self.calc_wmem()
+            if width is None:
+                width = self.get_instream_width_padded(1)
+            if ram_style is None:
+                ram_style = cast("str", self.get_nodeattr("ram_style"))
+            if init_file is None:
+                init_file = code_gen_dir + "/memblock.dat"
             if ram_style == "ultra" and not is_versal(fpgapart):
                 init_file = ""
             code_gen_dict = {
                 "$MODULE_NAME$": [mname],
+                "$SETS$": [str(sets)],
                 "$DEPTH$": [str(depth)],
-                "$WIDTH$": [str(padded_width)],
+                "$WIDTH$": [str(width)],
                 "$INIT_FILE$": [init_file],
                 "$RAM_STYLE$": [ram_style],
                 "$PUMPED_MEMORY$": [str(pumped_memory)],
             }
             # apply code generation to template
-            with open(template_path, "r") as f:
+            with template_path.open() as f:
                 template_wrapper = f.read()
             for key in code_gen_dict:
                 # transform list into long string separated by '\n'
                 code_gen_line = "\n".join(code_gen_dict[key])
                 template_wrapper = template_wrapper.replace(key, code_gen_line)
-            with open(
-                os.path.join(code_gen_dir, mname + "_memstream_wrapper.v"),
-                "w",
-            ) as f:
+            with (Path(code_gen_dir) / (mname + "_memstream_wrapper.v")).open("w") as f:
                 f.write(template_wrapper)
         else:
             pass
 
-    def generate_hdl_dynload(self):
-        template_path = os.environ["FINN_RTLLIB"] + "/dynload/hdl/dynamic_load_wrapper_template.v"
+    def generate_hdl_fetch_weights(self) -> None:
+        """Generate verilog code for fetch_weights component.
+        Currently utilized by MVAU and Elementwise layers."""
+        ops = ["MVAU_hls", "MVAU_rtl"]
+        if self.onnx_node.op_type in ops or self.onnx_node.op_type.startswith("Elementwise"):
+            template_path = (
+                Path(get_settings().finn_rtllib) / "fetch_weights" / "fetch_weights_wrapper.v"
+            )
+            mname = self.onnx_node.name
+            wdt = self.get_input_datatype(1)
+            en_mlo = "EN_MLO" if self.get_nodeattr("mlo_max_iter") else "NO_MLO"
+            if self.onnx_node.op_type in ops:
+                mw = cast("int", self.get_nodeattr("MW"))
+                mh = cast("int", self.get_nodeattr("MH"))
+                pe = cast("int", self.get_nodeattr("PE"))
+                simd = cast("int", self.get_nodeattr("SIMD"))
+                theight = cast("int", self.get_nodeattr("TH"))
+                n_reps = np.prod(cast("list[int]", self.get_nodeattr("numInputVectors"))) // theight
+            else:
+                # Eltwise layers only have one parallelism parameter
+                mw = 1
+                mh = cast("list[int]", self.get_nodeattr("rhs_shape"))[-1]
+                pe = cast("int", self.get_nodeattr("PE"))
+                simd = 1
+                # TODO use broadcast rhs shape here
+                n_reps = np.prod(cast("list[int]", self.get_nodeattr("rhs_shape"))[:-1])
+                theight = 1
+            # upper bound on how many layers can be supported, set to 64 for now
+            n_max_layers = 64
+            code_gen_dir = cast("str", self.get_nodeattr("code_gen_dir_ipgen"))
+            code_gen_dict = {
+                "$MODULE_NAME_AXI_WRAPPER$": [mname + "_fetch_weights_wrapper"],
+                "$MW$": [str(mw)],
+                "$MH$": [str(mh)],
+                "$PE$": [str(pe)],
+                "$SIMD$": [str(simd)],
+                "$N_REPS$": [str(n_reps)],
+                "$WEIGHT_WIDTH$": [str(wdt.bitwidth())],
+                "$N_LAYERS$": [str(n_max_layers)],
+                "$TH$": [str(theight)],
+                "$EN_MLO$": [en_mlo],
+                "$ADDRESS_OFFSET$": [str(self.get_nodeattr("address_offset"))],
+            }
+            # apply code generation to template
+            with template_path.open("r") as f:
+                template_wrapper = f.read()
+            for key, value in code_gen_dict.items():
+                # transform list into long string separated by '\n'
+                code_gen_line = "\n".join(value)
+                template_wrapper = template_wrapper.replace(key, code_gen_line)
+            # DDR exposes a runtime base_address port; HBM leaves the macro undefined
+            # so the port is dropped and the streamer reads from address 0.
+            if get_by_name(self.onnx_node.attribute, "address_offset") is not None:
+                template_wrapper = "`define HAS_BASE_ADDRESS\n" + template_wrapper
+            with (Path(code_gen_dir) / (mname + "_fetch_weights_wrapper.v")).open("w") as f:
+                f.write(template_wrapper)
+        else:
+            pass
+
+    def generate_hdl_dynload(self) -> None:
+        """Generate HDL for dynamic load wrapper."""
+        template_path = (
+            Path(get_settings().finn_rtllib) / "dynload" / "hdl" / "dynamic_load_wrapper_template.v"
+        )
         mname = self.onnx_node.name
-        pe = self.get_nodeattr("PE")
+        pe = cast("int", self.get_nodeattr("PE"))
         simd = self.get_nodeattr("SIMD")
         mh = self.get_nodeattr("MH")
         mw = self.get_nodeattr("MW")
-        code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
+        code_gen_dir = cast("str", self.get_nodeattr("code_gen_dir_ipgen"))
 
+        num_vectors = self.get_nodeattr("numInputVectors")
+        n_reps = (
+            str(num_vectors[-1])  # type: ignore[index]
+            if isinstance(num_vectors, (list, np.ndarray))
+            else str(num_vectors)
+        )
         code_gen_dict = {
             "$MODULE_NAME$": [mname],
             "$PE$": [str(pe)],
@@ -356,115 +577,34 @@ class HWCustomOp(CustomOp):
             "$MH$": [str(mh)],
             "$MW$": [str(mw)],
             "$WEIGHT_WIDTH$": [str(self.get_input_datatype(1).bitwidth())],
-            "$N_REPS$": [str(self.get_nodeattr("numInputVectors")[-1])],
+            "$N_REPS$": [n_reps],
         }
         # apply code generation to template
-        with open(template_path, "r") as f:
+        with template_path.open() as f:
             template_wrapper = f.read()
         for key in code_gen_dict:
             # transform list into long string separated by '\n'
             code_gen_line = "\n".join(code_gen_dict[key])
             template_wrapper = template_wrapper.replace(key, code_gen_line)
-        with open(
-            os.path.join(code_gen_dir, mname + "_dynamic_load_wrapper.v"),
-            "w",
-        ) as f:
+        output_path = Path(code_gen_dir) / f"{mname}_dynamic_load_wrapper.v"
+        with output_path.open("w") as f:
             f.write(template_wrapper)
 
-    def derive_characteristic_fxns(self, period, override_rtlsim_dict=None):
-        """Return the unconstrained characteristic functions for this node."""
-        # ensure rtlsim is ready
-        assert self.get_nodeattr("rtlsim_so") != "", "rtlsim not ready for " + self.onnx_node.name
-        if self.get_nodeattr("io_chrc_period") > 0:
-            log.warning(f"Skipping node {self.onnx_node.name}: already has FIFO characteristic")
-            return
-        exp_cycles = self.get_exp_cycles()
-        n_inps = np.prod(self.get_folded_input_shape()[:-1])
-        n_outs = np.prod(self.get_folded_output_shape()[:-1])
-        if exp_cycles == 0:
-            # try to come up with an optimistic estimate
-            exp_cycles = min(n_inps, n_outs)
-        assert (
-            exp_cycles <= period
-        ), "Period %d too short to characterize %s : expects min %d cycles" % (
-            period,
-            self.onnx_node.name,
-            exp_cycles,
-        )
-        sim = self.get_rtlsim()
-        if override_rtlsim_dict is not None:
-            io_dict = override_rtlsim_dict
-        else:
-            io_dict = {
-                "inputs": {
-                    "in0": [i for i in range(n_inps)],
-                },
-                "outputs": {"out0": []},
-            }
+    def adapt_for_loop_body(self, input_types: "list[LoopBodyInputType]") -> None:
+        """Called by LoopRolling transformation to allow operators to adapt their
+        attributes when being placed inside a loop body.
 
-        # extra dicts to keep track of cycle-by-cycle transaction behavior
-        # note that we restrict key names to filter out weight streams etc
-        txns_in = {key: [] for (key, value) in io_dict["inputs"].items() if "in" in key}
-        txns_out = {key: [] for (key, value) in io_dict["outputs"].items() if "out" in key}
-        # signal name, note no underscore at the end (new finnxsi behavior)
-        sname = "_V"
-        self.reset_rtlsim(sim)
-        # create stream tracers for all input and output streams
-        for k in txns_in.keys():
-            txns_in[k] = sim.trace_stream(k + sname)
-        for k in txns_out.keys():
-            txns_out[k] = sim.trace_stream(k + sname)
-        self.rtlsim_multi_io(sim, io_dict)
-        total_cycle_count = self.get_nodeattr("cycles_rtlsim")
-        assert (
-            total_cycle_count <= period
-        ), """Total cycle count from rtl simulation is higher than
-            specified period, please set the period higher than {}""".format(
-            total_cycle_count
-        )
-        self.set_nodeattr("io_chrc_period", period)
-        # call str() on stream tracers to get their outputs, and convert
-        # to list of ints
-        for k in txns_in.keys():
-            txns_in[k] = [int(c) for c in str(txns_in[k])]
-        for k in txns_out.keys():
-            txns_out[k] = [int(c) for c in str(txns_out[k])]
+        This base implementation does nothing. Operators that need to modify
+        their behavior when placed in loops should override this method.
 
-        def accumulate_char_fxn(chrc):
-            p = len(chrc)
-            ret = []
-            for t in range(2 * p):
-                if t == 0:
-                    ret.append(chrc[0])
-                else:
-                    ret.append(ret[-1] + chrc[t % p])
-            return np.asarray(ret, dtype=np.int32)
+        Args:
+            input_types: List of LoopBodyInputType values for each input,
+                         indicating whether inputs are ACTIVATION, CONSTANT,
+                         PARAMETER, etc.
 
-        all_txns_in = np.empty((len(txns_in.keys()), 2 * period), dtype=np.int32)
-        all_txns_out = np.empty((len(txns_out.keys()), 2 * period), dtype=np.int32)
-        all_pad_in = []
-        all_pad_out = []
-        for in_idx, in_strm_nm in enumerate(txns_in.keys()):
-            txn_in = txns_in[in_strm_nm]
-            pad_in = 0
-            if len(txn_in) < period:
-                pad_in = period - len(txn_in)
-                txn_in += [0 for x in range(pad_in)]
-            txn_in = accumulate_char_fxn(txn_in)
-            all_txns_in[in_idx, :] = txn_in
-            all_pad_in.append(pad_in)
-
-        for out_idx, out_strm_nm in enumerate(txns_out.keys()):
-            txn_out = txns_out[out_strm_nm]
-            pad_out = 0
-            if len(txn_out) < period:
-                pad_out = period - len(txn_out)
-                txn_out += [0 for x in range(pad_out)]
-            txn_out = accumulate_char_fxn(txn_out)
-            all_txns_out[out_idx, :] = txn_out
-            all_pad_out.append(pad_out)
-
-        self.set_nodeattr("io_chrc_in", all_txns_in)
-        self.set_nodeattr("io_chrc_out", all_txns_out)
-        self.set_nodeattr("io_chrc_pads_in", all_pad_in)
-        self.set_nodeattr("io_chrc_pads_out", all_pad_out)
+        Example:
+            If an operator has a parameter that becomes a streamed input
+            in a loop context (PARAMETER type), it might need to change
+            an attribute like `rhs_style` from "const" to "input".
+        """  # noqa: D401
+        # Default: no adaptation needed

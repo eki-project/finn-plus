@@ -38,10 +38,12 @@ from qonnx.transformation.infer_shapes import InferShapes
 from qonnx.util.basic import gen_finn_dt_tensor, qonnx_make_model
 
 import finn.core.onnx_exec as oxe
-import finn.transformation.fpgadataflow.convert_to_hw_layers as to_hw
 from finn.analysis.fpgadataflow.exp_cycles_per_layer import exp_cycles_per_layer
 from finn.transformation.fpgadataflow.compile_cppsim import CompileCppSim
+from finn.transformation.fpgadataflow.convert_to_hw.conv_inp_gen import InferConvInpGen
+from finn.transformation.fpgadataflow.convert_to_hw.pool import InferPool
 from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
+from finn.transformation.fpgadataflow.minimize_accumulator_width import MinimizeAccumulatorWidth
 from finn.transformation.fpgadataflow.prepare_cppsim import PrepareCppSim
 from finn.transformation.fpgadataflow.prepare_ip import PrepareIP
 from finn.transformation.fpgadataflow.prepare_rtlsim import PrepareRTLSim
@@ -143,7 +145,6 @@ def test_convert_to_hw_pool(idt, odt, pool_config, ifm_ch, pe, op_type, exec_mod
     if pad != 0 and idt.signed():
         pytest.skip("No support for pal_val != 0. Skipping")
 
-    np.random.seed(0)
     ofm_dim = int(((ifm_dim + 2 * pad - k) / stride) + 1)
 
     ishape = (1, ifm_ch, ifm_dim, ifm_dim)
@@ -175,9 +176,9 @@ def test_convert_to_hw_pool(idt, odt, pool_config, ifm_ch, pe, op_type, exec_mod
 
     y_expected = oxe.execute_onnx(model, input_dict)["outp"]
 
-    new_model = model.transform(to_hw.InferPool())
+    new_model = model.transform(InferPool())
     new_model = new_model.transform(GiveUniqueNodeNames())
-    new_model = new_model.transform(to_hw.InferConvInpGen())
+    new_model = new_model.transform(InferConvInpGen())
     # to test cppsim, set preferred_impl_style for swg to hls
     inst = getCustomOp(new_model.get_nodes_by_op_type("ConvolutionInputGenerator")[0])
     inst.set_nodeattr("preferred_impl_style", "hls")
@@ -196,6 +197,15 @@ def test_convert_to_hw_pool(idt, odt, pool_config, ifm_ch, pe, op_type, exec_mod
         elif n.op_type.startswith("Pool"):
             inst = getCustomOp(n)
             inst.set_nodeattr("PE", pe)
+
+    # MinimizeAccumulatorWidth - for QuantAvgPool this should reduce AccumBits
+    if op_type == "QuantAvgPool2d":
+        pool_node = [n for n in new_model.graph.node if n.op_type.startswith("Pool")][0]
+        pool_inst = getCustomOp(pool_node)
+        initial_accum = pool_inst.get_nodeattr("AccumBits")
+        new_model = new_model.transform(MinimizeAccumulatorWidth())
+        new_accum = pool_inst.get_nodeattr("AccumBits")
+        assert new_accum <= initial_accum
 
     if stride <= k:
         if pad == 0:
@@ -242,3 +252,33 @@ def test_convert_to_hw_pool(idt, odt, pool_config, ifm_ch, pe, op_type, exec_mod
         exp_cycles_dict = new_model.analysis(exp_cycles_per_layer)
         exp_cycles = exp_cycles_dict[node.name]
         assert np.isclose(exp_cycles, cycles_rtlsim, atol=10)
+
+
+@pytest.mark.fpgadataflow
+def test_pool_maxpool_infer_datatype_follows_input():
+    """MaxPool's InputDataType/OutputDataType should track the producer's actual
+    output datatype instead of staying stale (see issue #1694), since a stale
+    InputDataType makes the HLS backend generate an interface width that no
+    longer matches the AXI stream actually feeding it."""
+    idt = DataType["UINT8"]
+    model = make_single_maxpool_modelwrapper(
+        k=2, stride=2, pad=0, ifm_ch=4, ifm_dim=4, ofm_dim=2, idt=idt
+    )
+    model = model.transform(InferPool())
+    pool_node = model.get_nodes_by_op_type("Pool")[0]
+    inst = getCustomOp(pool_node)
+    assert inst.get_input_datatype() == idt
+    assert inst.get_output_datatype() == idt
+
+    # simulate the producer's output datatype narrowing after conversion, as
+    # e.g. MinimizeAccumulatorWidth would do on an upstream node
+    narrower_idt = DataType["UINT4"]
+    model.set_tensor_datatype(pool_node.input[0], narrower_idt)
+    inst.infer_node_datatype(model)
+
+    assert inst.get_input_datatype() == narrower_idt
+    assert inst.get_output_datatype() == narrower_idt
+    assert model.get_tensor_datatype(pool_node.output[0]) == narrower_idt
+    pe = inst.get_nodeattr("PE")
+    assert inst.get_instream_width() == narrower_idt.bitwidth() * pe
+    assert inst.get_outstream_width() == narrower_idt.bitwidth() * pe

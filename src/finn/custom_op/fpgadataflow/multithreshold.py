@@ -208,18 +208,29 @@ class MultiThreshold(HWCustomOp):
         # container type) and insert into the execution context
         context[node.output[0]] = out.astype(np.float32)
 
-    def minimize_accumulator_width(self, model: ModelWrapper):
-        """Minimize the accumulator bit width according to the weight values."""
+    def minimize_accumulator_width(
+            self, model: ModelWrapper, datatype_only=False
+    ):
+        """Minimize the accumulator bit width according to the weight values.
+
+        Parameters
+        ----------
+        datatype_only : bool
+            If True, skip value-based minimization.
+        """
 
         # Minimization is only implemented for integer types...
-        if not self.get_input_datatype(2).is_integer():
+        if not self.get_input_datatype(ind=2).is_integer():
+            return
+
+        if datatype_only:
             return
 
         # Get the parameter tensors from the model wrapper
         weights = model.get_initializer(self.onnx_node.input[2])
 
         # Number of thresholds
-        N =  self.get_nodeattr("N")
+        N = self.get_nodeattr("N")
 
         # Broadcasting of weights along the threshold axis must be made explicit
         if len(weights.shape) < 1 or weights.shape[-1] != N:
@@ -248,11 +259,22 @@ class MultiThreshold(HWCustomOp):
         self.set_nodeattr("output_type", dtype.name)
         model.set_tensor_datatype(self.onnx_node.output[0], dtype)
 
-    def minimize_weight_bit_width(self, model: ModelWrapper):
-        """Minimize the bit width based on the values of the thresholds"""
+    def minimize_weight_bit_width(
+            self, model: ModelWrapper, datatype_only=False
+    ):
+        """Minimize the bit width based on the values of the thresholds.
+
+        Parameters
+        ----------
+        datatype_only : bool
+            If True, skip value-based minimization.
+        """
 
         # Minimization is only implemented for integer types...
         if not self.get_input_datatype(ind=1).is_integer():
+            return
+
+        if datatype_only:
             return
 
         # Get the parameter tensors from the model wrapper

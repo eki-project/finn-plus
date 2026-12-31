@@ -30,7 +30,7 @@ import pytest
 
 import numpy as np
 from onnx import TensorProto, helper
-from qonnx.core.datatype import DataType
+from qonnx.core.datatype import BaseDataType, DataType
 from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.custom_op.registry import getCustomOp
 from qonnx.transformation.general import GiveUniqueNodeNames
@@ -39,10 +39,12 @@ from qonnx.util.basic import qonnx_make_model
 from finn.analysis.fpgadataflow.exp_cycles_per_layer import exp_cycles_per_layer
 from finn.transformation.fpgadataflow.create_dataflow_partition import CreateDataflowPartition
 from finn.transformation.fpgadataflow.set_folding import SetFolding
-from finn.util.test import load_test_checkpoint_or_skip
+from tests.testing_util.test import load_test_checkpoint_or_skip
 
 
-def make_multi_fclayer_model(ch, wdt, adt, tdt, nnodes):
+def make_multi_fclayer_model(
+    ch: int, wdt: BaseDataType, adt: BaseDataType, tdt: BaseDataType, nnodes: int
+) -> ModelWrapper:
     W = np.random.randint(wdt.min(), wdt.max() + 1, size=(ch, ch))
     W = W.astype(np.float32)
 
@@ -107,7 +109,7 @@ def make_multi_fclayer_model(ch, wdt, adt, tdt, nnodes):
 # desired frames per second
 @pytest.mark.parametrize("target_fps", [30, 10**5, 10**7])
 # target chip or board
-@pytest.mark.parametrize("platform", ["Pynq-Z1", "Ultra96", "U200"])
+@pytest.mark.parametrize("platform", ["AUP-ZU3_8GB", "Ultra96", "U200"])
 @pytest.mark.fpgadataflow
 def test_set_folding(target_fps, platform):
     model = make_multi_fclayer_model(128, DataType["INT4"], DataType["INT2"], DataType["INT16"], 5)
@@ -127,7 +129,7 @@ def test_set_folding(target_fps, platform):
     achieved_cycles_per_frame = max(exp_cycles_dict.values())
 
     min_cycles = dict()
-    min_cycles["Pynq-Z1"] = 128
+    min_cycles["AUP-ZU3_8GB"] = 64
     min_cycles["Ultra96"] = 64
     min_cycles["U200"] = 1
 

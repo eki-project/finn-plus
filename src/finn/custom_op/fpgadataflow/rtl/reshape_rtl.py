@@ -2,22 +2,23 @@
 
 # Handling paths
 import os
+
 # Copying files and directories
 import shutil
+
+# The generic HW custom operator version of the operator as a base class
+from finn.custom_op.fpgadataflow.reshape import Reshape
 
 # Utility for registering RTLBackend HWCustomOp implementations into the module
 # scope
 from finn.custom_op.fpgadataflow.rtl import register_custom_op
 
-# Logging and error handling in FINN
-from finn.util.exception import FINNInternalError
-from finn.util.logging import log
-
 # Base class for specializing HW operators as implemented via RTL
 from finn.custom_op.fpgadataflow.rtlbackend import RTLBackend
 
-# The generic HW custom operator version of the operator as a base class
-from finn.custom_op.fpgadataflow.reshape import Reshape
+# Logging and error handling in FINN
+from finn.util.exception import FINNInternalError
+from finn.util.settings import get_settings
 
 
 @register_custom_op
@@ -43,11 +44,10 @@ class Reshape_rtl(Reshape, RTLBackend):
 
     def generate_hdl(self, model, fpgapart, clk):
         """Generate HLD code by filling in the verilog template."""
-
         # Path to RTL sources implementing the AXI pass-through operator
         # Note: Implements AXI pass-through via the data width converter, which,
         # for identical input and output width, reduces to a no-op.
-        rtlsrc = os.path.join(os.environ["FINN_RTLLIB"], "dwc", "hdl")
+        rtlsrc = os.path.join(get_settings().finn_rtllib, "dwc", "hdl")
         # Path to the verilog template of the top-level module
         template = os.path.join(rtlsrc, "dwc_template.v")
 
@@ -58,7 +58,7 @@ class Reshape_rtl(Reshape, RTLBackend):
             # Bitwidth of the input and output stream (same as this is
             # passthrough)
             "IBITS": self.get_instream_width(),
-            "OBITS": self.get_outstream_width()
+            "OBITS": self.get_outstream_width(),
         }
 
         # Save top module name so we can refer to it after this node has been
@@ -69,7 +69,7 @@ class Reshape_rtl(Reshape, RTLBackend):
         code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
 
         # Load the code template and fill in the parameter values from the dict
-        with open(template, "r") as f:
+        with open(template) as f:
             template = f.read()
             for placeholder, value in code_gen_dict.items():
                 template = template.replace(f"${placeholder}$", str(value))
@@ -80,7 +80,7 @@ class Reshape_rtl(Reshape, RTLBackend):
         # Copy implementation files from the library into the instance code
         # generation dictionary
         # shutil.copy(os.path.join(rtlsrc, "passthru_axi.sv"), code_gen_dir)
-        shutil.copy(os.path.join(rtlsrc, "dwc.sv"), code_gen_dir)
+        shutil.copy(os.path.join(rtlsrc, "vpc.sv"), code_gen_dir)
         shutil.copy(os.path.join(rtlsrc, "dwc_axi.sv"), code_gen_dir)
 
         # Set ipgen_path and ip_path so that HLS-Synth transformation and
@@ -102,8 +102,7 @@ class Reshape_rtl(Reshape, RTLBackend):
              attributes are invalid.
 
         """
-        code_gen_dir = self.get_nodeattr(
-            "code_gen_dir_ipgen") if abspath else ""
+        code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen") if abspath else ""
 
         top_name = self.get_nodeattr("gen_top_module")
         if type(code_gen_dir) is not str:
@@ -119,9 +118,9 @@ class Reshape_rtl(Reshape, RTLBackend):
 
         return [
             # os.path.join(code_gen_dir, "passthru_axi.sv"),
-            os.path.join(code_gen_dir, "dwc.sv"),
+            os.path.join(code_gen_dir, "vpc.sv"),
             os.path.join(code_gen_dir, "dwc_axi.sv"),
-            os.path.join(code_gen_dir, f"{top_name}.v")
+            os.path.join(code_gen_dir, f"{top_name}.v"),
         ]
 
     def code_generation_ipi(self):

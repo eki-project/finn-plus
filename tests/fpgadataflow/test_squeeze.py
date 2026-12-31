@@ -35,7 +35,6 @@ from qonnx.custom_op.registry import getCustomOp
 
 # Cleanup transformations required after QONNX model import
 from qonnx.transformation.general import (
-    ApplyConfig,
     GiveReadableTensorNames,
     GiveUniqueNodeNames,
     GiveUniqueParameterTensors,
@@ -59,7 +58,7 @@ from finn.transformation.fpgadataflow.compile_cppsim import CompileCppSim
 # Mapping to hardware operators of the operations relevant for the
 # integration test
 # Note: The integration test serves as the test-case for InferSqueeze
-from finn.transformation.fpgadataflow.convert_to_hw_layers import InferSqueeze
+from finn.transformation.fpgadataflow.convert_to_hw.squeeze import InferSqueeze
 
 # Synthesizes HLS code generated from an operator to IP block
 from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
@@ -70,6 +69,7 @@ from finn.transformation.fpgadataflow.prepare_ip import PrepareIP
 from finn.transformation.fpgadataflow.prepare_rtlsim import PrepareRTLSim
 from finn.transformation.fpgadataflow.set_exec_mode import SetExecMode
 from finn.transformation.fpgadataflow.specialize_layers import SpecializeLayers
+from finn.transformation.general import ApplyConfig
 
 # Converts between QONNX and FINN dialect of ONNX representation
 from finn.transformation.qonnx.convert_qonnx_to_finn import ConvertQONNXtoFINN

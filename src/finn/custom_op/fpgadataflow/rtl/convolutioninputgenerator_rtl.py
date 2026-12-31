@@ -26,17 +26,25 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""RTL implementation of ConvolutionInputGenerator (Sliding Window Generator).
+
+This module provides an RTL-based implementation of the ConvolutionInputGenerator,
+generating sliding windows for convolution operations on FPGA. Supports non-square,
+1D, strided, dilated, and depthwise convolutions with configurable buffer implementations.
+"""
+
 import math
 import numpy as np
 import os
-import shutil
 from qonnx.custom_op.general import im2col
 from qonnx.custom_op.general.im2col import compute_conv_output_dim
 from qonnx.custom_op.registry import getCustomOp
 from qonnx.util.basic import roundup_to_integer_multiple
+from typing import Literal
 
 from finn.custom_op.fpgadataflow.convolutioninputgenerator import ConvolutionInputGenerator
 from finn.custom_op.fpgadataflow.rtlbackend import RTLBackend
+from finn.util.settings import get_settings
 
 # RTL Convolution Input Generator / Sliding Window Generator (SWG)
 # Matches and extends the functionality of all ConvolutionInputGenerator_* functions
@@ -54,12 +62,29 @@ from finn.custom_op.fpgadataflow.rtlbackend import RTLBackend
 class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
     """Class that corresponds to finn-rtllib swg module.
     Generates an RTL ConvolutionInputGenerator implementation
-    based on (System-)Verilog templates, defined in finn-rtllib/swg."""
+    based on (System-)Verilog templates, defined in finn-rtllib/swg.
+    """
 
     def __init__(self, onnx_node, **kwargs):
+        """Initialize the RTL ConvolutionInputGenerator.
+
+        Parameters
+        ----------
+        onnx_node : NodeProto
+            ONNX node to wrap
+        **kwargs : dict
+            Additional arguments passed to parent class
+        """
         super().__init__(onnx_node, **kwargs)
 
     def get_nodeattr_types(self):
+        """Get dictionary of attribute names and their types for this node.
+
+        Returns
+        -------
+        dict
+            Dictionary mapping attribute names to type specifications
+        """
         my_attrs = {
             # additional parallelization parameter - not yet implemented
             "M": ("i", False, 1),
@@ -75,11 +100,19 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         return num_input_elems
 
     def use_parallel_window_output(self):
+        """Check if parallel window output mode is enabled.
+
+        Returns
+        -------
+        bool
+            True if parallel window output is enabled, False otherwise
+        """
         return self.get_nodeattr("parallel_window")
 
     def get_buffer_depth(self):
-        """Returns total depth of the internal buffer, depending on
-        implementation style."""
+        """Return total depth of the internal buffer, depending on
+        implementation style.
+        """
         ifm_ch = self.get_nodeattr("IFMChannels")
         k = self.get_nodeattr("ConvKernelDim")
         ifm_dim = self.get_nodeattr("IFMDim")
@@ -120,6 +153,13 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         return buffer_depth
 
     def get_exp_cycles(self):
+        """Get expected number of clock cycles for one inference.
+
+        Returns
+        -------
+        int
+            Number of clock cycles required for processing
+        """
         impl_style = self.select_impl_style()
 
         if impl_style == "parallel":
@@ -152,12 +192,20 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
                 ) = self.get_1d_conv_attrs_normalized()
 
                 if depthwise:
-                    exp_cycles = (
-                        +ofm_dim_w * k_w * channel_factor
-                        + channel_factor * (k_w - 1) * (stride_w - 1)
-                        - (k_w - 1)
-                        + 2
+                    # Depthwise windows are emitted channel-fold-major, i.e. the buffered
+                    # window is replayed once per channel fold. Frames therefore cannot
+                    # overlap in the buffer: the last window's remaining
+                    # (channel_factor - 1) replays run after its last input row arrived
+                    # and the next frame is only read once they are done. The output
+                    # side bounds the throughput when windows overlap (k_w > stride_w),
+                    # the input side (plus the per-window refill stall of non-overlapping
+                    # windows) when they do not. Calibrated against XSI for k_w == ifm_w
+                    # (global pooling), k_w > stride_w and k_w == stride_w within 1%.
+                    cycles_out = ofm_dim_w * k_w * channel_factor + (channel_factor - 1) * k_w
+                    cycles_in = ifm_dim_w * channel_factor + channel_factor * (k_w - 1) * (
+                        stride_w - 1
                     )
+                    exp_cycles = max(cycles_out, cycles_in) + 2
                 else:
                     exp_cycles = ofm_dim_w * k_w * channel_factor + 2
             else:
@@ -176,7 +224,14 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
 
         return int(exp_cycles)
 
-    def bram_estimation(self):
+    def bram_estimation(self, fpgapart):
+        """Estimate Block RAM (BRAM) resource usage.
+
+        Returns
+        -------
+        int
+            Estimated number of BRAMs needed
+        """
         simd = self.get_nodeattr("SIMD")
         ram_style = self.get_nodeattr("ram_style")
         impl_style = self.select_impl_style()
@@ -233,10 +288,16 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
                 cascade_savings = ram_cascade_width - remainder_cascade_width
 
             return int((ram_cascade_depth * ram_cascade_width - cascade_savings) * buffer_count)
-        else:
-            return 0
+        return 0
 
-    def lut_estimation(self):
+    def lut_estimation(self, fpgapart):
+        """Estimate LUT resource usage.
+
+        Returns
+        -------
+        int
+            Estimated number of LUTs needed
+        """
         simd = self.get_nodeattr("SIMD")
         ram_style = self.get_nodeattr("ram_style")
         buffer_width = simd * self.get_input_datatype().bitwidth()
@@ -247,7 +308,14 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             ram_luts = 0
         return 300 + ram_luts
 
-    def uram_estimation(self):
+    def uram_estimation(self, fpgapart):
+        """Estimate UltraRAM (URAM) resource usage.
+
+        Returns
+        -------
+        int
+            Estimated number of URAMs needed
+        """
         simd = self.get_nodeattr("SIMD")
         ram_style = self.get_nodeattr("ram_style")
         impl_style = self.select_impl_style()
@@ -272,10 +340,53 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             ram_cascade_depth = math.ceil(buffer_depth / ram_depth)
             ram_cascade_width = math.ceil(buffer_width / ram_width)
             return int(ram_cascade_depth * ram_cascade_width * buffer_count)
-        else:
-            return 0
+        return 0
+
+    def uram_efficiency_estimation(self, fpgapart):
+        """Estimate URAM storage efficiency (used bits / allocated URAM capacity)."""
+        # TODO: Versal URAM supports flexible bit widths (9/18/36/72) unlike
+        # UltraScale+ which only supports 72-bit. This could improve efficiency
+        # for narrow data types on Versal devices.
+        simd = self.get_nodeattr("SIMD")
+        ram_style = self.get_nodeattr("ram_style")
+        impl_style = self.select_impl_style()
+        [k_h, k_w] = self.get_nodeattr("ConvKernelDim")
+        [ifm_dim_h, ifm_dim_w] = self.get_nodeattr("IFMDim")
+        [dilation_h, dilation_w] = self.get_nodeattr("Dilation")
+
+        if ram_style != "ultra":
+            return 1
+
+        buffer_width = simd * self.get_input_datatype().bitwidth()
+        if impl_style == "default":
+            buffer_depth = self.get_buffer_depth()
+            buffer_count = 1
+        elif impl_style == "parallel":
+            if ifm_dim_h == 1 or ifm_dim_w == 1:
+                return 1  # 1D case (no line buffers needed)
+            kernel_width = (k_w - 1) * dilation_w + 1
+            buffer_depth = (ifm_dim_w - kernel_width) + ifm_dim_w * (dilation_h - 1)
+            buffer_count = k_h - 1
+
+        uram_est = self.uram_estimation(fpgapart)
+        if uram_est == 0:
+            return 1
+        used_bits = buffer_width * buffer_depth * buffer_count
+        uram_est_capacity = uram_est * 72 * 4096
+        return used_bits / uram_est_capacity
 
     def execute_node(self, context, graph):
+        """Execute this ConvolutionInputGenerator node.
+
+        Performs sliding window generation for convolution operations.
+
+        Parameters
+        ----------
+        context : dict
+            Dictionary mapping tensor names to numpy arrays
+        graph : GraphProto
+            ONNX graph containing this node
+        """
         mode = self.get_nodeattr("exec_mode")
 
         if mode == "cppsim":
@@ -299,13 +410,14 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             RTLBackend.execute_node(self, context, graph)
 
     def prepare_codegen_default(self):
-        """Fills code generation dict for the default implementation style by computing
-        the incremental addressing scheme for the circular buffer."""
+        """Fill code generation dict for the default implementation style by computing
+        the incremental addressing scheme for the circular buffer.
+        """
         if self.get_nodeattr("dynamic_mode"):
             template_select = "swg/swg_template_default_dynamic.sv"
         else:
             template_select = "swg/swg_template_default.sv"
-        template_path = os.path.join(os.environ["FINN_RTLLIB"], template_select)
+        template_path = os.path.join(get_settings().finn_rtllib, template_select)
         code_gen_dict = {}
 
         ifm_ch = self.get_nodeattr("IFMChannels")
@@ -480,11 +592,12 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         return template_path, code_gen_dict
 
     def prepare_codegen_parallel(self):
-        """Fills code generation dict for the parallel implementation style by computing
+        """Fill code generation dict for the parallel implementation style by computing
         the loop controller configuration and partitioning the fixed buffer into
         shift-registers (for parallel read access) and line buffers (for efficient
-        LUTRAM/BRAM/URAM implementation)."""
-        template_path = os.path.join(os.environ["FINN_RTLLIB"], "swg/swg_template_parallel.sv")
+        LUTRAM/BRAM/URAM implementation).
+        """
+        template_path = os.path.join(get_settings().finn_rtllib, "swg/swg_template_parallel.sv")
         code_gen_dict = {}
 
         ifm_ch = self.get_nodeattr("IFMChannels")
@@ -692,18 +805,14 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         code_gen_dict["$GENERATE_OUTPUT_MAPPING$"] = []
         out_idx = mmv_out - 1
         for fifo_id, reg_fifo in enumerate(reg_fifos):
-            for fifo_idx, access_idx in enumerate(reg_fifo):
+            for _fifo_idx, access_idx in enumerate(reg_fifo):
                 if access_idx != -1:
                     code_gen_dict["$GENERATE_OUTPUT_MAPPING$"].append(
-                        """assign data_out[OUT_ELEM_WIDTH*{out_idx}+:OUT_ELEM_WIDTH]
-                        = reg_fifo_{fifo_id}[{access_idx}*{mmv}*OUT_ELEM_WIDTH+
-                        OUT_ELEM_WIDTH*{mmv_idx}+:OUT_ELEM_WIDTH];""".format(
-                            out_idx=out_idx,
-                            fifo_id=fifo_id,
-                            access_idx=len(reg_fifo) - 1 - int((max(reg_fifo) - access_idx) / M),
-                            mmv_idx=(max(reg_fifo) - access_idx) % M,
-                            mmv=M,
-                        )
+                        f"""assign data_out[OUT_ELEM_WIDTH*{out_idx}+:OUT_ELEM_WIDTH]
+                        = reg_fifo_{fifo_id}[
+                        {len(reg_fifo) - 1 - int((max(reg_fifo) - access_idx) / M)}
+                        *{M}*OUT_ELEM_WIDTH+
+                        OUT_ELEM_WIDTH*{(max(reg_fifo) - access_idx) % M}+:OUT_ELEM_WIDTH];"""
                     )
                     # reversal: out_idx=0 -> oldest buffer element -> highest access_idx
                     out_idx = out_idx - 1
@@ -714,32 +823,26 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             if i == 0:
                 # first FIFO containing newest elements -> input comes from input reg
                 code_gen_dict["$GENERATE_BUFFER_CONNECTION$"].append(
-                    """assign reg_fifo_{fifo_id}_in = data_in;""".format(
-                        fifo_id=i,
-                    )
+                    f"""assign reg_fifo_{i}_in = data_in;"""
                 )
             else:
                 # other REG FIFOs -> input comes from connected BRAM FIFO (line buffer)
                 input_fifo_id = i - 1
                 code_gen_dict["$GENERATE_BUFFER_CONNECTION$"].append(
-                    """assign reg_fifo_{fifo_id}_in = bram_fifo_{input_fifo_id}_out;
-                    """.format(
-                        fifo_id=i, input_fifo_id=input_fifo_id
-                    )
+                    f"""assign reg_fifo_{i}_in = bram_fifo_{input_fifo_id}_out;
+                    """
                 )
         for i in range(len(bram_fifos_depth)):
             input_fifo_id = i
             code_gen_dict["$GENERATE_BUFFER_CONNECTION$"].append(
-                """assign bram_fifo_{fifo_id}_in = reg_fifo_{input_fifo_id}_out;
-                """.format(
-                    fifo_id=i, input_fifo_id=input_fifo_id
-                )
+                f"""assign bram_fifo_{i}_in = reg_fifo_{input_fifo_id}_out;
+                """
             )
 
         return template_path, code_gen_dict
 
-    def select_impl_style(self):
-        """Selects implementation style based on folding configuration."""
+    def select_impl_style(self) -> Literal["parallel", "default"]:
+        """Select implementation style based on folding configuration."""
         simd = self.get_nodeattr("SIMD")
         M = self.get_nodeattr("M")
         depthwise = self.get_nodeattr("depthwise")
@@ -787,8 +890,9 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         return impl_style
 
     def generate_hdl(self, model, fpgapart, clk):
-        """Generates HDL code and wrapper for the IP, depending on required
-        implementation style."""
+        """Generate HDL code and wrapper for the IP, depending on required
+        implementation style.
+        """
         impl_style = self.select_impl_style()
 
         # prepare code generation by filling out dictionaries
@@ -814,19 +918,19 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             str(roundup_to_integer_multiple(self.get_outstream_width(), 8))
         ]
         ram_style = self.get_nodeattr("ram_style")
-        code_gen_dict["$RAM_STYLE$"] = ['"{}"'.format(ram_style)]
+        code_gen_dict["$RAM_STYLE$"] = [f'"{ram_style}"']
 
         # apply code generation to templates
         code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-        with open(template_path, "r") as f:
+        with open(template_path) as f:
             template = f.read()
         if self.get_nodeattr("dynamic_mode"):
             template_select = "swg/swg_template_wrapper_dynamic.v"
         else:
             template_select = "swg/swg_template_wrapper.v"
-        with open(os.path.join(os.environ["FINN_RTLLIB"], template_select), "r") as f:
+        with open(os.path.join(get_settings().finn_rtllib, template_select)) as f:
             template_wrapper = f.read()
-        with open(os.path.join(os.environ["FINN_RTLLIB"], "swg/swg_template_axilite.v"), "r") as f:
+        with open(os.path.join(get_settings().finn_rtllib, "swg/swg_template_axilite.v")) as f:
             template_axilite = f.read()
         for key in code_gen_dict:
             # transform list into long string separated by '\n'
@@ -853,19 +957,27 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
             ) as f:
                 f.write(template_axilite)
 
-        # Copy static source file for common core components
-        shutil.copy2(os.path.join(os.environ["FINN_RTLLIB"], "swg/swg_common.sv"), code_gen_dir)
-        shutil.copy2(os.path.join(os.environ["FINN_RTLLIB"], "swg/swg_pkg.sv"), code_gen_dir)
-
         # set ipgen_path and ip_path so that HLS-Synth transformation
         # and stich_ip transformation do not complain
         self.set_nodeattr("ipgen_path", code_gen_dir)
         self.set_nodeattr("ip_path", code_gen_dir)
 
     def get_rtl_file_list(self, abspath=False):
+        """Get list of RTL files required for this node.
+
+        Parameters
+        ----------
+        abspath : bool
+            If True, return absolute file paths; otherwise return relative paths
+
+        Returns
+        -------
+        list of str
+            List of RTL file paths
+        """
         if abspath:
             code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen") + "/"
-            rtllib_dir = os.path.join(os.environ["FINN_RTLLIB"], "swg/")
+            rtllib_dir = os.path.join(get_settings().finn_rtllib, "swg/")
         else:
             code_gen_dir = ""
             rtllib_dir = ""
@@ -882,27 +994,13 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
 
     def code_generation_ipi(self):
         """Constructs and returns the TCL for node instantiation in Vivado IPI."""
-        code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-
-        sourcefiles = [
-            "swg_pkg.sv",
-            self.get_nodeattr("gen_top_module") + "_wrapper.v",
-            self.get_nodeattr("gen_top_module") + "_impl.sv",
-            "swg_common.sv",
-        ]
-
-        if self.get_nodeattr("dynamic_mode"):
-            sourcefiles += [self.get_nodeattr("gen_top_module") + "_axilite.v"]
-
-        sourcefiles = [os.path.join(code_gen_dir, f) for f in sourcefiles]
-
         cmd = []
-        for f in sourcefiles:
-            cmd += ["add_files -norecurse %s" % (f)]
-        cmd += [
+        for f in self.get_rtl_file_list(abspath=True):
+            cmd.append("add_files -norecurse %s" % f)
+        cmd.append(
             "create_bd_cell -type module -reference %s %s"
             % (self.get_nodeattr("gen_top_module"), self.onnx_node.name)
-        ]
+        )
         return cmd
 
     def get_verilog_top_module_intf_names(self):
@@ -914,7 +1012,8 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
         'axis' tuples correspond to the list of node inputs in order,
         each tuple is (interface_name, interface_width_bits).
         axilite always assumed to be 32 bits and is not tuple (name only).
-        Each block must have at most one aximm and one axilite."""
+        Each block must have at most one aximm and one axilite.
+        """
         intf_names = super().get_verilog_top_module_intf_names()
         if self.get_nodeattr("dynamic_mode"):
             intf_names["axilite"] = ["s_axilite"]
@@ -947,7 +1046,7 @@ class ConvolutionInputGenerator_rtl(ConvolutionInputGenerator, RTLBackend):
 
         # update attributes and perform sanity check
         original_buffer_depth = self.get_buffer_depth()
-        self.set_nodeattr("IFMDim", ifm_dim)
+        self.set_nodeattr("IFMDim", list(ifm_dim))
         self.set_nodeattr("OFMDim", ofm_dim)
         self.set_nodeattr("Stride", stride)
         self.set_nodeattr("Dilation", dilation)

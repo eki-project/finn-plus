@@ -3,10 +3,10 @@ name = "finn-plus"
 description = "Fork of FINN, a QNN dataflow compiler for AMD/Xilinx FPGAs"
 dynamic = ["version"]
 maintainers = [
-  {name = "Felix Jentzsch", email = "felix.jentzsch@upb.de"},
-  {name = "Christoph Berganski", email = "christoph.berganski@upb.de"},
-  {name = "Linus Jungemann", email = "linus.jungemann@upb.de"},
-  {name = "Bjarne Wintermann", email = "bjarne.wintermann@upb.de"}
+    { name = "Felix Jentzsch", email = "felix.jentzsch@upb.de" },
+    { name = "Christoph Berganski", email = "christoph.berganski@upb.de" },
+    { name = "Linus Jungemann", email = "linus.jungemann@upb.de" },
+    { name = "Bjarne Wintermann", email = "bjarne.wintermann@upb.de" },
 ]
 readme = "README.md"
 
@@ -20,8 +20,10 @@ packages = [
     { include = "finn_xsi", from = "finn_xsi" },
     { include = "finn-rtllib", to = "finn" },
     { include = "custom_hls", to = "finn" },
-    { include = "notebooks", to = "finn" },
-    { include = "tests", to = "finn" }
+]
+include = [
+    {path = "src/finn/util/vivado_scripts/*.tcl", format = ["sdist", "wheel"]},
+    {path = "src/finn/interface/external_dependencies.yaml", format = ["sdist", "wheel"]}
 ]
 version = "0.0.0"
 
@@ -35,126 +37,147 @@ enable = true
 finn = "finn.interface.run_finn:main"
 
 [tool.poetry.dependencies]
-python = ">=3.10,<3.12"
+python = ">=3.11,<3.14.1 || >3.14.1,<3.15"
+pybind11 = "3.0.1"                              # pybind11==3.0.1 already for FIFO sim rework, after rework remove module load
 bitstring = "~4.3.1"
-clize = "~5.0.2"
-gspread = "~3.6.0"
-importlib-resources = "~6.5.2"
-ipython = "~8.37.0"  # ipython>=9.0.0 requires python>=3.11
-numpy = "1.26.4"  # numpy<=1.26.4 required by brevitas
+numpy = "~2.4.6"
 # Cannot upgrade onnx and onnxruntime any further. For now this seems to be the
 # last compatible pair which is also consistent with qonnx.
 # Upgrading onnx will result in model IR version not supported by onnxruntime
 # Upgrading onnxruntime fixes some MaxPool edge case which however requires onnx
 # to be upgraded to produce a consistent model, but this in turn cannot be done
 # due to the model IR version support issue...
-onnx = "1.17.0"
-onnxruntime = "1.20.1"
-pre-commit = "~4.2.0"
-protobuf = "3.20.3"  # protobuf==3.20.3 required by qonnx
-psutil = "~5.9.4"
-pyscaffold = "~4.6"
-scipy = "~1.15.0"  # scipy>=1.16.0 requires python>=3.11
-setupext-janitor = "^1.1.2"
-sigtools = "~4.0.1"
-toposort = "~1.7.0"
-vcdvcd = "~1.0.5"
-wget = "~3.2"
-pygments = "~2.19.2"
-torch = "~2.7.1"
-torchvision = "~0.22.1"
-ipykernel = "~6.29.5"
-jupyter = "~1.1.1"
-markupsafe = "~3.0.2"
-matplotlib = "~3.10.3"
-pytest-dependency = "~0.6.0"
-pytest-parallel = "~0.1.1"
-# Beyond version 8.5.0, subsequent Netron calls in a Jupyter notebook cause "Address already in use" errors
-netron = ">5.0.0,<=8.5.0"
-pandas = "~2.3.1"
-scikit-learn = "~1.7.0"
-tqdm = "~4.67.1"
-pytest = "~8.4.1"
-pytest-metadata = "~3.1.1"
-pytest-html = "~4.1.1"
-pytest-html-merger = "~0.1.0"
-pytest-cov = "~6.2.1"
-pytest-forked = "~1.6.0"
-pytest-rerunfailures = "~15.1"
-dvc = { version = " ~3.66.0", extras = ["webdav"] }
-dvclive = {version = "~3.49.0", extras = ["image"] }
-deap = "~1.4.3"
+scipy = "~1.17.0"
+onnx = "1.21.0"
+onnxruntime = "1.25.1"
+onnxscript = ">=0.7.0"
+onnx-ir = ">=0.1.15"
+onnx-passes = { git = "https://github.com/iksnagreb/onnx-passes.git", rev = "c40fe4d" }
+protobuf = "5.29.6"
 pyyaml = "~6.0.2"
-mip = "~1.13.0"
-networkx = "~3.4.2"
-dependencies = "2.0.1"  # dependencies==2.0.1 required by brvitas
-tokenize-rt = "~4.2.1"
-tclwrapper = "0.0.1"
-setuptools = ">40.8.0,<70.0.0"  # setuptools<70.0.0 required by brevitas
-pytest-xdist = {version = "~3.6.1", extras = ["setproctitle"]}
+psutil = "^7.2.2"                              # free memory for parallel simulation sizing
+mip = "1.17.0"
 cmake = "~4.0.3"
-
-# TODO: Eventually use the PyPI version...
-onnx-passes = { git = "https://github.com/iksnagreb/onnx-passes.git", rev = "3ffb808" }
-
+brevitas = "0.13.0"
+qonnx = "1.0.0"
+pandas = "~2.3.1"
+scikit-learn = "~1.7.2"                         # empirical QoR estimation (src/finn/qor)
+matplotlib = "~3.10.9"                          # evaluation plots for QoR estimation
 termcolor = "^2.5.0"
 rich = "^13.9.4"
 click = "^8.1.8"
-onnxoptimizer = "^0.3.13"
-mashumaro = {extras = ["yaml"], version = "^3.15"}
+onnxoptimizer = "^0.4.2"
+pydantic = ">2.0"
+mashumaro = { extras = ["yaml"], version = "^3.15" }
+
+# Tooling for the test suite (extra "test"). The suite itself is the tests/ directory of the
+# repository and is not packaged, see "finn test --help". Keep in sync with the dev group.
+pytest = { version = "~9.1.1", optional = true }
+pytest-xdist = { version = "~3.8.0", extras = ["setproctitle"], optional = true }
+pytest-html = { version = "~4.2.0", optional = true }
+pytest-html-merger = { version = "~0.1.0", optional = true }
+pytest-rerunfailures = { version = "~16.6", optional = true }
+pytest-timeout = { version = "~2.4.0", optional = true }
+junitparser = { version = "~5.0.1", optional = true }
+
+[tool.poetry.group.dev.dependencies]
+pre-commit = "~4.2.0"
+pygments = "~2.19.2"
+torch = "~2.12.1"
+torchvision = "~0.27.0"                            # required by CI
+dvc = { version = " ~3.67.0", extras = ["webdav"] }   # required by CI
+dvclive = { version = "~3.49.0", extras = ["image"] } # required by CI
+# Test tooling, so that a plain "poetry install" can run "finn test". Extras are not
+# installed by default, so these repeat the optional dependencies of the "test" extra,
+# which the pip-installed wheel (CI, users) relies on. Keep both in sync.
+pytest = "~9.1.1"
+pytest-xdist = { version = "~3.8.0", extras = ["setproctitle"] }
+pytest-html = "~4.2.0"
+pytest-html-merger = "~0.1.0"
+pytest-rerunfailures = "~16.6"
+pytest-timeout = "~2.4.0"
+junitparser = "~5.0.1"
+
+[tool.poetry.extras]
+test = [
+    "pytest",
+    "pytest-xdist",
+    "pytest-html",
+    "pytest-html-merger",
+    "pytest-rerunfailures",
+    "pytest-timeout",
+    "junitparser",
+]
+all = [
+    "pytest",
+    "pytest-xdist",
+    "pytest-html",
+    "pytest-html-merger",
+    "pytest-rerunfailures",
+    "pytest-timeout",
+    "junitparser",
+]
+
 
 [build-system]
 requires = ["poetry-core>=1.0.0", "poetry-dynamic-versioning>=1.0.0,<2.0.0"]
 build-backend = "poetry_dynamic_versioning.backend"
 
 [tool.pytest.ini_options]
-addopts = [ "--verbose" ]
+addopts = ["--verbose"]
 markers = [
-   "slow: marks tests as slow",
-   "infrastructure: marks tests that refer to infrastructure functionality",
-   "vivado: mark tests that require Vivado or Vivado HLS",
-   "vitis: mark tests that require Vitis",
-   "board: mark tests that require a PYNQ board",
-   "brevitas_export : mark tests that test brevitas export functionality",
-   "streamline: mark tests that test streamlining functionality",
-   "util: mark tests that test util functions",
-   "transform: mark tests that test transformations (before hls layers)",
-   "fpgadataflow: mark tests related to hls layers",
-   "end2end: mark tests that run the end2end flow",
-   "notebooks: mark tests that execute all Jupyter notebooks",
-   "sanity_bnn: mark tests that execute the sanity BNN test",
-   "bnn_u250: mark tests that execute U250 BNN tests",
-   "bnn_kv260: mark tests that execute KV260 BNN tests",
-   "bnn_pynq: mark tests that execute Pynq-Z1 BNN tests",
-   "bnn_zcu104: mark tests that execute ZCU104 BNN tests",
-   "analysis: mark tests that run analysis tests",
+    "slow: marks tests as slow",
+    "xslow: marks tests that take hours each and are not run by the CI test variants",
+    "infrastructure: marks tests that refer to infrastructure functionality",
+    "vivado: mark tests that require Vivado or Vivado HLS",
+    "vitis: mark tests that require Vitis",
+    "board: mark tests that require a PYNQ board",
+    "brevitas_export : mark tests that test brevitas export functionality",
+    "streamline: mark tests that test streamlining functionality",
+    "util: mark tests that test util functions",
+    "transform: mark tests that test transformations (before hls layers)",
+    "fpgadataflow: mark tests related to hls layers",
+    "end2end: mark tests that run the end2end flow",
+    "sanity_bnn: mark tests that execute the sanity BNN test",
+    "bnn_u250: mark tests that execute U250 BNN tests",
+    "bnn_kv260: mark tests that execute KV260 BNN tests",
+    "bnn_pynq: mark tests that execute Pynq-Z1 BNN tests",
+    "bnn_zcu104: mark tests that execute ZCU104 BNN tests",
+    "analysis: mark tests that run analysis tests",
+    "multifpga: mark tests that run multifpga tests",
+    "auroraflow: mark tests that check AuroraFlow related functionality"
 ]
-norecursedirs = [
-    "dist",
-    "build",
-    ".tox"
-]
+norecursedirs = ["dist", "build", ".tox"]
 testpaths = "tests"
+filterwarnings = [
+    'ignore:Deprecated call to `pkg_resources:DeprecationWarning',
+    'ignore:pkg_resources is deprecated:DeprecationWarning'
+]
 
 [tool.isort]
-line_length=100
-indent='    '
-skip=[".tox",".venv","build","dist"]
-known_standard_library="setuptools"
-known_test="pytest"
-known_first_party="finn"
-sections=["FUTURE","STDLIB","TEST","THIRDPARTY","FIRSTPARTY","LOCALFOLDER"]
-default_section="THIRDPARTY"
-multi_line_output=3
-profile="black"
-ignore_comments=true
-ignore_whitespace=true
-honor_noqa=true
+line_length = 100
+indent = '    '
+skip = [".tox", ".venv", "build", "dist"]
+known_standard_library = "setuptools"
+known_test = "pytest"
+known_first_party = "finn"
+sections = [
+    "FUTURE",
+    "STDLIB",
+    "TEST",
+    "THIRDPARTY",
+    "FIRSTPARTY",
+    "LOCALFOLDER",
+]
+default_section = "THIRDPARTY"
+multi_line_output = 3
+profile = "black"
+ignore_comments = true
+ignore_whitespace = true
+honor_noqa = true
 
 [tool.pydoc-markdown]
-loaders = [
-    { type = "python", search_path = ["src"] }
-]
+loaders = [{ type = "python", search_path = ["src"] }]
 
 [tool.pydoc-markdown.renderer]
 type = "markdown"
@@ -199,4 +222,6 @@ ignore = [
     "ANN401",   # Don't use the "Any" type
     "D413",     # Blank lines at docstring end
     "D205",     # Blank line after summary (enables multiline summaries)
+    "N801",     # Class name should use CapWords convention
+    "D209",     # Multi-line docstring closing quotes should be on a separate line
 ]

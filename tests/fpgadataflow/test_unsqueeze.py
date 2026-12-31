@@ -35,7 +35,6 @@ from qonnx.custom_op.registry import getCustomOp
 
 # Cleanup transformations required after QONNX model import
 from qonnx.transformation.general import (
-    ApplyConfig,
     GiveReadableTensorNames,
     GiveUniqueNodeNames,
     GiveUniqueParameterTensors,
@@ -59,7 +58,7 @@ from finn.transformation.fpgadataflow.compile_cppsim import CompileCppSim
 # Mapping to hardware operators of the two operations relevant for the
 # integration test
 # Note: The integration test serves as the test-case for InferUnsqueeze
-from finn.transformation.fpgadataflow.convert_to_hw_layers import InferUnsqueeze
+from finn.transformation.fpgadataflow.convert_to_hw.unsqueeze import InferUnsqueeze
 
 # Synthesizes HLS code generated from an operator to IP block
 from finn.transformation.fpgadataflow.hlssynth_ip import HLSSynthIP
@@ -70,6 +69,7 @@ from finn.transformation.fpgadataflow.prepare_ip import PrepareIP
 from finn.transformation.fpgadataflow.prepare_rtlsim import PrepareRTLSim
 from finn.transformation.fpgadataflow.set_exec_mode import SetExecMode
 from finn.transformation.fpgadataflow.specialize_layers import SpecializeLayers
+from finn.transformation.general import ApplyConfig
 
 # Converts between QONNX and FINN dialect of ONNX representation
 from finn.transformation.qonnx.convert_qonnx_to_finn import ConvertQONNXtoFINN
@@ -144,7 +144,6 @@ def mock_unsqueeze(axes, inp_dtype, out_dtype, inp_shape, out_shape, pe):
     return model
 
 
-@pytest.mark.xfail(reason="Outstanding ONNX opset issue")
 # Axes to be squeezed
 @pytest.mark.parametrize(  # noqa: Duplicate test setup
     "axes", [(1,), (1, 3), (-1,)]
@@ -189,7 +188,6 @@ def test_unsqueeze_python(axes, inp_dtype, out_dtype, inp_shape, pe):
     assert o_produced.shape == out_shape
 
 
-@pytest.mark.xfail(reason="Outstanding ONNX opset issue")
 # Axes to be squeezed
 @pytest.mark.parametrize(  # noqa: Duplicate test setup
     "axes", [(1,), (1, 3), (-1,)]
@@ -239,7 +237,6 @@ def test_unsqueeze_cppsim(axes, inp_dtype, out_dtype, inp_shape, pe):
     assert o_produced.shape == out_shape
 
 
-@pytest.mark.xfail(reason="Outstanding ONNX opset issue")
 # Axes to be squeezed
 @pytest.mark.parametrize(  # noqa: Duplicate test setup
     "axes", [(1,), (1, 3), (-1,)]

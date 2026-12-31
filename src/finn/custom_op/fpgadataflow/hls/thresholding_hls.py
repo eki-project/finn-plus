@@ -26,6 +26,8 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""HLS implementation of the Thresholding (multi-threshold activation) layer."""
+
 import numpy as np
 import os
 import textwrap
@@ -35,12 +37,14 @@ from qonnx.util.basic import roundup_to_integer_multiple
 
 from finn.custom_op.fpgadataflow.hlsbackend import HLSBackend
 from finn.custom_op.fpgadataflow.thresholding import Thresholding
+from finn.util.basic import get_vivado_version, is_versal
 from finn.util.data_packing import (
     npy_to_rtlsim_input,
     numpy_to_hls_code,
     pack_innermost_dim_as_hex_string,
     rtlsim_output_to_npy,
 )
+from finn.util.settings import get_settings
 
 # ONNX i/o tensor shape assumptions for Thresholding:
 # input 0 is the input tensor, shape (..., NumChannels)
@@ -53,9 +57,11 @@ class Thresholding_hls(Thresholding, HLSBackend):
     """Class that corresponds to finn-hls Thresholding_Batch function."""
 
     def __init__(self, onnx_node, **kwargs):
+        """Initialize instance."""
         super().__init__(onnx_node, **kwargs)
 
     def get_nodeattr_types(self):
+        """Return node attribute types, adding mem_mode, ram_style and runtime_writeable_weights."""
         my_attrs = {
             # memory mode for the thresholds
             # internal_embedded -- embedded thresholds
@@ -67,7 +73,7 @@ class Thresholding_hls(Thresholding, HLSBackend):
                 {"internal_embedded", "internal_decoupled"},
             ),
             # string defining memory type
-            "ram_style": ("s", False, "distributed", {"distributed", "block"}),
+            "ram_style": ("s", False, "distributed", {"distributed", "block", "ultra"}),
             # (mem_mode = internal_decoupled only) whether weights (thresholds) will be
             # writable through an AXI-lite interface during runtime
             # 1 for enabled, 0 for disabled.
@@ -83,20 +89,55 @@ class Thresholding_hls(Thresholding, HLSBackend):
         my_attrs.update(HLSBackend.get_nodeattr_types(self))
         return my_attrs
 
-    def bram_estimation(self):
+    def _threshold_mem_width(self):
+        """Return the bit width of one threshold memory word (PE * threshold bits * numSteps)."""
+        pe = self.get_nodeattr("PE")
+        weight_bits = self.get_input_datatype(1).bitwidth()
+        n_thres_steps = self.get_nodeattr("numSteps")
+        return pe * weight_bits * n_thres_steps
+
+    def bram_estimation(self, fpgapart):
         """Calculates BRAM cost if resource set to BRAM"""
         style = self.get_nodeattr("ram_style")
-        P = self.get_nodeattr("PE")
-        idt = self.get_input_datatype(0)
-        A = idt.bitwidth()
+        mem_width = self._threshold_mem_width()
         tmem = self.calc_tmem()
 
         if style == "block" and tmem > 1:
-            return int(ceil(A * P / 16)) * int(ceil(tmem / 1024))
+            return int(ceil(mem_width / 16)) * int(ceil(tmem / 1024))
         else:
             return 0
 
-    def lut_estimation(self):
+    def uram_estimation(self, fpgapart):
+        """Calculates URAM cost if resource set to URAM"""
+        style = self.get_nodeattr("ram_style")
+        tmem = self.calc_tmem()
+        if style == "ultra" and tmem > 1:
+            return int(ceil(self._threshold_mem_width() / 72)) * int(ceil(tmem / 4096))
+        else:
+            return 0
+
+    def bram_efficiency_estimation(self, fpgapart):
+        """Return the fraction of estimated BRAM capacity actually used by thresholds."""
+        bram16_est = self.bram_estimation(fpgapart)
+        if bram16_est == 0:
+            return 1
+        wbits = self._threshold_mem_width() * self.calc_tmem()
+        bram16_est_capacity = bram16_est * 18 * 1024
+        return wbits / bram16_est_capacity
+
+    def uram_efficiency_estimation(self, fpgapart):
+        """Return the fraction of estimated URAM capacity actually used by thresholds."""
+        # TODO: Versal URAM supports flexible bit widths (9/18/36/72) unlike
+        # UltraScale+ which only supports 72-bit. This could improve efficiency
+        # for narrow data types on Versal devices.
+        uram_est = self.uram_estimation(fpgapart)
+        if uram_est == 0:
+            return 1
+        wbits = self._threshold_mem_width() * self.calc_tmem()
+        uram_est_capacity = uram_est * 72 * 4096
+        return wbits / uram_est_capacity
+
+    def lut_estimation(self, fpgapart):
         """Calculates LUT cost, taking memory resource type into account"""
         # TODO add in/out FIFO contributions
         style = self.get_nodeattr("ram_style")
@@ -108,13 +149,16 @@ class Thresholding_hls(Thresholding, HLSBackend):
         comparator_cost = A * P
         # cost of LUTRAM
         if style == "distributed" and tmem > 1:
-            lutram_cost = P * A * int(ceil(tmem / 64))
+            lutram_cost = self._threshold_mem_width() * int(ceil(tmem / 64))
         else:
             lutram_cost = 0
         # total cost
         return comparator_cost + lutram_cost
 
     def get_ap_int_max_w(self):
+        """Return the maximum ap_int width, including the threshold
+        stream in internal_decoupled mode.
+        """
         ap_int_max_w = HLSBackend.get_ap_int_max_w(self)
         if self.get_nodeattr("mem_mode") == "internal_decoupled":
             weightstream = self.get_instream_width(1)
@@ -125,6 +169,25 @@ class Thresholding_hls(Thresholding, HLSBackend):
         """Generates c++ code and tcl script for ip generation."""
         super().code_generation_ipgen(model, fpgapart, clk)
         mem_mode = self.get_nodeattr("mem_mode")
+        if self.get_nodeattr("ram_style") == "ultra":
+            if mem_mode == "internal_embedded":
+                if not is_versal(fpgapart):
+                    raise Exception(
+                        "URAM thresholds with internal_embedded mode are not supported "
+                        "on non-Versal devices, as URAM cannot be initialized from bitfile."
+                    )
+                vivado_version = get_vivado_version()
+                assert vivado_version is None or vivado_version >= (2024, 2), (
+                    "URAM thresholds with internal_embedded mode require Vitis HLS 2024.2 "
+                    "or newer because older versions cannot initialize URAM-backed arrays."
+                )
+            elif mem_mode == "internal_decoupled":
+                if not is_versal(fpgapart):
+                    runtime_writeable = self.get_nodeattr("runtime_writeable_weights")
+                    assert (
+                        runtime_writeable == 1
+                    ), """Layer with URAM thresholds must have runtime_writeable_weights=1
+                        if Ultrascale device is targeted."""
         if mem_mode == "internal_decoupled":
             self.generate_hdl_memstream(fpgapart)
 
@@ -245,6 +308,7 @@ class Thresholding_hls(Thresholding, HLSBackend):
             raise Exception("Unknown weight_file_mode")
 
     def generate_params(self, model, path):
+        """Write threshold parameter files (header or decoupled npy/dat) into the given path."""
         code_gen_dir = path
 
         # Check input and threshold datatypes
@@ -275,6 +339,7 @@ class Thresholding_hls(Thresholding, HLSBackend):
             raise Exception("Unrecognized mem_mode")
 
     def execute_node(self, context, graph):
+        """Execute the node via cppsim or rtlsim, including streamed thresholds if decoupled."""
         mode = self.get_nodeattr("exec_mode")
         node = self.onnx_node
 
@@ -298,10 +363,11 @@ class Thresholding_hls(Thresholding, HLSBackend):
             # the second input are the weights
             # the third input are the thresholds
             if in_ind == 0:
-                assert (
-                    str(context[inputs].dtype) == "float32"
-                ), """Input datatype is
-                not float32 as expected."""
+                assert str(context[inputs].dtype) in [
+                    "float32",
+                    "float16",
+                ], """Input datatype is
+                not float32 or float16 as expected."""
                 expected_inp_shape = self.get_folded_input_shape()
                 reshaped_input = context[inputs].reshape(expected_inp_shape)
                 if self.get_input_datatype(0) == DataType["BIPOLAR"]:
@@ -379,12 +445,14 @@ class Thresholding_hls(Thresholding, HLSBackend):
             )
 
     def global_includes(self):
+        """Populate the C++ includes for the generated HLS code."""
         self.code_gen_dict["$GLOBALS$"] = ['#include "activations.hpp"']
         if self.get_nodeattr("mem_mode") == "internal_embedded":
             self.code_gen_dict["$GLOBALS$"] += ['#include "thresh.h"']
 
     # TODO check and add whatever missing
     def defines(self, var):
+        """Emit C++ macro definitions for channel count, folding, steps and datatypes."""
         numReps = 1
         numInputVectors = list(self.get_nodeattr("numInputVectors"))
         total_spatial_size = int(np.prod(numInputVectors))
@@ -410,22 +478,21 @@ class Thresholding_hls(Thresholding, HLSBackend):
             )
 
     def read_npy_data(self):
+        """Emit C++ code that reads the input (and streamed threshold) numpy data for cppsim."""
         code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
         dtype = self.get_input_datatype(0)
-        elem_bits = dtype.bitwidth()
         packed_bits = self.get_instream_width(0)
         packed_hls_type = "ap_uint<%d>" % packed_bits
         elem_hls_type = dtype.get_hls_datatype_str()
-        npy_type = "float"
+        npy_type = "half" if elem_hls_type == "half" else "float"
         npy_in = "%s/input_0.npy" % code_gen_dir
         self.code_gen_dict["$READNPYDATA$"] = []
         # note: the innermost dim is reversed for the input
         self.code_gen_dict["$READNPYDATA$"].append(
-            'npy2apintstream<%s, %s, %d, %s>("%s", in0_V, false);'
+            'npy2apintstream<%s, %s, %s>("%s", in0_V, false);'
             % (
                 packed_hls_type,
                 elem_hls_type,
-                elem_bits,
                 npy_type,
                 npy_in,
             )
@@ -433,25 +500,24 @@ class Thresholding_hls(Thresholding, HLSBackend):
         mem_mode = self.get_nodeattr("mem_mode")
         if mem_mode == "internal_decoupled":
             tdt = self.get_input_datatype(1)
-            elem_bits = tdt.bitwidth()
             packed_bits = self.get_instream_width(1)
             packed_hls_type = "ap_uint<%d>" % packed_bits
             elem_hls_type = tdt.get_hls_datatype_str()
-            npy_type = "float"
+            npy_type = "half" if elem_hls_type == "half" else "float"
             npy_in = "%s/thresholds.npy" % code_gen_dir
 
             self.code_gen_dict["$READNPYDATA$"].append(
-                'npy2apintstream<%s, %s, %d, %s>("%s", in1_V, false, ImgDim1);'
+                'npy2apintstream<%s, %s, %s>("%s", in1_V, false, ImgDim1);'
                 % (
                     packed_hls_type,
                     elem_hls_type,
-                    elem_bits,
                     npy_type,
                     npy_in,
                 )
             )
 
     def strm_decl(self):
+        """Emit C++ stream declarations for the input, threshold and output streams."""
         self.code_gen_dict["$STREAMDECLARATIONS$"] = []
         self.code_gen_dict["$STREAMDECLARATIONS$"].append(
             'hls::stream<ap_uint<{}>> in0_V ("in0_V");'.format(self.get_instream_width(0))
@@ -466,6 +532,7 @@ class Thresholding_hls(Thresholding, HLSBackend):
             )
 
     def docompute(self):
+        """Emit the C++ call to the finn-hlslib Thresholding kernel for the selected mem_mode."""
         tmpl_args = self.get_template_param_values()
         mem_mode = self.get_nodeattr("mem_mode")
         if mem_mode == "internal_embedded":
@@ -492,27 +559,26 @@ class Thresholding_hls(Thresholding, HLSBackend):
             raise Exception("Unrecognized mem_mode")
 
     def dataoutstrm(self):
+        """Emit C++ code that writes the output stream to a numpy file for cppsim."""
         code_gen_dir = self.get_nodeattr("code_gen_dir_cppsim")
         dtype = self.get_output_datatype()
         if dtype == DataType["BIPOLAR"]:
             # use binary for bipolar storage
             dtype = DataType["BINARY"]
-        elem_bits = dtype.bitwidth()
         packed_bits = self.get_outstream_width()
         packed_hls_type = "ap_uint<%d>" % packed_bits
         elem_hls_type = dtype.get_hls_datatype_str()
-        npy_type = "float"
+        npy_type = "half" if elem_hls_type == "half" else "float"
         npy_out = "%s/output_0.npy" % code_gen_dir
         shape = self.get_folded_output_shape()
         shape_cpp_str = str(shape).replace("(", "{").replace(")", "}")
 
         # note: the innermost dim is not reversed for the output
         self.code_gen_dict["$DATAOUTSTREAM$"] = [
-            'apintstream2npy<%s, %s, %d, %s>(out0_V, %s, "%s", false);'
+            'apintstream2npy<%s, %s, %s>(out0_V, %s, "%s", false);'
             % (
                 packed_hls_type,
                 elem_hls_type,
-                elem_bits,
                 npy_type,
                 shape_cpp_str,
                 npy_out,
@@ -520,6 +586,7 @@ class Thresholding_hls(Thresholding, HLSBackend):
         ]
 
     def blackboxfunction(self):
+        """Emit the top-level HLS function signature for the selected mem_mode."""
         if self.get_nodeattr("mem_mode") == "internal_embedded":
             self.code_gen_dict["$BLACKBOXFUNCTION$"] = [
                 """void {}(hls::stream<ap_uint<{}>> &in0_V,
@@ -546,6 +613,7 @@ class Thresholding_hls(Thresholding, HLSBackend):
             raise Exception("Unrecognized mem_mode")
 
     def pragmas(self):
+        """Emit HLS interface and resource pragmas for the selected mem_mode."""
         self.code_gen_dict["$PRAGMAS$"] = ["#pragma HLS INTERFACE axis port=in0_V"]
         self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS INTERFACE axis port=out0_V")
         self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS INTERFACE ap_ctrl_none port=return")
@@ -575,10 +643,15 @@ class Thresholding_hls(Thresholding, HLSBackend):
                     self.code_gen_dict["$PRAGMAS$"].append(
                         ("#pragma HLS RESOURCE variable=threshs.m_thresholds " "core=ROM_2P_BRAM")
                     )
+                elif ram_style == "ultra":
+                    self.code_gen_dict["$PRAGMAS$"].append(
+                        "#pragma HLS BIND_STORAGE variable=threshs.m_thresholds "
+                        "type=RAM_S2P impl=URAM"
+                    )
                 else:
                     raise Exception(
                         """Invalid value for attribute ram_style! Is currently set to: {}
-                    has to be set to one of ("block", "distributed")""".format(
+                    has to be set to one of ("block", "distributed", "ultra")""".format(
                             ram_style
                         )
                     )
@@ -586,8 +659,10 @@ class Thresholding_hls(Thresholding, HLSBackend):
             self.code_gen_dict["$PRAGMAS$"].append("#pragma HLS INTERFACE axis port=in1_V")
 
     def code_generation_ipi(self):
-        source_target = "./ip/verilog/rtl_ops/%s" % self.onnx_node.name
-        cmd = ["file mkdir %s" % source_target]
+        """Construct and return the TCL for node instantiation in Vivado
+        IPI, adding a memstream if decoupled.
+        """
+        cmd = []
         # add streamer if needed
         mem_mode = self.get_nodeattr("mem_mode")
         if mem_mode == "internal_decoupled":
@@ -616,8 +691,8 @@ class Thresholding_hls(Thresholding, HLSBackend):
             )
             # instantiate a streamer and connect it to the IP
             code_gen_dir = self.get_nodeattr("code_gen_dir_ipgen")
-            axi_dir = os.path.join(os.environ["FINN_RTLLIB"], "axi/hdl/")
-            ms_rtllib_dir = os.path.join(os.environ["FINN_RTLLIB"], "memstream/hdl/")
+            axi_dir = os.path.join(get_settings().finn_rtllib, "axi/hdl/")
+            ms_rtllib_dir = os.path.join(get_settings().finn_rtllib, "memstream/hdl/")
             file_suffix = "_memstream_wrapper.v"
             # automatically find memstream verilog component in code generation directory
             for fname in os.listdir(code_gen_dir):
@@ -631,7 +706,7 @@ class Thresholding_hls(Thresholding, HLSBackend):
                 ms_rtllib_dir + "memstream.sv",
             ]
             for f in sourcefiles:
-                cmd += ["add_files -copy_to %s -norecurse %s" % (source_target, f)]
+                cmd += ["add_files -norecurse %s" % f]
             strm_inst = node_name + "_wstrm"
             cmd.append(
                 "create_bd_cell -type hier -reference %s /%s/%s"
@@ -695,17 +770,8 @@ class Thresholding_hls(Thresholding, HLSBackend):
             raise Exception("Unrecognized mem_mode for Thresholding_Batch")
         return cmd
 
-    def get_verilog_top_module_intf_names(self):
-        intf_names = super().get_verilog_top_module_intf_names()
-        mem_mode = self.get_nodeattr("mem_mode")
-        if mem_mode == "internal_decoupled":
-            # only expose axilite interface if attribute is set
-            runtime_writable = self.get_nodeattr("runtime_writeable_weights") == 1
-            if runtime_writable:
-                intf_names["axilite"] = ["s_axilite"]
-        return intf_names
-
     def get_op_and_param_counts(self):
+        """Return a dictionary with the number of threshold parameters keyed by their bit width."""
         ret_dict = {}
         weight_bits = self.get_input_datatype(1).bitwidth()
         out_features = self.get_nodeattr("NumChannels")
@@ -721,17 +787,37 @@ class Thresholding_hls(Thresholding, HLSBackend):
 
         return ["config_compile -pipeline_style frp"]
 
-    def derive_characteristic_fxns(self, period):
-        n_inps = np.prod(self.get_folded_input_shape()[:-1])
-        io_dict = {
-            "inputs": {
-                "in0": [0 for i in range(n_inps)],
-            },
-            "outputs": {"out0": []},
-        }
-        mem_mode = self.get_nodeattr("mem_mode")
-        if mem_mode in ["internal_decoupled", "external"]:
-            n_weight_inps = self.calc_tmem()
-            num_w_reps = np.prod(self.get_nodeattr("numInputVectors"))
-            io_dict["inputs"]["in1"] = [0 for i in range(num_w_reps * n_weight_inps)]
-        super().derive_characteristic_fxns(period, override_rtlsim_dict=io_dict)
+    def minimize_weight_bit_width(self, model, datatype_only=False):
+        """Minimize threshold datatype, with HLS-specific adjustments.
+
+        The HLS implementation uses the threshold datatype for comparisons.
+        When the threshold datatype is narrower than the input datatype,
+        input values get truncated, which can cause incorrect results.
+        To prevent this, ensure threshold datatype is at least as wide as
+        input datatype.
+
+        Parameters
+        ----------
+        datatype_only : bool
+            If True, skip value-based minimization. See base class.
+        """
+        tdt = super().minimize_weight_bit_width(model, datatype_only=datatype_only)
+
+        idt = self.get_input_datatype(0)
+        if not idt.is_integer() or not tdt.is_integer():
+            return tdt
+
+        # Widen threshold to match input width to prevent truncation
+        if tdt.bitwidth() < idt.bitwidth():
+            # Use input datatype to ensure no truncation
+            new_tdt = idt
+            thresholds = model.get_initializer(self.onnx_node.input[1])
+            threshold_tensor = self.get_hw_compatible_threshold_tensor(thresholds)
+            assert np.vectorize(new_tdt.allowed)(
+                threshold_tensor
+            ).all(), "Thresholds can't be expressed with type %s" % str(new_tdt)
+            self.set_nodeattr("weightDataType", new_tdt.name)
+            model.set_tensor_datatype(self.onnx_node.input[1], new_tdt)
+            return new_tdt
+
+        return tdt

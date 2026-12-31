@@ -1,5 +1,6 @@
 """Transformations for generating and simulating instrumentation IP."""
 
+import math
 import numpy as np
 import os
 import subprocess
@@ -9,8 +10,8 @@ from qonnx.transformation.base import Transformation
 
 from finn.custom_op.fpgadataflow.templates import ipgentcl_template
 from finn.util.basic import make_build_dir
-from finn.util.deps import get_deps_path
 from finn.util.hls import CallHLS
+from finn.util.settings import get_settings
 
 
 # TODO: duplicate function from make_zynq_proj.py
@@ -43,12 +44,14 @@ class GenerateInstrumentationIP(Transformation):
         self,
         fpga_part,
         clk_period_ns,
+        avg_n=64,
         format="ip",  # "ip" for Vivado (Zynq) or "xo" for Vitis (Alveo/Versal)
     ):
         """Initialize instrumentation IP generation with FPGA part and clock settings."""
         super().__init__()
         self.fpga_part = fpga_part
         self.clk_period_ns = clk_period_ns
+        self.avg_n = avg_n
         self.format = format
 
     def apply(self, model):
@@ -57,8 +60,11 @@ class GenerateInstrumentationIP(Transformation):
         wrapper_output_dir = make_build_dir(prefix="code_gen_ipgen_Instrumentation_")
         model.set_metadata_prop("instrumentation_ipgen", wrapper_output_dir)
 
-        # conservative max for pending feature maps: number of layers
-        pending = len(model.graph.node)
+        # Heuristic for setting timestamp buffer size of instrumentation wrapper:
+        # Currently set to minimum of 1024 or number of layers (if larger) to avoid
+        # overflow issues with small designs during (initial) live FIFO sizing.
+        # TODO: Implement a better heuristic.
+        pending = max(len(model.graph.node), 1024)
         # query the parallelism-dependent folded input shape from the
         # node consuming the graph input
         inp_name = model.graph.input[0].name
@@ -79,24 +85,39 @@ class GenerateInstrumentationIP(Transformation):
         ko = out_shape_folded[-1]
         # fill out instrumentation wrapper template
         with open(
-            os.path.join(os.environ["FINN_CUSTOM_HLS"], "instrumentation.template.cpp"), "r"
+            os.path.join(get_settings().finn_custom_hls, "instrumentation.template.cpp")
         ) as f:
             instrwrp_cpp = f.read()
         instrwrp_cpp = instrwrp_cpp.replace("@PENDING@", str(pending))
+        instrwrp_cpp = instrwrp_cpp.replace("@AVG_N@", str(self.avg_n))
         instrwrp_cpp = instrwrp_cpp.replace("@ILEN@", str(ilen))
         instrwrp_cpp = instrwrp_cpp.replace("@OLEN@", str(olen))
         instrwrp_cpp = instrwrp_cpp.replace("@TI@", str(ti))
         instrwrp_cpp = instrwrp_cpp.replace("@TO@", str(to))
         instrwrp_cpp = instrwrp_cpp.replace("@KO@", str(ko))
+        # Derive the number of distinct tUSER values from NodeContainer nodes in the model.
+        # PR and SW containers both use tUSER low-bits to select the active body/weight-set.
+        # Take the max across all NodeContainers so the width covers all of them.
+        num_tuser_values = 1
+        for nc in model.get_nodes_by_op_type("NodeContainer"):
+            nc_inst = getCustomOp(nc)
+            multi_dnn_type = nc_inst.get_nodeattr("multi_dnn_type")
+            if multi_dnn_type in ("partial_reconfiguration", "selectable_weights"):
+                num_tuser_values = max(num_tuser_values, nc_inst.get_nodeattr("bodies"))
+        tuser_width = max(math.ceil(math.log2(max(num_tuser_values, 2))), 1)
+        instrwrp_cpp = instrwrp_cpp.replace("@TUSER_WIDTH@", str(tuser_width))
+        instrwrp_cpp = instrwrp_cpp.replace("@NUM_TUSER_VALUES@", str(num_tuser_values))
         with open(wrapper_output_dir + "/top_instrumentation_wrapper.cpp", "w") as f:
             f.write(instrwrp_cpp)
         # fill out HLS synthesis tcl template
         prjname = "project_instrwrap"
         ipgentcl = ipgentcl_template
         ipgentcl = ipgentcl.replace("$PROJECTNAME$", prjname)
-        ipgentcl = ipgentcl.replace("$HWSRCDIR$", wrapper_output_dir)
-        ipgentcl = ipgentcl.replace("$FINNHLSLIB$", str(get_deps_path() / "finn-hlslib"))
-        ipgentcl = ipgentcl.replace("$ATTENTIONHLSLIB$", str(get_deps_path() / "attention-hlslib"))
+        ipgentcl = ipgentcl.replace("$HWSRCDIR$", str(wrapper_output_dir))
+        ipgentcl = ipgentcl.replace("$FINNHLSLIB$", str(get_settings().finn_deps / "finn-hlslib"))
+        ipgentcl = ipgentcl.replace(
+            "$ATTENTIONHLSLIB$", str(get_settings().finn_deps / "attention-hlslib")
+        )
         ipgentcl = ipgentcl.replace("$TOPFXN$", "instrumentation_wrapper")
         ipgentcl = ipgentcl.replace("$FPGAPART$", self.fpga_part)
         ipgentcl = ipgentcl.replace("$CLKPERIOD$", str(self.clk_period_ns))
@@ -166,16 +187,14 @@ class PrepareInstrumentationSim(Transformation):
         # TODO: Support simulation with AXI-lite control interfaces (e.g., for dynamic pipelines)
         # fill in testbench template
         with open(
-            os.path.join(os.environ["FINN_CUSTOM_HLS"], "instrumentation_tb.template.sv"),
-            "r",
+            os.path.join(get_settings().finn_custom_hls, "instrumentation_tb.template.sv"),
         ) as f:
             testbench_sv = f.read()
         with open(sim_output_dir + "/instrwrap_testbench.sv", "w") as f:
             f.write(testbench_sv)
         # fill in testbench project creator template
         with open(
-            os.path.join(os.environ["FINN_CUSTOM_HLS"], "instrumentation_sim.template.tcl"),
-            "r",
+            os.path.join(get_settings().finn_custom_hls, "instrumentation_sim.template.tcl"),
         ) as f:
             testbench_tcl = f.read()
 

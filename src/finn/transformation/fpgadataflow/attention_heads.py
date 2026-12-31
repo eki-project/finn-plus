@@ -1,3 +1,4 @@
+"""Transformations for multi-head attention patterns in FPGA dataflow."""
 # fmt: off
 # Disable formatter. This is deliberately formatted to stay within 80 characters
 # per line. Black, however, formats some lines going beyond this.
@@ -14,7 +15,6 @@ from onnx import helper as oh
 
 # QONNX wrapper of ONNX model graphs
 from qonnx.core.modelwrapper import ModelWrapper
-from qonnx.custom_op.base import CustomOp
 from qonnx.custom_op.registry import getCustomOp
 
 # QONNX graph transformation base class
@@ -42,8 +42,15 @@ from finn.util.logging import log
 # Infers reshaping of attention heads, i.e., converts the Reshape and transpose
 # patterns to the SplitMultiHeads and MergeMultiHeads hardware custom operators.
 class InferMultiHeads(Transformation):
+    """Infer multi-head attention patterns and convert to custom operators.
+
+    Converts Reshape and Transpose patterns to SplitMultiHeads and
+    MergeMultiHeads hardware custom operators.
+    """
+
     # Applies the transform to a whole model graph
     def apply(self, model: ModelWrapper):  # noqa
+        """Apply the transformation to infer multi-head patterns in the model graph."""
         # Get the model graph out of the model wrapper object
         graph = model.graph
         # Keep track of whether the graph has been modified
@@ -99,8 +106,8 @@ class InferMultiHeads(Transformation):
 
                 # The intermediate shape must be the same as specified as the
                 # second input to the reshape operation
-                assert (model.get_tensor_shape(mid)  # noqa
-                        == model.get_initializer(node.input[1])).all()  # noqa
+                assert (model.get_tensor_shape(mid)
+                        == model.get_initializer(node.input[1])).all()
                 # Expected layout after reshape is "head last"
                 _, heads, _ = model.get_tensor_shape(mid)
 
@@ -265,7 +272,7 @@ class InferMultiHeads(Transformation):
 
                 # The output of the reshape must be the same as specified as the
                 # second input to the reshape operation
-                assert (out_shape  # noqa
+                assert (out_shape
                         == model.get_initializer(reshape.input[1])).all()
 
                 # The final output shape must match the expectation of
@@ -340,14 +347,20 @@ class InferMultiHeads(Transformation):
 # any other operations between splitting and merging the attention heads,
 # besides the actual attention operator.
 class MoveSplitMultiHeadsPastMultiThreshold(Transformation):
+    """Move SplitMultiHeads operation past MultiThreshold operation.
+
+    Required as a precondition for unrolling attention heads.
+    """
+
     # Applies the transform to a whole model graph
     def apply(self, model: ModelWrapper):  # noqa
+        """Apply the transformation to move SplitMultiHeads past MultiThreshold."""
         # Get the model graph out of the model wrapper object
         graph = model.graph
         # Keep track of whether the graph has been modified
         graph_modified = False
         # Iterate all nodes in the graph keeping track of the index
-        for index, node in enumerate(graph.node):
+        for _index, node in enumerate(graph.node):
             # Transformation applies to SplitMultiHeads operation (not Merge)
             if node.op_type == "SplitMultiHeads":
                 # Slicing should not fork or join
@@ -364,10 +377,10 @@ class MoveSplitMultiHeadsPastMultiThreshold(Transformation):
                     continue
                 # Now we know there is only one consumer operation following the
                 # slice node
-                thresholds_node = model.find_direct_successors(node)[0]  # noqa
+                thresholds_node = model.find_direct_successors(node)[0]
                 # Successor must actually be a MultiThresholds for this
                 # transform to apply
-                if not thresholds_node.op_type == "MultiThreshold":
+                if thresholds_node.op_type != "MultiThreshold":
                     # Skip transforming this instance, probably no need to warn
                     continue
 
@@ -455,8 +468,15 @@ class MoveSplitMultiHeadsPastMultiThreshold(Transformation):
 # excessively large streams and maybe even allow absorbing the thresholds into
 # the attention operator.
 class MoveMergeMultiHeadsPastMultiThreshold(Transformation):
+    """Move MergeMultiHeads operation past MultiThreshold operation.
+
+    Avoids merging excessively large streams and potentially allows absorbing
+    thresholds into the attention operator.
+    """
+
     # Applies the transform to a whole model graph
-    def apply(self, model: ModelWrapper):  # noqa
+    def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
+        """Apply the transformation to move MergeMultiHeads past MultiThreshold."""
         # Get the model graph out of the model wrapper object
         graph = model.graph
         # Keep track of whether the graph has been modified
@@ -479,10 +499,10 @@ class MoveMergeMultiHeadsPastMultiThreshold(Transformation):
                     continue
                 # Now we know there is only one consumer operation following the
                 # slice node
-                thresholds_node = model.find_direct_successors(node)[0]  # noqa
+                thresholds_node = model.find_direct_successors(node)[0]
                 # Successor must actually be a MultiThresholds for this
                 # transform to apply
-                if not thresholds_node.op_type == "MultiThreshold":
+                if thresholds_node.op_type != "MultiThreshold":
                     # Skip transforming this instance, probably no need to warn
                     continue
 
@@ -582,7 +602,12 @@ class MoveMergeMultiHeadsPastMultiThreshold(Transformation):
 
 # Detects multi-head attention pattern, i.e., scaled dot-product attention
 # between head splitting and merging
-def is_multi_head_attention(node: NodeProto, model: ModelWrapper):  # noqa
+def is_multi_head_attention(node: NodeProto, model: ModelWrapper) -> bool:
+    """Detect if a node is part of a multi-head attention pattern.
+
+    Returns True if the node is a ScaledDotProductAttention with proper
+    SplitMultiHeads and MergeMultiHeads operations.
+    """
     # The anchor node must be scaled dot product attention
     if node.op_type == "ScaledDotProductAttention":
         # Get the nodes feeding the attention operation
@@ -613,8 +638,14 @@ def is_multi_head_attention(node: NodeProto, model: ModelWrapper):  # noqa
 # Unrolls multiple attention heads in the onnx graph to be implemented in
 # parallel
 class UnrollMultiHeadAttention(Transformation):
+    """Unroll multiple attention heads for parallel implementation.
+
+    Transforms the ONNX graph to implement attention heads in parallel.
+    """
+
     # Applies the transform to a whole model graph
-    def apply(self, model: ModelWrapper):  # noqa
+    def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
+        """Apply the transformation to unroll multi-head attention."""
         # Get the model graph out of the model wrapper object
         graph = model.graph
         # Keep track of whether the graph has been modified
@@ -834,4 +865,76 @@ class UnrollMultiHeadAttention(Transformation):
         model = model.transform(GiveUniqueParameterTensors())
         # Return the transformed model and indicate whether the graph actually
         # has been transformed
+        return model, graph_modified
+
+
+class InferSplitIntoSplitMultiHeads(Transformation):
+    """Infer multi-head split layers from ONNX Split nodes operating on the last axis."""
+
+    def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
+        """Replace eligible Split nodes with SplitMultiHeads HW nodes."""
+        graph = model.graph
+        graph_modified = False
+        for index, node in enumerate(graph.node):
+            if node.op_type != "Split":
+                continue
+            split_param = node.input[1]
+            if model.get_initializer(split_param) is None:
+                log.warning("Split param not constant, skipping InferSplitLayer()")
+                continue
+            axis = get_by_name(node.attribute, "axis")
+            inp = node.input[0]
+            ishape = model.get_tensor_shape(inp)
+            if (axis is None) or (ishape is None):
+                continue
+            axis = axis.i
+            last_axis = len(ishape) - 1
+            if (axis != -1) and (axis != last_axis):
+                log.warning(
+                    "SplitMultiHeads supports only last axis, "
+                    "skipping InferSplitIntoSplitMultiHeads()"
+                )
+                continue
+
+            heads = len(node.output)
+            num_elems = model.get_tensor_shape(inp)[-1]
+
+            if num_elems % heads != 0:
+                log.warning(
+                    "SplitMultiHeads supports only uniform splits, "
+                    "skipping InferSplitIntoSplitMultiHeads()"
+                )
+                continue
+
+            if len(node.input) > 1 and node.input[1] != "":
+                split_sizes = model.get_initializer(node.input[1])
+                if split_sizes is not None:
+                    if not all(s == num_elems // heads for s in split_sizes):
+                        log.warning(
+                            "SplitMultiHeads supports only uniform splits, "
+                            "skipping InferSplitIntoSplitMultiHeads()"
+                        )
+                        continue
+
+            num_inputs = list(model.get_tensor_shape(inp)[:-1])
+
+            new_node = oh.make_node(
+                op_type="SplitMultiHeads",
+                domain="finn.custom_op.fpgadataflow",
+                backend="fpgadataflow",
+                inputs=[inp],
+                outputs=list(node.output),
+                name=f"SplitMultiHeads_{node.name}",
+                heads=heads,
+                packed=False,  # We want multiple outputs
+                dtype=model.get_tensor_datatype(inp).name,
+                num_elems=num_elems,
+                num_inputs=num_inputs,
+            )
+
+            graph.node.insert(index, new_node)
+            graph.node.remove(node)
+            graph_modified = True
+            break
+        model = model.transform(InferShapes())
         return model, graph_modified

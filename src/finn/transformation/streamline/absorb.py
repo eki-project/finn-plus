@@ -26,8 +26,11 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""Streamline transformations that absorb or reorder simple ops."""
+
 import numpy as np
 import qonnx.core.data_layout as DataLayout
+import warnings
 from onnx import helper as oh
 from qonnx.core.datatype import DataType
 from qonnx.core.modelwrapper import ModelWrapper
@@ -43,11 +46,30 @@ from finn.util.logging import log
 # Note: Old name kept for compatibility reasons but actually allows to absorb
 # any bias irrespective of signedness which might result in changed signedness
 # of the output type
-class AbsorbSignBiasIntoMultiThreshold(Transformation):
-    """Absorb scalar bias originating from signed int export back into
-    MultiThreshold and re-evaluate the output datatype."""
+class AbsorbScalarBiasIntoMultiThreshold(Transformation):
+    """Absorb a scalar bias following a MultiThreshold (as a downstream Add)
+    back into the MultiThreshold's out_bias and re-evaluate the output
+    datatype.
 
-    def apply(self, model: ModelWrapper):
+    Unlike the historical sign-bias-only version, this absorbs any scalar
+    bias irrespective of signedness. Because the hardware carries out_bias as
+    an additive term, absorbing a (large positive) bias can widen the output
+    datatype. To keep this from inflating the downstream datapath, absorption
+    is only performed when the resulting output bitwidth does not grow by more
+    than ``max_bitwidth_increase`` bits (default 0, i.e. only absorb when the
+    output width stays the same or shrinks). Set a larger value to explicitly
+    allow trading a wider output type for one fewer elementwise Add node."""
+
+    def __init__(self, max_bitwidth_increase: int = 0) -> None:
+        """Initialize instance."""
+        super().__init__()
+        # Maximum allowed increase of the output datatype bitwidth (in bits)
+        # for an absorption to be performed. 0 means the output width must not
+        # grow at all.
+        self.max_bitwidth_increase = max_bitwidth_increase
+
+    def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, bool]:
+        """Apply transformation."""
         # Get the model graph out of the model wrapper object
         graph = model.graph
         # Keep track of whether the graph has been modified
@@ -112,28 +134,33 @@ class AbsorbSignBiasIntoMultiThreshold(Transformation):
                     # Remember the old datatype for some further checks and info
                     old_odt = threshold_op.get_nodeattr("out_dtype")
                     # Get the number of bits currently used to represent the
-                    # output values
-                    bits = DataType[old_odt].bitwidth()  # noqa: bitwidth?
-                    # Check whether these thresholds have been generated from a
-                    # narrow range quantizer
-                    narrow = int(thresholds.shape[-1] < (2**bits - 1))
+                    # output values (used below to bound the allowed width
+                    # increase of the output datatype)
+                    bits = DataType[old_odt].bitwidth()
 
                     # Flatten effectively scalar bias tensors and extract to
                     # have "plain" scalar
                     bias = bias.flatten()[0]
                     # Shift the output bias of the thresholding operator
-                    out_bias = threshold_op.get_nodeattr("out_bias") + bias
-                    # Derive the new output range due to shifting the bias
-                    # Note: We count thresholds steps on top of the bias
-                    new_min = out_bias - narrow
+                    out_bias = float(threshold_op.get_nodeattr("out_bias") + bias)
+                    # Derive the new output range due to shifting the bias. The
+                    # MultiThreshold step count is in [0, num_steps], so after
+                    # shifting the output range is
+                    # [out_bias, out_bias + num_steps].
+                    new_min = out_bias
                     new_max = out_bias + thresholds.shape[-1]
 
-                    # Allows the signedness to change depending on the new
-                    # output range [new_min,new_max]
-                    if abs(new_min) >= abs(new_max):
-                        odt = DataType.get_smallest_possible(new_min)
-                    else:
+                    # Derive the smallest datatype that represents the full
+                    # shifted output range [new_min, new_max]. Use an unsigned
+                    # type when the range is non-negative, otherwise a signed
+                    # type wide enough to cover both endpoints. Note a signed
+                    # type reaching -(new_max + 1) also represents +new_max, so
+                    # the negative magnitude that must fit is the more negative
+                    # of new_min and -(new_max + 1).
+                    if new_min >= 0:
                         odt = DataType.get_smallest_possible(new_max)
+                    else:
+                        odt = DataType.get_smallest_possible(min(new_min, -(new_max + 1)))
 
                     # Check whether the new range can be represented with the
                     # derived integer datatype
@@ -142,6 +169,24 @@ class AbsorbSignBiasIntoMultiThreshold(Transformation):
                         log.warning(
                             f"{self.__class__.__name__}: Cannot absorb bias"
                             f" from {consumer.name} into {node.name}: {bias}"
+                        )
+                        # Skip to the next candidate node
+                        continue
+
+                    # Absorbing a bias can widen the output datatype (e.g. a
+                    # large positive bias). Skip the absorption if the output
+                    # bitwidth would grow by more than the allowed tolerance, to
+                    # avoid inflating the downstream datapath/FIFO widths.
+                    bitwidth_increase = odt.bitwidth() - bits
+                    if bitwidth_increase > self.max_bitwidth_increase:
+                        log.warning(
+                            f"{self.__class__.__name__}: Not absorbing bias from"
+                            f" {consumer.name} into {node.name}: would grow"
+                            f" output datatype from {old_odt} to {odt.name}"
+                            f" (+{bitwidth_increase} bits >"
+                            f" max_bitwidth_increase={self.max_bitwidth_increase})."
+                            f" Increase max_bitwidth_increase to allow this"
+                            f" absorption if the wider output type is acceptable."
                         )
                         # Skip to the next candidate node
                         continue
@@ -184,11 +229,31 @@ class AbsorbSignBiasIntoMultiThreshold(Transformation):
         return model, graph_modified
 
 
+class AbsorbSignBiasIntoMultiThreshold(AbsorbScalarBiasIntoMultiThreshold):
+    """Deprecated alias for :class:`AbsorbScalarBiasIntoMultiThreshold`.
+
+    The transformation was renamed because it no longer only absorbs sign
+    bias but any scalar bias. This alias is kept for backwards compatibility
+    and will be removed in a future release."""
+
+    def __init__(self, *args, **kwargs):
+        """Initialize instance and emit a deprecation warning."""
+        warnings.warn(
+            "AbsorbSignBiasIntoMultiThreshold has been renamed to "
+            "AbsorbScalarBiasIntoMultiThreshold and will be removed in a "
+            "future release.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        super().__init__(*args, **kwargs)
+
+
 class AbsorbAddIntoMultiThreshold(Transformation):
     """Absorb preceding Add ops into MultiThreshold by updating the threshold
     values. Only scalar/1D add vectors can be absorbed."""
 
     def apply(self, model):
+        """Absorb Add nodes into MultiThreshold thresholds."""
         graph = model.graph
         node_ind = 0
         graph_modified = False
@@ -235,7 +300,8 @@ class AbsorbAddIntoMultiThreshold(Transformation):
                         cdim = 1
                         # Issue a warning to the user, so they are aware of this
                         log.warning(
-                            f"No layout annotations for {add_weight_name}:"
+                            f"{self.__class__.__name__} ({n.name}): No "
+                            f"layout annotations for {add_weight_name}:"
                             f" Assuming channel dimension at index {cdim}"
                         )
 
@@ -260,6 +326,7 @@ class AbsorbMulIntoMultiThreshold(Transformation):
     values. Only *positive* scalar/1D mul vectors can be absorbed."""
 
     def apply(self, model):
+        """Absorb Mul nodes into MultiThreshold thresholds when allowed."""
         graph = model.graph
         node_ind = 0
         graph_modified = False
@@ -299,6 +366,7 @@ class FactorOutMulSignMagnitude(Transformation):
     vector of magnitudes."""
 
     def apply(self, model):
+        """Factor signed muls into sign and magnitude stages."""
         graph = model.graph
         node_ind = 0
         graph_modified = False
@@ -337,6 +405,7 @@ class Absorb1BitMulIntoMatMul(Transformation):
     multiply."""
 
     def apply(self, model):
+        """Absorb 1-bit muls into MatMul weights where valid."""
         graph = model.graph
         node_ind = 0
         graph_modified = False
@@ -379,6 +448,7 @@ class Absorb1BitMulIntoConv(Transformation):
     """Absorb bipolar or binary multiplications into the preceding convolution."""
 
     def apply(self, model):
+        """Absorb 1-bit muls into Conv weights where valid."""
         graph = model.graph
         node_ind = 0
         graph_modified = False
@@ -425,6 +495,7 @@ class AbsorbTransposeIntoMultiThreshold(Transformation):
     and set its data_layout mode to NHWC."""
 
     def apply(self, model):
+        """Absorb Transpose into MultiThreshold when applicable."""
         graph = model.graph
         node_ind = 0
         graph_modified = False
@@ -483,6 +554,7 @@ class AbsorbTransposeIntoFlatten(Transformation):
     by a reshape node with shape [1, -1] and the first input dimension is 1"""
 
     def apply(self, model):
+        """Absorb Transpose into Flatten or equivalent Reshape."""
         graph = model.graph
         graph_modified = False
         node_ind = 0
@@ -503,12 +575,13 @@ class AbsorbTransposeIntoFlatten(Transformation):
                     # check for the data layout to interpret input shape correctly
                     if data_layout is None:
                         log.warning(
-                            """Data layout for input tensor of Transpose node is not set.
-                                To use AbsorbTransposeIntoFlatten transformation
-                                please set tensor data layout."""
+                            f"{self.__class__.__name__} ({n.name}): Data "
+                            f"layout for input tensor of Transpose node is "
+                            f"not set. To use AbsorbTransposeIntoFlatten "
+                            f"transformation please set tensor data layout."
                         )
                         continue
-                    elif data_layout == DataLayout.NCHW:
+                    if data_layout == DataLayout.NCHW:
                         (b, c, h, w) = model.get_tensor_shape(prod.input[0])
                         # if h=w=1 the transposition can be absorbed, otherwise
                         # the absorption would lead to an error in the behavior
@@ -544,6 +617,7 @@ class AbsorbScalarMulAddIntoTopK(Transformation):
     the TopK output probabilities will change, but the indices won't."""
 
     def apply(self, model):
+        """Remove scalar mul/add nodes before TopK when safe."""
         graph = model.graph
         node_ind = 0
         graph_modified = False
@@ -556,7 +630,10 @@ class AbsorbScalarMulAddIntoTopK(Transformation):
                     param_name = prod.input[1]
                     A = model.get_initializer(param_name)
                     if A is None:
-                        log.warning("Param is not constant, skipping")
+                        log.warning(
+                            f"{self.__class__.__name__} ({n.name}): Param {param_name} "
+                            f"is not constant, skipping"
+                        )
                         continue
                     is_scalar = all(x == 1 for x in A.shape)
                     is_scalar_pos_mul = is_scalar and (prod.op_type == "Mul") and A > 0
@@ -583,6 +660,7 @@ class AbsorbConsecutiveTransposes(Transformation):
     of the pattern have the same layout."""
 
     def are_opposite_permutations(self, perms1, perms2):
+        """Return True if two permutations are inverses."""
         if len(perms1) != len(perms2):
             return False
         assert 0 <= max(perms2) < len(perms2), "invalid permutation"
@@ -595,6 +673,7 @@ class AbsorbConsecutiveTransposes(Transformation):
         return True
 
     def apply(self, model):
+        """Remove consecutive Transpose pairs that cancel."""
         graph = model.graph
         graph_modified = False
         for node in graph.node:
@@ -643,6 +722,7 @@ class AbsorbTransposeIntoResize(Transformation):
     change the Resize node's attributes accordingly."""
 
     def apply(self, model):
+        """Move Transpose past Resize and adjust scales if needed."""
         graph = model.graph
         node_ind = 0
         graph_modified = False

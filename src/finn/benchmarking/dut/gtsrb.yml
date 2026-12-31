@@ -12,15 +12,14 @@ steps:
   - step_tidy_up
   - step_streamline
   - step_convert_to_hw
+  - step_minimize_bit_width_initial
   - step_create_dataflow_partition
   - step_specialize_layers
   - step_target_fps_parallelization
   - step_apply_folding_config
   - step_minimize_bit_width
   - step_generate_estimate_reports
-  - step_set_fifo_depths
-  - step_hw_codegen
-  - step_hw_ipgen
+  - step_generate_hardware
   - step_create_stitched_ip
   - step_measure_rtlsim_performance
   - step_out_of_context_synthesis

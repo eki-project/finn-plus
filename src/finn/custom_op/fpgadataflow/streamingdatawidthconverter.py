@@ -26,24 +26,46 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""Module for streamingdatawidthconverter."""
+
 import math
 import numpy as np
-from qonnx.core.datatype import DataType
+from qonnx.core.datatype import BaseDataType, DataType
+from typing import TYPE_CHECKING, cast
 
 from finn.custom_op.fpgadataflow.hwcustomop import HWCustomOp
+from finn.util.exception import FINNInternalError
 from finn.util.logging import log
+
+if TYPE_CHECKING:
+    from onnx import GraphProto
+    from qonnx.core.modelwrapper import ModelWrapper
 
 # does not do anything at the ONNX node-by-node level, and input-output
 # tensor shapes are the same. performs data width conversion at the rtlsim level
 
 
 class StreamingDataWidthConverter(HWCustomOp):
-    """Abstraction layer for HW implementation of StreamingDataWidthConverter"""
+    """Abstraction layer for HW implementation of StreamingDataWidthConverter."""
 
-    def get_nodeattr_types(self):
-        my_attrs = {
-            # shape of input/output tensors
-            "shape": ("ints", True, []),
+    def get_nodeattr_types(
+        self,
+    ) -> dict[
+        str,
+        tuple[str, bool, int | float | str | bool | np.ndarray | list]
+        | tuple[str, bool, int | float | str | bool | np.ndarray | list, set | None],
+    ]:
+        """Return nodeattr types."""
+        my_attrs: dict[
+            str,
+            tuple[str, bool, int | float | str | bool | np.ndarray | list]
+            | tuple[str, bool, int | float | str | bool | np.ndarray | list, set | None],
+        ] = {
+            # shape of input tensor
+            "inShape": ("ints", True, []),
+            # shape of output tensor, usually the same as inShape,
+            # but can be different if DWC also acts as a reshape/flatten
+            "outShape": ("ints", True, []),
             # bit width of input and output streams
             "inWidth": ("i", True, 0),
             "outWidth": ("i", True, 0),
@@ -53,102 +75,88 @@ class StreamingDataWidthConverter(HWCustomOp):
         my_attrs.update(super().get_nodeattr_types())
         return my_attrs
 
-    def get_input_datatype(self, ind=0):
-        """Returns FINN DataType of input."""
-        return DataType[self.get_nodeattr("dataType")]
+    def get_input_datatype(self, ind: int = 0) -> BaseDataType:  # noqa: ARG002
+        """Return FINN DataType of input."""
+        return DataType[cast("str", self.get_nodeattr("dataType"))]
 
-    def get_output_datatype(self, ind=0):
-        """Returns FINN DataType of output."""
-        return DataType[self.get_nodeattr("dataType")]
+    def get_output_datatype(self, ind: int = 0) -> BaseDataType:  # noqa: ARG002
+        """Return FINN DataType of output."""
+        return DataType[cast("str", self.get_nodeattr("dataType"))]
 
-    def get_normal_input_shape(self, ind=0):
-        ishape = self.get_nodeattr("shape")
+    def get_normal_input_shape(self, ind: int = 0) -> list[int]:  # noqa: ARG002
+        """Return normal input shape."""
+        ishape = cast("list[int]", self.get_nodeattr("inShape"))
         return ishape
 
-    def get_normal_output_shape(self, ind=0):
-        oshape = self.get_nodeattr("shape")
+    def get_normal_output_shape(self, ind: int = 0) -> list[int]:  # noqa: ARG002
+        """Return normal output shape."""
+        oshape = cast("list[int]", self.get_nodeattr("outShape"))
         return oshape
 
-    def get_iowidth_lcm(self):
-        iwidth = self.get_nodeattr("inWidth")
-        owidth = self.get_nodeattr("outWidth")
-        return int(np.lcm(iwidth, owidth))
+    def _folded_shape_for_width(self, width):
+        """Compute folded shape for a given stream width.
 
-    def needs_lcm(self):
-        iwidth = self.get_nodeattr("inWidth")
-        owidth = self.get_nodeattr("outWidth")
-        maxwidth = max(iwidth, owidth)
-        minwidth = min(iwidth, owidth)
-        return maxwidth % minwidth != 0
+        When the number of channels divides evenly by the number of elements
+        per stream word, returns shape[:-1] + [channels // elems, elems].
 
-    def check_divisible_iowidths(self):
-        pass
+        When channels don't divide evenly (e.g., wide streams spanning multiple
+        spatial dimensions), falls back to flattening the entire tensor:
+        (total_elems // elems, elems).
+        """
+        shape = self.get_normal_input_shape()
+        bits = self.get_input_datatype().bitwidth()
+        assert (
+            width % bits == 0
+        ), """DWC stream width must be divisible by
+        input element bitwidth"""
+        elems = int(width // bits)
+        channels = shape[-1]
+        if channels % elems == 0:
+            return tuple(shape[:-1] + [int(channels // elems), elems])
+
+        total_elems = int(np.prod(shape))
+        assert (
+            total_elems % elems == 0
+        ), "DWC stream width with %d elements does not divide tensor shape %s" % (elems, str(shape))
+        return (int(total_elems // elems), elems)
 
     def get_folded_input_shape(self, ind=0):
-        self.check_divisible_iowidths()
+        """Return the folded input shape, i.e. the input tensor shape with the
+        last axis split into (words, elements per input word)."""
         iwidth = self.get_nodeattr("inWidth")
-        ishape = self.get_normal_input_shape()
-        dummy_t = np.random.randn(*ishape)
-        ibits = self.get_input_datatype().bitwidth()
-        assert (
-            iwidth % ibits == 0
-        ), """DWC input width must be divisible by
-        input element bitwidth"""
-        ielems = int(iwidth // ibits)
-        ichannels = ishape[-1]
-        new_shape = []
-        for i in ishape[:-1]:
-            new_shape.append(i)
-        new_shape.append(int(ichannels // ielems))
-        new_shape.append(ielems)
-        dummy_t = dummy_t.reshape(new_shape)
-        return dummy_t.shape
+        return self._folded_shape_for_width(iwidth)
 
     def get_folded_output_shape(self, ind=0):
-        self.check_divisible_iowidths()
+        """Return the folded output shape, i.e. the output tensor shape with the
+        last axis split into (words, elements per output word)."""
         owidth = self.get_nodeattr("outWidth")
-        oshape = self.get_normal_output_shape()
-        dummy_t = np.random.randn(*oshape)
-        obits = self.get_output_datatype().bitwidth()
-        assert (
-            owidth % obits == 0
-        ), """DWC output width must be divisible by
-        input element bitwidth"""
-        oelems = int(owidth // obits)
-        ochannels = oshape[-1]
-        new_shape = []
-        for i in oshape[:-1]:
-            new_shape.append(i)
-        new_shape.append(int(ochannels // oelems))
-        new_shape.append(oelems)
-        dummy_t = dummy_t.reshape(new_shape)
+        return self._folded_shape_for_width(owidth)
 
-        return dummy_t.shape
-
-    def get_instream_width(self, ind=0):
-        in_width = self.get_nodeattr("inWidth")
+    def get_instream_width(self, ind: int = 0) -> int:  # noqa: ARG002
+        """Return instream width."""
+        in_width = cast("int", self.get_nodeattr("inWidth"))
         return in_width
 
-    def get_outstream_width(self, ind=0):
-        out_width = self.get_nodeattr("outWidth")
+    def get_outstream_width(self, ind: int = 0) -> int:  # noqa: ARG002
+        """Return outstream width."""
+        out_width = cast("int", self.get_nodeattr("outWidth"))
         return out_width
 
-    def infer_node_datatype(self, model):
+    def infer_node_datatype(self, model: "ModelWrapper") -> None:
+        """Infer node datatype."""
         node = self.onnx_node
         idt = model.get_tensor_datatype(node.input[0])
         if idt != self.get_input_datatype():
-            warn_str = "inputDataType changing for %s: %s -> %s " % (
-                node.name,
-                str(self.get_input_datatype()),
-                str(idt),
+            log.warning(
+                f"inputDataType changing for {node.name}: {self.get_input_datatype()!s} -> {idt!s} "
             )
-            log.warning(warn_str)
         self.set_nodeattr("dataType", idt.name)
         # data type stays the same
         model.set_tensor_datatype(node.output[0], idt)
 
-    def verify_node(self):
-        info_messages = []
+    def verify_node(self) -> list[str]:
+        """Verify node."""
+        info_messages: list[str] = []
         # verify that "backend" is set to "fpgadataflow"
         backend_value = self.get_nodeattr("backend")
         if backend_value == "fpgadataflow":
@@ -164,19 +172,26 @@ class StreamingDataWidthConverter(HWCustomOp):
 
         return info_messages
 
-    def execute_node(self, context, graph):
+    def execute_node(
+        self, context: dict[str, np.ndarray], graph: "GraphProto"
+    ) -> None:  # noqa: ARG002
+        """Execute node."""
         node = self.onnx_node
         exp_shape = self.get_normal_input_shape()
         inp = context[node.input[0]]
-        assert str(inp.dtype) == "float32", "Input datatype is not float32"
-        assert inp.shape == tuple(exp_shape), "Input shape does not match expected shape."
+        if str(inp.dtype) != "float32":
+            raise FINNInternalError(f"Input datatype for {node.name} is not float32")
+        if inp.shape != tuple(exp_shape):
+            raise FINNInternalError(
+                f"Input shape for {node.name} does not match expected shape ({exp_shape})"
+            )
 
         output = inp
         output = np.asarray([output], dtype=np.float32).reshape(*exp_shape)
         context[node.output[0]] = output
 
-    def lut_estimation(self):
-        """Calculates resource estimations for LUTs"""
+    def lut_estimation(self, fpgapart: str) -> int:  # noqa: ARG002
+        """Calculate resource estimations for LUTs."""
         inw = self.get_instream_width()
         outw = self.get_outstream_width()
 

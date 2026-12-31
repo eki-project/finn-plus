@@ -1,41 +1,34 @@
-// Copyright (C) 2024, Advanced Micro Devices, Inc. All rights reserved.
-//
-// This file is subject to the Xilinx Design License Agreement located
-// in the LICENSE.md file in the root directory of this repository.
-//
-// This file contains confidential and proprietary information of Xilinx, Inc.
-// and is protected under U.S. and international copyright and other
-// intellectual property laws.
-//
-// DISCLAIMER
-// This disclaimer is not a license and does not grant any rights to the materials
-// distributed herewith. Except as otherwise provided in a valid license issued to
-// you by Xilinx, and to the maximum extent permitted by applicable law: (1) THESE
-// MATERIALS ARE MADE AVAILABLE "AS IS" AND WITH ALL FAULTS, AND XILINX HEREBY
-// DISCLAIMS ALL WARRANTIES AND CONDITIONS, EXPRESS, IMPLIED, OR STATUTORY,
-// INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, NONINFRINGEMENT, OR
-// FITNESS FOR ANY PARTICULAR PURPOSE; and (2) Xilinx shall not be liable (whether
-// in contract or tort, including negligence, or under any other theory of
-// liability) for any loss or damage of any kind or nature related to, arising
-// under or in connection with these materials, including for any direct, or any
-// indirect, special, incidental, or consequential loss or damage (including loss
-// of data, profits, goodwill, or any type of loss or damage suffered as a result
-// of any action brought by a third party) even if such damage or loss was
-// reasonably foreseeable or Xilinx had been advised of the possibility of the
-// same.
-//
-// CRITICAL APPLICATIONS
-// Xilinx products are not designed or intended to be fail-safe, or for use in
-// any application requiring failsafe performance, such as life-support or safety
-// devices or systems, Class III medical devices, nuclear facilities, applications
-// related to the deployment of airbags, or any other applications that could lead
-// to death, personal injury, or severe property or environmental damage
-// (individually and collectively, "Critical Applications"). Customer assumes the
-// sole risk and liability of any use of Xilinx products in Critical Applications,
-// subject only to applicable laws and regulations governing limitations on product
-// liability.
-//
-// THIS COPYRIGHT NOTICE AND DISCLAIMER MUST BE RETAINED AS PART OF THIS FILE AT ALL TIMES.
+/******************************************************************************
+ * Copyright (C) 2024, Advanced Micro Devices, Inc.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright notice,
+ *     this list of conditions and the following disclaimer.
+ *
+ *  2. Redistributions in binary form must reproduce the above copyright
+ *     notice, this list of conditions and the following disclaimer in the
+ *     documentation and/or other materials provided with the distribution.
+ *
+ *  3. Neither the name of the copyright holder nor the names of its
+ *     contributors may be used to endorse or promote products derived from
+ *     this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+ * OR BUSINESS INTERRUPTION). HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+ * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+ * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ *****************************************************************************/
 
 module dynamic_load #(
     int unsigned  PE,
@@ -43,7 +36,8 @@ module dynamic_load #(
     int unsigned  WEIGHT_WIDTH,
     int unsigned  MH,
     int unsigned  MW,
-    int unsigned  N_REPS
+    int unsigned  N_REPS,
+    parameter  RAM_STYLE = "distributed"
 )(
     input	logic  ap_clk,
     input	logic  ap_rst_n,
@@ -67,8 +61,6 @@ localparam int unsigned  N_TLS = SF*NF;
 
 localparam int unsigned SIMD_BITS = (SIMD == 1) ? 1 : $clog2(SIMD);
 localparam int unsigned WGT_ADDR_BITS = (N_TLS == 1) ? 1 : $clog2(N_TLS);
-localparam int unsigned RAM_BITS = (WEIGHT_WIDTH + 7)/8 * 8;
-localparam int unsigned WGT_EN_BITS = RAM_BITS / 8;
 localparam int unsigned NF_BITS = (NF == 1) ? 1 : $clog2(NF);
 localparam int unsigned SF_BITS = (SF == 1) ? 1 : $clog2(SF);
 localparam int unsigned N_TLS_BITS = (N_TLS == 1) ? 1 : $clog2(N_TLS);
@@ -92,9 +84,8 @@ logic[N_TLS_BITS-1:0] curr_sf_C = '0, curr_sf_N;
 logic[SIMD_BITS-1:0] curr_simd_C = '0, curr_simd_N;
 
 // -- Signals
-logic [1:0][PE-1:0][SIMD-1:0][WGT_EN_BITS-1:0] a_we; // Bank enables
+logic [1:0][SIMD-1:0] a_we;
 logic [1:0][WGT_ADDR_BITS-1:0] a_addr;
-logic [1:0][PE-1:0][SIMD-1:0][WEIGHT_WIDTH-1:0] a_data_in;
 
 // -- Offsets
 for(genvar i = 0; i < NF; i++) begin
@@ -154,12 +145,8 @@ always_comb begin : DP_PROC_WR
 
     // Buffers
     a_we = '0;
-    for(int i = 0; i < 2; i++) begin
+    for(int i = 0; i < 2; i++)
         a_addr[i] = offsets[curr_nf_C] + curr_sf_C;
-        for(int j = 0; j < PE; j++)
-            for(int k = 0; k < SIMD; k++)
-                a_data_in[i][j][k] = idat[j];
-    end
 
     // Write and count
     case (state_wr_C)
@@ -167,16 +154,7 @@ always_comb begin : DP_PROC_WR
             irdy = 1'b1;
 
             if(ivld) begin
-                for(int i = 0; i < PE; i++) begin
-                    for(int j = 0; j < SIMD; j++) begin
-                        if(curr_simd_C == j) begin
-                            if(state_wr_C == ST_WR_0)
-                                a_we[0][i][j] = '1;
-                            else
-                                a_we[1][i][j] = '1;
-                        end
-                    end
-                end
+                a_we[state_wr_C == ST_WR_1][curr_simd_C] = 1;
 
                 curr_nf_N   = (curr_nf_C == NF-1) ? 0 : curr_nf_C + 1;
                 curr_simd_N = (curr_nf_C == NF-1) ? ((curr_simd_C == SIMD-1) ? 0 : curr_simd_C + 1) : curr_simd_C;
@@ -302,29 +280,23 @@ assign ovld = vld_C;
 assign odat = odat_C;
 
 // ----------------------------------------------------------------------------
-// Matrix
+// Weight RAMs
 // ----------------------------------------------------------------------------
 
-for(genvar i = 0; i < 2; i++) begin
-    for(genvar j = 0; j < PE; j++) begin
-        for(genvar k = 0; k < SIMD; k++) begin
-            ram_p_c #(
-                .ADDR_BITS(WGT_ADDR_BITS),
-                .DATA_BITS(RAM_BITS),
-                .RAM_STYLE("distributed")
-            ) inst_ram_tp_c (
-                .clk(ap_clk),
-                .a_en(1'b1),
-                .a_we(a_we[i][j][k]),
-                .a_addr(a_addr[i]),
-                .b_en(ordy),
-                .b_addr(b_addr[i]),
-                .a_data_in(a_data_in[i][j][k]),
-                .a_data_out(),
-                .b_data_out(odat_ram[i][j][k])
-            );
+for(genvar i = 0; i < 2; i++) begin : genBank
+    for(genvar k = 0; k < SIMD; k++) begin : genSimd
+        (* RAM_STYLE = RAM_STYLE *)
+        logic [PE-1:0][WEIGHT_WIDTH-1:0]  Ram[2**WGT_ADDR_BITS];
+        logic [PE-1:0][WEIGHT_WIDTH-1:0]  RdReg;
+
+        always_ff @(posedge ap_clk) begin
+            if(a_we[i][k])  Ram[a_addr[i]] <= idat;
+            if(ordy) begin
+                RdReg <= Ram[b_addr[i]];
+                foreach(RdReg[p])  odat_ram[i][p][k] <= RdReg[p];
+            end
         end
-    end
-end
+    end : genSimd
+end : genBank
 
 endmodule : dynamic_load

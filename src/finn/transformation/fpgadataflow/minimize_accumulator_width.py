@@ -27,9 +27,12 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""Module for minimize accumulator width."""
+from qonnx.core.modelwrapper import ModelWrapper
 from qonnx.custom_op.registry import getCustomOp
 from qonnx.transformation.base import Transformation
 from qonnx.transformation.infer_datatypes import InferDataTypes
+from typing import Literal
 
 from finn.util.fpgadataflow import is_fpgadataflow_node
 
@@ -37,12 +40,22 @@ from finn.util.fpgadataflow import is_fpgadataflow_node
 class MinimizeAccumulatorWidth(Transformation):
     """For relevant nodes, call the accumulator width minimization
     functions to save on resources. May alter tensor DataType for
-    certain nodes if they produce an accumulator as result."""
+    certain nodes if they produce an accumulator as result.
 
-    def __init__(self):
+    Parameters
+    ----------
+    datatype_only : bool
+        If True, force datatype-based minimization (worst-case bounds from
+        datatypes) instead of value-based minimization (using actual weight values).
+    """
+
+    def __init__(self, datatype_only: bool = False) -> None:
+        """Initialize instance."""
         super().__init__()
+        self.datatype_only = datatype_only
 
-    def apply(self, model):
+    def apply(self, model: ModelWrapper) -> tuple[ModelWrapper, Literal[False]]:
+        """Apply transformation."""
         for node_id in range(len(model.graph.node)):
             # Since InferDataTypes potentially changes node attributes in each loop iterations,
             # the for-loop cannot loop over a list of a snapshot of the graph's node protos
@@ -50,7 +63,7 @@ class MinimizeAccumulatorWidth(Transformation):
             if is_fpgadataflow_node(node):
                 inst = getCustomOp(node)
                 if hasattr(inst, "minimize_accumulator_width"):
-                    inst.minimize_accumulator_width(model)
+                    inst.minimize_accumulator_width(model, datatype_only=self.datatype_only)
                     # Since this transformation is applied iteratively, we have to ensure that
                     # we propagate the new datatype to other layers
                     model = model.transform(InferDataTypes())

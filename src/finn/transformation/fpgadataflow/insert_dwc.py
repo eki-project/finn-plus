@@ -26,6 +26,8 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""Insert StreamingDataWidthConverter nodes between mismatched layers."""
+
 from onnx import helper as oh
 from qonnx.custom_op.registry import getCustomOp
 from qonnx.transformation.base import Transformation
@@ -34,33 +36,34 @@ from finn.util.fpgadataflow import is_fpgadataflow_node
 
 
 def _is_dwc_node(node):
+    """Return True if the node is a data width converter."""
     return node.op_type.startswith("StreamingDataWidthConverter")
 
 
 def _suitable_node(node):
+    """Return True if the node can participate in DWC insertion."""
     if node is not None:
         if is_fpgadataflow_node(node):
             if _is_dwc_node(node):
                 # no DWC for DWCs
                 return False
-            elif node.op_type == "IODMA_hls":
+            if node.op_type == "IODMA_hls":
                 # IODMA data shapes/widths need special handling
                 return False
-            else:
-                return True
-        else:
-            return False
-    else:
+            return True
         return False
+    return False
 
 
 class InsertDWC(Transformation):
     """Add data width converters between layers where necessary."""
 
     def __init__(self):
+        """Initialize the transformation."""
         super().__init__()
 
     def apply(self, model):
+        """Insert DWC nodes where stream widths do not match."""
         graph = model.graph
         node_ind = -1
         graph_modified = False
@@ -96,7 +99,8 @@ class InsertDWC(Transformation):
                             node_optype = "StreamingDataWidthConverter"
 
                             # determine shape for dwc
-                            dwc_shape = n0.get_normal_output_shape(out_idx)
+                            dwc_in_shape = n0.get_normal_output_shape(out_idx)
+                            dwc_out_shape = n1.get_normal_input_shape(in_idx)
 
                             # determine FINN dtype for dwc
                             dtype = n0.get_output_datatype(out_idx)
@@ -107,7 +111,7 @@ class InsertDWC(Transformation):
                             dwc_output_tensor = oh.make_tensor_value_info(
                                 model.make_new_valueinfo_name(),
                                 n0_tensor_dtype,
-                                dwc_shape,
+                                dwc_out_shape,
                             )
                             graph.value_info.append(dwc_output_tensor)
 
@@ -117,7 +121,8 @@ class InsertDWC(Transformation):
                                 [dwc_output_tensor.name],
                                 domain="finn.custom_op.fpgadataflow",
                                 backend="fpgadataflow",
-                                shape=dwc_shape,
+                                inShape=dwc_in_shape,
+                                outShape=dwc_out_shape,
                                 inWidth=dwc_in_width,
                                 outWidth=dwc_out_width,
                                 dataType=str(dtype.name),
