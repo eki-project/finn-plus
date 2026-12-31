@@ -9,6 +9,10 @@ candidates are trained in stages of increasing fidelity and decreasing number:
 2. per arm the best of them, spread over the whole cost range, for a medium number of epochs,
 3. optionally the accuracy/cost Pareto members of stage 2 with a long schedule.
 
+The seed architectures a seeded search started from (records marked ``seed_architecture``)
+form the arm ``seed_architecture`` and are trained in every stage, whether a front kept them
+or not: they are the hand-designed reference the searched candidates are compared with.
+
 Every stage is a fresh training from scratch with its own one-cycle schedule: the accuracy
 after three epochs of a thirty-epoch schedule is not a three-epoch result. Each stage writes
 a directory in the layout of ``finn nas groundtruth`` (``training.jsonl``, ``summary.json``,
@@ -50,6 +54,8 @@ STAGE_DIRS = {1: "stage1", 2: "stage2", 3: "stage3"}
 CANDIDATES_FILE = "candidates.jsonl"
 #: Arm name of the random feasible candidates drawn from a sampling run.
 BASELINE_ARM = "baseline"
+#: Arm name of the seed architectures of seeded search runs (the hand-designed references).
+REFERENCE_ARM = "seed_architecture"
 SEARCH_RECORDS_FILE = "records.jsonl"
 #: Fields of a ``TrainConfig`` that make two trainings "the same recipe" (the epoch count,
 #: the seed and the evaluation settings do not).
@@ -271,11 +277,26 @@ def collect_candidates(
     Search runs contribute their Pareto fronts (in the order of the runs, each front in trial
     order), sampling runs a stratified sample of ``config.baseline`` feasible candidates
     spread over the parameter-count range (the ``stratified`` selection of ``finn nas
-    groundtruth``; sampling runs of the same arm name are pooled).
+    groundtruth``; sampling runs of the same arm name are pooled). The seed architectures of
+    seeded search runs that have a LUT estimate join the arm :data:`REFERENCE_ARM`, on a
+    front or not and regardless of ``config.limit``.
     """
     default_recipe = default_recipe or TrainConfig()
     stage1 = config.recipe(1)
     candidates: dict[str, Candidate] = {}
+
+    def add(record: CandidateEvaluation, arm: str, run: RunInput) -> None:
+        """Put ``record`` of ``run`` into ``arm``, with its reusable in-loop training."""
+        candidate = candidates.setdefault(record.hash, Candidate(record))
+        if arm not in candidate.arms:
+            candidate.arms.append(arm)
+        if config.reuse and candidate.inloop is None:
+            training = reusable_training(record, run, stage1, default_recipe)
+            if training is not None:
+                candidate.inloop = training
+                candidate.inloop_arm = run.name
+                candidate.inloop_epochs = run.train_epochs or int(training["epochs_run"])
+
     for run in (r for r in runs if r.kind == "search"):
         first: dict[str, CandidateEvaluation] = {}
         for record in run.records:
@@ -286,16 +307,10 @@ def collect_candidates(
                 first[record.hash] = record
         wanted = [h for h in dict.fromkeys(run.front) if h in first]
         for ghash in wanted[: config.limit] if config.limit else wanted:
-            record = first[ghash]
-            candidate = candidates.setdefault(ghash, Candidate(record))
-            if run.name not in candidate.arms:
-                candidate.arms.append(run.name)
-            if config.reuse and candidate.inloop is None:
-                training = reusable_training(record, run, stage1, default_recipe)
-                if training is not None:
-                    candidate.inloop = training
-                    candidate.inloop_arm = run.name
-                    candidate.inloop_epochs = run.train_epochs or int(training["epochs_run"])
+            add(first[ghash], run.name, run)
+        for record in first.values():
+            if record.meta.get("seed_architecture") and math.isfinite(Candidate(record).lut):
+                add(record, REFERENCE_ARM, run)
     pools: dict[str, list[CandidateEvaluation]] = {}
     for run in (r for r in runs if r.kind == "sampling"):
         pools.setdefault(run.name, []).extend(run.records)
@@ -433,14 +448,20 @@ def select_stage2(
 def select_stage3(
     candidates: Sequence[Candidate], stage2: dict[str, dict[str, Any]], config: FrontTrainingConfig
 ) -> dict[str, list[str]]:
-    """Stage-3 selection over the union of all arms: hash -> the arms it belongs to."""
+    """Stage-3 selection over the union of all arms: hash -> the arms it belongs to.
+
+    The seed architectures (:data:`REFERENCE_ARM`) with a usable stage-2 result are added to
+    the ``config.final`` Pareto members.
+    """
     by_hash = {c.hash: c for c in candidates}
     items = [
         (ghash, by_hash[ghash].lut, float(row["train"]["best_val_acc"]))
         for ghash, row in stage2.items()
         if ghash in by_hash and _usable(row)
     ]
-    return {ghash: list(by_hash[ghash].arms) for ghash in pareto_top(items, config.final)}
+    chosen = pareto_top(items, config.final)
+    chosen += [h for h, _, _ in items if REFERENCE_ARM in by_hash[h].arms and h not in chosen]
+    return {ghash: list(by_hash[ghash].arms) for ghash in chosen}
 
 
 # --- training ------------------------------------------------------------------------------

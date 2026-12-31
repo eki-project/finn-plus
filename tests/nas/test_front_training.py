@@ -15,6 +15,7 @@ from finn.interface.run_finn import nas_train_fronts
 from finn.nas.data import ImageDataset
 from finn.nas.experiments.front_training import (
     BASELINE_ARM,
+    REFERENCE_ARM,
     FrontTrainingConfig,
     collect_candidates,
     load_run,
@@ -110,6 +111,30 @@ class TestCandidates:
         # The limit of a smoke run caps every arm.
         limited = collect_candidates(runs, FrontTrainingConfig(limit=2))
         assert sum("graded_synflow" in c.arms for c in limited) == 2
+
+    def test_seed_architectures_are_a_reference_arm(self, tmp_path: Path) -> None:
+        records = _front_records(0, 6)
+        records[2].meta["seed_architecture"] = "on_front"  # h002, a front member
+        records[6].meta["seed_architecture"] = "dominated"  # h090, not on the front
+        records[7].meta["seed_architecture"] = "failed"  # h091, no estimate
+        run = load_run(_write_run(tmp_path / "search_graded_train3_seeded", records))
+        by_hash = {c.hash: c for c in collect_candidates([run], FrontTrainingConfig(limit=1))}
+        assert sorted(by_hash) == ["h000", "h002", "h090"]
+        assert by_hash["h002"].arms == [REFERENCE_ARM]  # beyond the limit of the front
+        assert by_hash["h090"].arms == [REFERENCE_ARM]
+        candidates = collect_candidates([run], FrontTrainingConfig())
+        assert {c.hash: c.arms for c in candidates if REFERENCE_ARM in c.arms} == {
+            "h002": ["graded_train3_seeded", REFERENCE_ARM],
+            "h090": [REFERENCE_ARM],
+        }
+        # Trained in every stage: stage 3 keeps the references next to its Pareto members.
+        config = FrontTrainingConfig(epochs_all=1, epochs_top=2, top=2, epochs_final=3, final=1)
+        calls: list[tuple[str, int, bool]] = []
+        run_front_training([run.directory], tmp_path / "out", config, train_fn=_stub(calls))
+        assert {"h002", "h090"} <= {c[0] for c in calls if c[1] == 2}
+        assert {"h002", "h090"} <= {c[0] for c in calls if c[1] == 3}
+        rows = {r["hash"]: r for r in _rows(tmp_path / "out" / "stage3")}
+        assert rows["h090"]["arms"] == [REFERENCE_ARM]
 
     def test_front_recomputed_without_summary_and_old_schema(self, tmp_path: Path) -> None:
         with_summary = _write_run(tmp_path / "a" / "search_nsga2_graded", _front_records(0, 5))

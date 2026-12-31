@@ -455,7 +455,11 @@ finn nas train-fronts runs/train_fronts --data-root $DATA --device cuda \
   of several seeds are trained together). A sampling run (a directory with `samples.jsonl`)
   contributes the arm `baseline`: `--baseline N` (default 100) of its feasible candidates,
   spread over the parameter-count range exactly as `finn nas groundtruth --selection
-  stratified` selects them.
+  stratified` selects them. The seed architectures of a seeded search run (records with
+  `meta.seed_architecture` and a LUT estimate) form the arm `seed_architecture`, whether a
+  front kept them or not. They are trained in every stage and appear as their own row of
+  the outcome tables: the hand-designed reference under the protocol of the searched
+  candidates.
 - **Stage 1** (`--epochs-all`, default 3): every candidate. The in-loop training of a
   `train:<epochs>` arm is taken over instead of repeated when the record carries a `training`
   result without error of at least that many epochs with the same recipe (batch size, learning

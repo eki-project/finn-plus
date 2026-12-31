@@ -179,6 +179,23 @@ class TestFrontOutcome:
         assert numbers["stages"]["1"]["arms"][BASELINE_ARM]["best_within"]["1000"] is None
         assert numbers["costs"][B] == {"oracle_cpu_hours": 1.0, "train_gpu_hours": 0.5}
 
+    def test_seed_architecture_is_a_row_of_its_own(self, tmp_path: Path) -> None:
+        reference = "seed_architecture"
+        rows = [
+            training_row("h1", 1000.0, 0.20, [A]),
+            training_row("h2", 2000.0, 0.30, [A, reference]),
+            training_row("h8", 6000.0, 0.35, [reference]),
+            training_row("h5", 4000.0, 0.30, [BASELINE_ARM]),
+        ]
+        directory = write_front_training(tmp_path / "train_fronts", {1: rows})
+        assert load_front_training(directory).arms == [A, reference, BASELINE_ARM]
+        out = tmp_path / "out"
+        render_fronts(directory, out, search=_search_dirs(tmp_path), reference_lut=10000.0)
+        table = (out / "fronts_outcome_summary.md").read_text()
+        row = next(ln for ln in table.splitlines() if ln.startswith("| seed architecture"))
+        assert row.startswith("| seed architecture | 2 | 35.0 % | 35.0 % | 6,000 |")
+        assert row.endswith("| n/a | n/a | 0.2 |")  # no search of its own to charge
+
     def test_reference_from_budget_or_maximum(self, tmp_path: Path) -> None:
         data = load_front_training(_output(tmp_path / "a"))
         outcome = outcome_by_stage(data)
