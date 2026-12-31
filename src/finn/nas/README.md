@@ -109,6 +109,13 @@ Results of category `TIMEOUT`, `INTERNAL_ERROR` and `CONFIG_ERROR` are never cac
   (`QoREstimator.check_runtime`) and, with `max_predict_ms`, models whose sidecar records a
   slower single prediction. The scores were measured on the database of the day each set was
   fitted, so they are comparable only as far as the fit dates and sample counts are.
+  A fourth part assigns single resource types to sets (`CompositeCost.sources`):
+  `RESOURCE=SET[+SET...][,RESOURCE=...]` with the resource types `LUT`, `DSP`, `BRAM_18K` and
+  `URAM` and `analytical` for the analytical model. The policy then chooses among the named
+  sets only, and a set named there is used although the exclusion list has it. For example
+  `mix=best:tabpfn=$MODELS/tabpfn::LUT=tabpfn,BRAM_18K=analytical` takes the LUTs from the
+  TabPFN set and the BRAMs from the analytical model (the third part is empty: nothing
+  excluded).
 
   ```bash
   finn nas sample runs/sampling --fpga-part xczu28dr-ffvg1517-2-e --clk-period-ns 5 --target-fps 1000 \

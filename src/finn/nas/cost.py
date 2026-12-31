@@ -310,11 +310,16 @@ def select_models(
     and keeps the analytical estimate. With ``load=False`` nothing is unpickled and the
     table shows the choice by score and exclusion only.
 
+    ``spec.sources`` narrows the candidates of a resource type to the sets named for it
+    (none for ``analytical``); such a set is used even if ``spec.exclude`` lists it, and the
+    row of the pair records the restriction as ``sources``.
+
     The recorded scores were measured on the database of the day each set was fitted; the
     fit date and sample count in the table show how comparable they are.
     """
-    from finn.qor.estimator import QoREstimator
+    from finn.qor.estimator import QoREstimator, resource_target
 
+    resource_of = {resource_target(resource): resource for resource in RESOURCE_TYPES}
     if not spec.sets:
         raise FINNConfigurationError("A composite cost model needs at least one model set.")
     metas = {name: sidecars(model_dir) for name, model_dir in spec.sets.items()}
@@ -332,13 +337,16 @@ def select_models(
             for name, found in metas.items()
             if (operator, target) in found
         ]
+        allowed = spec.sources.get(resource_of.get(target, ""))
+        if allowed is not None:
+            candidates = [c for c in candidates if c[0] in allowed]
         skipped: list[dict[str, Any]] = []
         entry: dict[str, Any] = {"set": None}
         for name, meta in rank_models(candidates):
             row = provenance_row(name, spec.sets[name], meta)
             if spec.policy == "best_fast":
                 latency = meta.get("single_predict_ms")
-                if name in spec.exclude:
+                if name in spec.exclude and allowed is None:
                     skipped.append({**row, "reason": "excluded set"})
                     continue
                 limit = spec.max_predict_ms
@@ -360,6 +368,8 @@ def select_models(
             entry = row
             break
         entry["skipped"] = skipped
+        if allowed is not None:
+            entry["sources"] = list(allowed)
         table[pair_key(operator, target)] = entry
     return estimators, table
 

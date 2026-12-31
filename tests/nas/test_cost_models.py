@@ -207,6 +207,48 @@ class TestSelection:
         estimators, table = select_models(spec)
         assert estimators == [] and table[f"mvau/{LUT}"]["set"] is None
 
+    def test_sources_assign_resources_to_sets(self, tmp_path: Path) -> None:
+        sets = qor_sets.three_sets(tmp_path)
+        spec = CompositeCost(
+            policy="best_fast", sets=sets, sources={"LUT": ["trees"], "BRAM_18K": ["analytical"]}
+        )
+        estimators, table = select_models(spec)
+        # LUT: knn scores better but is not allowed; BRAM: analytical; DSP: by the policy
+        assert _chosen(table) == {"LUT": "trees", "DSP": "trees", "BRAM_18K_equiv": None}
+        assert table[f"mvau/{LUT}"]["sources"] == ["trees"]
+        assert table[f"mvau/{BRAM}"]["sources"] == ["analytical"]
+        assert "sources" not in table[f"mvau/{DSP}"]
+        assert sorted(e.target for e in estimators) == sorted([LUT, DSP])
+        # a set named for a resource is used there although the exclusion list has it
+        spec = CompositeCost(policy="best_fast", sets=sets, sources={"LUT": ["tabpfn", "knn"]})
+        _, table = select_models(spec, load=False)
+        assert _chosen(table) == {"LUT": "tabpfn", "DSP": "trees", "BRAM_18K_equiv": "knn"}
+        _, table = select_models(spec)  # tabpfn does not load here: the next allowed set
+        assert table[f"mvau/{LUT}"]["set"] == "knn"
+        with pytest.raises(ModelSetUnavailableError, match="nowhere"):
+            select_models(CompositeCost(policy="best", sets=sets, sources={"LUT": ["tabpfn"]}))
+
+    def test_sources_are_validated_and_parsed(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="FF"):
+            CompositeCost(sets={"a": "/a"}, sources={"FF": ["a"]})
+        with pytest.raises(ValueError, match="not a member set"):
+            CompositeCost(sets={"a": "/a"}, sources={"LUT": ["b"]})
+        _, composites = parse_model_set_options(
+            [
+                f"trees={tmp_path}/a",
+                f"mix=best:trees,slow={tmp_path}/c::LUT=slow+trees,BRAM_18K=analytical",
+                "plain=best_fast:trees:trees",
+            ]
+        )
+        mix = composites["mix"]
+        assert mix.sources == {"LUT": ["slow", "trees"], "BRAM_18K": ["analytical"]}
+        assert mix.exclude == [] and list(mix.sets) == ["trees", "slow"]
+        assert CompositeCost.from_dict(mix.to_dict()) == mix
+        assert "sources" not in composites["plain"].to_dict()
+        for bad in ("mix=best:trees::LUT", "mix=best:trees::LUT=knn", "mix=best:trees:::"):
+            with pytest.raises(ValueError):
+                parse_model_set_options([f"trees={tmp_path}/a", bad])
+
     def test_empty_directory_is_an_error(self, tmp_path: Path) -> None:
         (tmp_path / "empty").mkdir()
         sets = {"knn": qor_sets.fit_set(tmp_path / "knn"), "empty": str(tmp_path / "empty")}

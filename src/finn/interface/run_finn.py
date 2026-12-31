@@ -1388,7 +1388,9 @@ def oracle_options(f: Callable) -> Callable[..., Any]:
             "NAME=POLICY:SET[,SET...] with POLICY best or best_fast (best cross-validation "
             "score per operator and resource; best_fast leaves out sets that cannot run in a "
             "worker and, by default, tabpfn) and every SET the name of another --qor-model-dir "
-            "or MEMBER=DIRECTORY. Repeatable; all of them are recorded.",
+            "or MEMBER=DIRECTORY. NAME=POLICY:SETS:EXCLUDED:RESOURCE=SET[+SET...][,...] "
+            "restricts single resource types (LUT, DSP, BRAM_18K, URAM) to the named sets or "
+            "to 'analytical'. Repeatable; all of them are recorded.",
         ),
         click.option(
             "--cost-model",
